@@ -590,6 +590,7 @@ impl WinRt {
             chrome.filmstrip_left.set(c.filmstrip_left);
             chrome.locked.set(c.locked);
             chrome.info.init_from(&c);
+            chrome.files.init_from(&c);
         }
         // 尺寸档的初值：装配期那份由 `startup_ops` 负责，故这里取配置值，
         // 首帧不会重复下发。
@@ -1291,10 +1292,24 @@ impl WinRt {
         } else {
             self.chrome.locked_seen.set(false);
         }
+        // 左栏（文件面板）本拍该不该占宽度：文件列表开着，或包层树有层可列（m300 的
+        // 回落形态）。可见性翻的那一拍要重排——`visible_when` 只保证重绘。
+        {
+            let on = !crate::ui::chrome::borderless()
+                && (config.borrow().file_list
+                    || !self.chrome.files.state.tree_nodes.borrow().is_empty());
+            if self.chrome.files.visible.replace(on) != on {
+                ctx.mark_layout_dirty();
+            }
+        }
         // 信息面板会话态：回写内容宽、刷新可见性、消费重排请求，并在"用户拖动"
-        // 与"窗口缩放"之间分流。必须放在 `apply_session_flags` 之后——它刚把无边框 /
-        // 锁定等全局镜像对齐，本拍可见性要读的就是对齐后的值。
-        self.chrome.info.tick(ctx, ctx.bounds().w, &config);
+        // 与"窗口缩放"之间分流。传的基准宽是**扣掉左栏之后**的可用区——右栏的
+        // 比例 / 像素换算都以它为准，于是"拖左栏不会改变右栏的档位"。
+        let total_w = ctx.bounds().w;
+        let left_w = crate::ui::window::left_px(&self.chrome);
+        self.chrome
+            .info
+            .tick(ctx, (total_w - left_w).max(1), &config);
         // 动图/文档播放速度（m332，m335 改名）：配置是唯一真值，`Viewer` 只是投影。差分对齐；
         // 改速只重排下一帧的时刻，不重解当前帧（见 `Viewer::set_anim_speed`）。
         {

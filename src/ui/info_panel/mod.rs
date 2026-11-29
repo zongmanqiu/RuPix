@@ -1101,6 +1101,8 @@ pub struct PanelSplitHandle {
     clamp: Rc<dyn Fn(f32) -> f32>,
     /// 父容器起点到本栏起点的像素（左版 0；右版 = 左栏宽 + 左抓手厚）。
     skip: Rc<dyn Fn() -> i32>,
+    /// 松手时的一次性收尾（左版把比例落进配置；右版由 `InfoPanel::tick` 负责）。
+    settle: Option<Rc<dyn Fn()>>,
     dragging: bool,
     hover: bool,
 }
@@ -1130,6 +1132,31 @@ impl PanelSplitHandle {
                 }
             }),
             skip: Rc::new(|| 0),
+            settle: None,
+            dragging: false,
+            hover: false,
+        }
+    }
+
+    /// 左栏（文件面板）抓手：比例是"左栏占可用宽"，跳过 0（它从左端起算）。
+    ///
+    /// 与右栏共用同一套拖动 / 光标 / 视觉，差别只有三处参数：比例信号的来源、
+    /// 像素域的限界（`FILE_LIST_RATIO_*`）、松手时把值落进 `config.file_list_ratio`。
+    pub fn left(chrome: Rc<chrome::Chrome>, config: Rc<RefCell<Config>>) -> Self {
+        use crate::core::config::{FILE_LIST_RATIO_MAX, FILE_LIST_RATIO_MIN};
+        let opts = SplitOpts {
+            thickness: HANDLE_W,
+            min: FILE_LIST_RATIO_MIN,
+            max: FILE_LIST_RATIO_MAX,
+        };
+        let c = chrome.clone();
+        let settle = Rc::new(move || c.files.persist_share(&config));
+        Self {
+            ratio: chrome.files.share,
+            opts,
+            clamp: Rc::new(move |r| r.clamp(FILE_LIST_RATIO_MIN, FILE_LIST_RATIO_MAX)),
+            skip: Rc::new(|| 0),
+            settle: Some(settle),
             dragging: false,
             hover: false,
         }
@@ -1218,6 +1245,9 @@ impl Widget for PanelSplitHandle {
             PointerKind::Up if self.dragging => {
                 self.dragging = false;
                 ctx.release_capture();
+                if let Some(settle) = self.settle.clone() {
+                    settle();
+                }
                 ctx.mark_dirty();
                 true
             }

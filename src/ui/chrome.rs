@@ -46,6 +46,7 @@ use crate::core::hotkey::Hotkeys;
 // 用模块别名而不是逐个 import：跟随主题那一组是**函数**（运行期切主题），
 // 名字又短又常见（`text` / `empty_bg`），逐个引入容易和局部变量撞名。
 use super::companion::{CompanionSource, LinkMode, Pane};
+use super::files_panel::FilesPanel;
 use super::info_panel::InfoPanel;
 use super::tokens as tk;
 
@@ -563,6 +564,8 @@ pub struct Chrome {
     text: RefCell<TextMemo>,
     /// 右侧信息面板的会话态（m342）；面板树见 `ui::info_panel`，已接进 `ui::window` 根布局。
     pub info: InfoPanel,
+    /// 左侧文件面板的会话态（m382）；widget 见 `ui::files_panel`，与信息面板对称。
+    pub files: FilesPanel,
 }
 
 /// 一帧里同一串文本会被量很多遍：状态格定宽量一次、标题截断量一次、提示条再量一次，
@@ -689,6 +692,7 @@ impl Chrome {
             pins: RefCell::new(None),
             text: RefCell::new(TextMemo::default()),
             info: InfoPanel::new(),
+            files: FilesPanel::new(),
         })
     }
 

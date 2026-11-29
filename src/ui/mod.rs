@@ -58,6 +58,7 @@ pub mod canvas;
 pub mod chrome;
 pub mod companion;
 pub mod dialog_footer;
+pub mod files_panel;
 pub mod filmstrip;
 pub mod goto_dialog;
 /// 抓手光标（松手 / 抓手）的 SVG 光栅化与切换。
