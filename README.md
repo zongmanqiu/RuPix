@@ -1,7 +1,7 @@
 # RuPix —— Windows 10/11 上的小巧极速看图器
 
-**[⬇️ 下载 0.4.3 (Gitee)](https://gitee.com/qiuzongman/RuPix/releases/download/0.4.3/RuPix_0.4.3.zip)**
- ｜ **[⬇️ 下载 0.4.3 (GitHub)](https://github.com/zongmanqiu/RuPix/releases/download/0.4.3/RuPix_0.4.3.zip)**
+**[⬇️ 下载 0.5.0 (Gitee)](https://gitee.com/qiuzongman/RuPix/releases/download/0.5.0/RuPix_0.5.0.zip)**
+ ｜ **[⬇️ 下载 0.5.0 (GitHub)](https://github.com/zongmanqiu/RuPix/releases/download/0.5.0/RuPix_0.5.0.zip)**
 
 > 发布包已带 `classic` / `common` / `modern` / `pro` 4 枚基础解码器；`texture`、`doc`（PDF/PS/AI/DXF）、
 > `raw`、`doc-legacy` 仍可在 设置 → 解码器 里按需下载。
