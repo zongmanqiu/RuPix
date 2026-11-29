@@ -23,8 +23,9 @@ pub const TREE_W: f32 = 184.0;
 /// 收窄时的下限：再窄连图标带一个字都放不下，那时宁可让画面受点委屈也不把树删掉
 /// ——树是进层的**唯一**入口，隐藏它等于把人锁在当前层。
 pub const TREE_MIN: f32 = 112.0;
-/// 画面至少要留这么宽，剩下的才给树。
-pub const MIN_VIEW_W: f32 = 220.0;
+// 原 `MIN_VIEW_W = 220.0` 已删（m378）：它与 `config::SIDE_VIEW_PX_MIN` 同值同义、
+// 且在本文件只被注释引用、代码从未用过 —— 正是 E09「MIN_VIEW_W 未用」那条。
+// 画面下限的唯一真源留在 config，`width_for` 直接用它。
 
 const PAD: i32 = 8;
 const ROW_H: i32 = 26;
@@ -37,7 +38,7 @@ const ICON_GAP: i32 = 6;
 /// 树在 `vw` 宽的内容区里该多宽（m373：按用户选的**比例**）。
 ///
 /// `share` 是占内容宽的比例（0.08..=0.30，见 config），夹进绝对区间
-/// [`SIDE_PANEL_PX_MIN`, `TREE_MAX`]；画面至少留 [`MIN_VIEW_W`]——
+/// [`SIDE_PANEL_PX_MIN`, `TREE_MAX`]；画面至少留 [`SIDE_VIEW_PX_MIN`](crate::core::config::SIDE_VIEW_PX_MIN)——
 /// 冲突时**让树窄下去**，不让它消失。默认 0.26 时与 m366 的 26% 一致。
 pub fn width_for(vw: f32, share: f32) -> f32 {
     use crate::core::config::{SIDE_PANEL_PX_MIN, SIDE_VIEW_PX_MIN};
@@ -45,7 +46,7 @@ pub fn width_for(vw: f32, share: f32) -> f32 {
     let lo = SIDE_PANEL_PX_MIN as f32;
     let hi = TREE_MAX.min(vw * FILE_LIST_SHARE_MAX);
     let want = by_pct.clamp(lo, hi.max(lo));
-    // 画面至少留 MIN_VIEW_W：极窄窗口让树缩下去，不把画面挤没。
+    // 画面至少留 SIDE_VIEW_PX_MIN：极窄窗口让树缩下去，不把画面挤没。
     want.min((vw - SIDE_VIEW_PX_MIN as f32).max(lo.min(vw * 0.5)))
 }
 

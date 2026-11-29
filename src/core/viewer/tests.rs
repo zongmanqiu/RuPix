@@ -3572,7 +3572,7 @@ fn status_shows_preview_dims_while_loading() {
     );
 }
 
-// ── 逐帧浏览（环形缓存 / step_anim / 状态栏）──────────────────
+// ── 逐帧浏览（step_anim / 状态栏）────────────────────────────
 
 /// 开好图、拿到视口的 Viewer（逐帧那组测试共用）。
 fn anim_viewer() -> (Viewer, std::path::PathBuf) {

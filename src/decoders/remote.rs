@@ -705,10 +705,14 @@ mod tests {
         assert_eq!(e.download_url(SourceId::Gitee), Some(url));
     }
 
-    /// 来源下拉必须**同时换清单与下载列**：两个来源各有各的地址，选谁就用谁那一列。
+    /// 选中的来源必须**同时管清单与下载列**：两个来源各有各的地址，选谁就用谁那一列。
     ///
     /// 这条是用户 2026-10-26 口径的锚："有的用户更方便 Gitee，有的更方便 GitHub"——
-    /// 只换清单不换下载列等于把人送到另一个域名，两个都要跟着下拉走。
+    /// 只换清单不换下载列等于把人送到另一个域名，两个都要跟着来源走。
+    ///
+    /// ★ m378 订正：原文说的是「来源下拉」，但该下拉 2026-10-30 已撤（「下载源」统一到
+    ///   选项页一处，见 `ui/settings/decoders.rs`）。按来源分列的**逻辑**没变，只是入口
+    ///   从面板内下拉变成了全局配置——这里改称「选中的来源」以免误导下次改动。
     #[test]
     fn both_columns_follow_the_selected_source() {
         let gitee = "https://gitee.com/qiuzongman/RuPix-Decoders/releases/download/c/c.dll";

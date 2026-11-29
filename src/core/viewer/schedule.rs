@@ -354,9 +354,8 @@ impl Viewer {
 
     /// P 键：暂停/继续动画。
     ///
-    /// ★ 静图上按 P **不许**把 `anim_paused` 翻起来：那会挂出一个假暂停态，还会开
-    ///   "暂停才收帧"的环形缓存（[`Self::set_anim_paused`]），而屏幕上什么都不会变——
-    ///   用户只能反复按。改成给一句提示（m50-C）。
+    /// ★ 静图上按 P **不许**把 `anim_paused` 翻起来：那会挂出一个假暂停态（[`Self::set_anim_paused`]
+    ///   会停时间线），而屏幕上什么都不会变——用户只能反复按。改成给一句提示（m50-C）。
     pub fn toggle_anim_pause(&mut self) {
         if !self.is_animated() {
             self.set_note(NOTE_STILL);
@@ -380,8 +379,7 @@ impl Viewer {
         (at.elapsed() < NOTE_TTL).then_some(s)
     }
 
-    /// 设暂停态。**它同时是逐帧环形缓存的开关**：进暂停才开始收帧，出暂停立刻整份
-    /// 释放——播放中的 GIF 不该为"也许要逐帧"多占内存。
+    /// 设暂停态：进暂停停掉自动推进的时间线，出暂停重新排一次延时。
     pub fn set_anim_paused(&mut self, on: bool) {
         if self.anim_paused == on {
             return;
@@ -470,9 +468,9 @@ impl Viewer {
     /// 消费了没」透传给框架，于是画布报"没消费"、同一次按键接着走 `App::on_shortcut`
     /// 第二遍（真机实测：按一下退两帧，2026-10-18）。
     ///
-    /// 按下即自动进暂停态（不暂停的话，手动退一步会被播放调度立刻拽回去）。后退
-    /// 优先吃环形缓存；未命中只能付一次「重建 + 快进」——那是 GIF 格式的性质
-    /// （disposal 合成串行），实测数字与取舍见 本仓历史记录。
+    /// 按下即自动进暂停态（不暂停的话，手动退一步会被播放调度立刻拽回去）。每一步
+    /// 都按目标帧号请解码器重建一次（无环形缓存）；后退要付「重建 + 快进」——那是 GIF
+    /// 格式的性质（disposal 合成串行），实测数字与取舍见本仓历史记录。
     pub fn step_anim(&mut self, dir: i32) {
         let Some(l) = self.loaded.as_ref() else {
             return;
