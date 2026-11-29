@@ -3371,15 +3371,14 @@ impl Widget for ImageCanvas {
             self.tree_first.set(0);
             self.tree_hover.set(None);
 
-            // m366 / E13-P1：普通目录（不是压缩包层）读当前层的子目录 + 子包 + 图片。
-            // 与树互斥：包层走 tree_nodes，普通目录走 fl_entries。只读一层、不递归。
+            // m366 / E13-P1 + m367 / P2：普通目录与压缩包层都列出当前层的
+            // 子目录 / 子包 / 图片。包层落盘后就是真实目录，图片走同一套 read_dir；
+            // 子层（落盘目录里没有实体目录）从 `subs.tsv` 补，进层走 archive::enter。
+            // 只读一层、不递归、不新建轮询（复用既有 tree_for 的换层判定）。
             let entries = gallery_dir
                 .as_deref()
-                .and_then(|d| match crate::core::archive::here(d) {
-                    Some(_) => None, // 压缩包层：留给树
-                    None => Some(d),
-                })
                 .map(|d| {
+                    use crate::core::file_list::{build, classify_layer, Entry, Kind};
                     let declared = crate::core::formats::declared_exts();
                     let raw: Vec<(String, PathBuf, bool)> = std::fs::read_dir(d)
                         .map(|rd| {
@@ -3392,28 +3391,39 @@ impl Widget for ImageCanvas {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let fl = crate::core::file_list::classify_layer(raw, |label| {
-                        let lower = label.to_lowercase();
-                        if lower.ends_with(".zip")
-                            || lower.ends_with(".cbz")
-                            || lower.ends_with(".7z")
-                            || lower.ends_with(".cb7")
-                            || lower.ends_with(".rar")
-                            || lower.ends_with(".cbr")
-                            || lower.ends_with(".tar")
-                        {
-                            Some(crate::core::file_list::Kind::Pack)
+                    let mut fl = classify_layer(raw, |label| {
+                        if crate::core::archive::is_archive(std::path::Path::new(label)) {
+                            Some(Kind::Pack)
                         } else if crate::core::gallery::is_image_ext_in(
                             std::path::Path::new(label),
                             &declared,
                         ) {
-                            Some(crate::core::file_list::Kind::Image)
+                            Some(Kind::Image)
                         } else {
                             None
                         }
                     });
-                    let parent = d.parent().map(Path::to_path_buf);
-                    crate::core::file_list::build(fl, parent)
+                    // 压缩包层：补上 subs.tsv 里的子层（落盘目录里没有实体目录）。
+                    let here = crate::core::archive::here(d);
+                    if let Some((source, _segs)) = &here {
+                        for sub in crate::core::archive::subs_of(d) {
+                            let kind = if sub.dir { Kind::Dir } else { Kind::Pack };
+                            fl.push(Entry::archive(kind, sub.label, source.clone(), sub.seg));
+                        }
+                    }
+                    let parent_path = match &here {
+                        Some((source, segs)) if !segs.is_empty() => {
+                            // 包层回上层：先把带 seg 哨兵的 Parent 直接塞进表，
+                            // 不能走 build 的 parent 参数（那会重建 Entry、丢掉 seg）。
+                            let mut e = Entry::parent(source.clone());
+                            e.seg = Some(String::new()); // 空 = 回上层
+                            fl.push(e);
+                            None
+                        }
+                        Some(_) => None, // 已在包根，没有更上一层
+                        None => d.parent().map(Path::to_path_buf),
+                    };
+                    build(fl, parent_path)
                 })
                 .unwrap_or_default();
             *self.fl_entries.borrow_mut() = entries;
@@ -4046,7 +4056,29 @@ impl Widget for ImageCanvas {
         // 画在 chrome **之后**：树不占 `work`，两者根本不重叠（chrome 的几何全在
         // `work` 里推导），先后只影响"谁盖谁"这种不可能发生的情况。
         self.tree_at.set(None);
-        if tree_w > 0 {
+        // m367：文件列表优先——普通目录与压缩包层都由它接管左栏（列图片 + 子层 + 回上层）。
+        // m300 的层级树退为"整包导航"备用视图，本轮不再画（E13-P2 的统一口径）。
+        if tree_w > 0 && !self.fl_entries.borrow().is_empty() {
+            let entries = self.fl_entries.borrow();
+            let p = tree::panel(content, tree_w as f32);
+            let query = self.fl_query.borrow().clone();
+            let hits = crate::core::file_list::hit_count(&entries, &query);
+            let cap = tree::capacity(p.h, false);
+            let max = tree::max_first(hits, cap);
+            let first = self.fl_first.get().min(max);
+            self.fl_first.set(first);
+            let cur = self.fl_cursor.get().min(hits.saturating_sub(1));
+            tree::paint_file_list(
+                canvas,
+                p,
+                &entries,
+                &query,
+                Some(cur),
+                first,
+                self.fl_hover.get(),
+            );
+            self.fl_at.set(Some(p));
+        } else if tree_w > 0 {
             let nodes = self.tree_nodes.borrow();
             let p = tree::panel(content, tree_w as f32);
             let cur = self
@@ -4070,27 +4102,6 @@ impl Widget for ImageCanvas {
                 self.tree_truncated.get(),
             );
             self.tree_at.set(Some(p));
-        } else if tree_w > 0 && !self.fl_entries.borrow().is_empty() {
-            // m366 / E13-P1：普通目录的文件列表（与树互斥，共用左栏宽度）。
-            let entries = self.fl_entries.borrow();
-            let p = tree::panel(content, tree_w as f32);
-            let query = self.fl_query.borrow().clone();
-            let hits = crate::core::file_list::hit_count(&entries, &query);
-            let cap = tree::capacity(p.h, false);
-            let max = tree::max_first(hits, cap);
-            let first = self.fl_first.get().min(max);
-            self.fl_first.set(first);
-            let cur = self.fl_cursor.get().min(hits.saturating_sub(1));
-            tree::paint_file_list(
-                canvas,
-                p,
-                &entries,
-                &query,
-                Some(cur),
-                first,
-                self.fl_hover.get(),
-            );
-            self.fl_at.set(Some(p));
         } else {
             self.fl_at.set(None);
         }
@@ -4291,10 +4302,27 @@ impl Widget for ImageCanvas {
                                     .iter()
                                     .filter(|x| crate::core::file_list::matches(x, q.trim()))
                                     .collect();
-                                hits.get(self.fl_cursor.get()).map(|x| x.path.clone())
+                                hits.get(self.fl_cursor.get())
+                                    .map(|x| (x.path.clone(), x.seg.clone()))
                             };
-                            if let Some(path) = target {
-                                self.viewer.borrow_mut().open(&path);
+                            if let Some((path, seg)) = target {
+                                if let Some(seg) = seg {
+                                    let cur = self
+                                        .viewer
+                                        .borrow()
+                                        .gallery_dir()
+                                        .and_then(crate::core::archive::here);
+                                    if let Some((source, mut segs)) = cur {
+                                        if seg.is_empty() {
+                                            segs.pop();
+                                        } else {
+                                            segs.push(seg);
+                                        }
+                                        open_layer_in(&self.viewer, &source, &segs);
+                                    }
+                                } else {
+                                    self.viewer.borrow_mut().open(&path);
+                                }
                             }
                             self.fl_filtering.set(false);
                             ctx.mark_dirty();
@@ -5217,13 +5245,31 @@ impl ImageCanvas {
                                 .collect();
                             let cap = tree::capacity(fp.h, false);
                             let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
-                            tree::hit(fp, hits.len(), first, pos, false)
-                                .and_then(|i| hits.get(i).map(|e| (e.kind, e.path.clone())))
+                            tree::hit(fp, hits.len(), first, pos, false).and_then(|i| {
+                                hits.get(i).map(|e| (e.kind, e.path.clone(), e.seg.clone()))
+                            })
                         };
-                        if let Some((_kind, path)) = target {
-                            // 图片 / 目录 / 回上层都走 `Viewer::open`：它按路径分流
-                            // （图片直接开、目录建 Gallery），与双击资源管理器同口径。
-                            self.viewer.borrow_mut().open(&path);
+                        if let Some((_kind, path, seg)) = target {
+                            if let Some(seg) = seg {
+                                // m367：压缩包层项走 archive::enter —— seg 为空 = 回上层，
+                                // 非空 = 进子层（source + 当前 segs + 这一 seg）。
+                                let cur = self
+                                    .viewer
+                                    .borrow()
+                                    .gallery_dir()
+                                    .and_then(crate::core::archive::here);
+                                if let Some((source, mut segs)) = cur {
+                                    if seg.is_empty() {
+                                        segs.pop();
+                                    } else {
+                                        segs.push(seg);
+                                    }
+                                    open_layer_in(&self.viewer, &source, &segs);
+                                }
+                            } else {
+                                // 普通目录：图片 / 目录 / 回上层都走 Viewer::open。
+                                self.viewer.borrow_mut().open(&path);
+                            }
                             ctx.mark_dirty();
                         }
                         return true;

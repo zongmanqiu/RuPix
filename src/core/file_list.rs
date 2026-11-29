@@ -40,7 +40,11 @@ pub struct Entry {
     /// 显示名（目录名 / 包名 / 文件名）。Parent 固定为 `..`。
     pub label: String,
     /// 落点路径：图片=文件；目录/子包=要进入的那层；Parent=父层。
+    /// 压缩包层里图片是落盘目录里的文件，子层的 path 同样指向落盘目录。
     pub path: PathBuf,
+    /// 压缩包层的进层段（`archive::enter` 的 seg）。普通目录项恒 `None`；
+    /// `Some` 时点击走 `open_layer_in(source, segs + seg)` 而不是 `Viewer::open(path)`。
+    pub seg: Option<String>,
 }
 
 impl Entry {
@@ -49,6 +53,7 @@ impl Entry {
             kind: Kind::Parent,
             label: "..".to_string(),
             path,
+            seg: None,
         }
     }
 
@@ -57,6 +62,22 @@ impl Entry {
             kind,
             label: label.into(),
             path,
+            seg: None,
+        }
+    }
+
+    /// 压缩包层的一项：带进层段（Parent 的 seg 是"回上层"的哨兵，由调用方解释）。
+    pub fn archive(
+        kind: Kind,
+        label: impl Into<String>,
+        path: PathBuf,
+        seg: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            path,
+            seg: Some(seg.into()),
         }
     }
 }
@@ -301,6 +322,24 @@ mod tests {
             "notes.txt 不认领 ⇒ 不进列表"
         );
         assert_eq!(got.len(), 4);
+    }
+
+    #[test]
+    fn archive_entries_carry_seg_for_layer_navigation() {
+        let source = PathBuf::from("album.zip");
+        let sub = Entry::archive(Kind::Dir, "chapter/", source.clone(), "chapter");
+        assert_eq!(sub.seg.as_deref(), Some("chapter"));
+        assert_eq!(sub.kind, Kind::Dir);
+
+        // 回上层用空 seg 作哨兵，与"进子层"区分（调用方 pop 末段）。
+        let mut up = Entry::parent(source.clone());
+        up.seg = Some(String::new());
+        assert_eq!(up.seg.as_deref(), Some(""));
+        assert!(up.seg.as_deref().unwrap().is_empty());
+
+        // 普通目录项不带 seg。
+        let plain = Entry::new(Kind::Image, "a.png", PathBuf::from("a.png"));
+        assert!(plain.seg.is_none());
     }
 
     #[test]
