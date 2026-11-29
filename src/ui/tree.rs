@@ -34,15 +34,25 @@ const INDENT: i32 = 13;
 const ICON: f32 = 11.0;
 const ICON_GAP: i32 = 6;
 
-/// 树在 `vw` 宽的内容区里该多宽。
+/// 树在 `vw` 宽的内容区里该多宽（m373：按用户选的**比例**）。
 ///
-/// 默认按 26% 取，夹在 [`TREE_MIN`, `TREE_W`]；但画面至少留 [`MIN_VIEW_W`]——
-/// 两者冲突时**让树窄下去**，而不是让它消失。
-pub fn width_for(vw: f32) -> f32 {
-    let want = (vw * 0.26).clamp(TREE_MIN, TREE_W);
-    // 极窄窗口（用户自己拉的）也别把画面挤没：最多占一半。
-    want.min((vw * 0.5).max(60.0))
+/// `share` 是占内容宽的比例（0.08..=0.30，见 config），夹进绝对区间
+/// [`SIDE_PANEL_PX_MIN`, `TREE_MAX`]；画面至少留 [`MIN_VIEW_W`]——
+/// 冲突时**让树窄下去**，不让它消失。默认 0.26 时与 m366 的 26% 一致。
+pub fn width_for(vw: f32, share: f32) -> f32 {
+    use crate::core::config::{SIDE_PANEL_PX_MIN, SIDE_VIEW_PX_MIN};
+    let by_pct = (vw * share).round();
+    let lo = SIDE_PANEL_PX_MIN as f32;
+    let hi = TREE_MAX.min(vw * FILE_LIST_SHARE_MAX);
+    let want = by_pct.clamp(lo, hi.max(lo));
+    // 画面至少留 MIN_VIEW_W：极窄窗口让树缩下去，不把画面挤没。
+    want.min((vw - SIDE_VIEW_PX_MIN as f32).max(lo.min(vw * 0.5)))
 }
+
+/// 左栏比例上限（30%，与 config 的 `FILE_LIST_RATIO_MAX` 同）。
+pub const FILE_LIST_SHARE_MAX: f32 = 0.30;
+/// 左栏绝对上限（比 m366 固定的 `TREE_W`=184 宽不少，但仍不挤占画面）。
+pub const TREE_MAX: f32 = 320.0;
 
 /// 树面板的矩形（**视口绝对坐标**，与命中同一套）。贴 `content` 的最左边一整条。
 pub fn panel(content: Rect, w: f32) -> Rect {
@@ -576,16 +586,29 @@ mod tests {
 
     #[test]
     fn width_shrinks_before_it_disappears() {
-        // 宽窗口：取到上限。
-        assert_eq!(width_for(1400.0), TREE_W);
-        // 常规 800：仍是上限（0.26 × 800 = 208 > 184）。
-        assert_eq!(width_for(800.0), TREE_W);
-        // 收窄：按 26% 走（500 × 0.26 = 130），不低于下限。
-        assert_eq!(width_for(500.0), 130.0);
-        assert!(width_for(440.0) >= TREE_MIN.min(440.0 * 0.5));
-        // 极窄：最多占一半，画面必须还剩下东西。
-        assert!(width_for(200.0) <= 100.0);
-        assert!(width_for(120.0) < 120.0);
+        // m373：默认 0.26 占比。宽窗口按绝对上限 TREE_MAX 收口。
+        assert_eq!(width_for(1400.0, 0.26), TREE_MAX);
+        // 常规 800：26% = 208（不再写死 184），仍在 96..320 内。
+        assert_eq!(width_for(800.0, 0.26), 208.0);
+        // 收窄：按 26% 走（500 × 0.26 = 130），不低于绝对下限。
+        assert_eq!(width_for(500.0, 0.26), 130.0);
+        assert_eq!(width_for(440.0, 0.26), (440.0_f32 * 0.26_f32).round());
+        // 极窄：画面至少留 SIDE_VIEW_PX_MIN，树缩下去但不消失。
+        assert!(width_for(200.0, 0.26) <= 100.0);
+        assert!(width_for(120.0, 0.26) < 120.0);
+    }
+
+    #[test]
+    fn width_follows_user_share_with_caps() {
+        use crate::core::config::{SIDE_PANEL_PX_MIN, SIDE_VIEW_PX_MIN as VIEW_MIN};
+        // 用户把比例拖到 30% 上限：1000 宽 → 300px。
+        assert_eq!(width_for(1000.0, 0.30), 300.0);
+        // 越界比例被夹：0.90 仍不超过 30% × 1000。
+        assert_eq!(width_for(1000.0, 0.90), 300.0);
+        // 极小比例被绝对下限兜住（96px），不会算出十几像素。
+        assert_eq!(width_for(1000.0, 0.001), SIDE_PANEL_PX_MIN as f32);
+        // 画面优先：600 宽、30% = 180，但画面至少留 VIEW_MIN → 树 ≤ 600−VIEW_MIN。
+        assert!(width_for(600.0, 0.30) <= (600.0 - VIEW_MIN as f32));
     }
 
     #[test]

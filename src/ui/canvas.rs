@@ -294,6 +294,26 @@ pub struct ImageCanvas {
     fl_cur_for: RefCell<Option<PathBuf>>,
     /// 正在拖列表的滚动指示（复用树的 `TreeScrub`：几何与换算同一套）。m370。
     fl_scrub: Cell<Option<TreeScrub>>,
+    /// m373：正在拖左栏右缘的宽度抓手（x 轴）。按下记指针 x 与当时宽度，
+    /// 移动时按位移改 share 写配置；与右侧信息面板的 SplitHandle 手感一致。
+    tree_width_scrub: Cell<Option<TreeWidthScrub>>,
+    /// m373：宽度抓手的热区几何（视口绝对坐标），绘制时存、pointer 命中时读。
+    tree_grip_at: Cell<Option<Rect>>,
+    /// m373：最近一帧的内容区宽度（绘制时写、拖动时读），保证"画多宽"与"算比例"
+    /// 用同一个基准；不能拿 work 宽替代——那会把 chrome 占位算进去。
+    canvas_content_w: Cell<i32>,
+}
+
+/// m373：左栏宽度抓手的拖动状态（x 轴；与 `TreeScrub` 的 y 轴滚动分开）。
+#[derive(Clone, Copy)]
+struct TreeWidthScrub {
+    grab_at: f32,
+    w0: f32,
+}
+
+/// 拖动 x → 目标宽度（逻辑 px）：按下时的偏移保证跟手不跳；夹取交给 `width_for`。
+fn tree_width_drag(s: &TreeWidthScrub, x: f32) -> f32 {
+    (s.w0 + (x - s.grab_at)).max(0.0)
 }
 
 /// 滚轮翻页档每张图需要的增量（一格 WHEEL_DELTA）。
@@ -1168,6 +1188,9 @@ impl ImageCanvas {
             fl_hover: Cell::new(None),
             fl_at: Cell::new(None),
             fl_filtering: Cell::new(false),
+            tree_width_scrub: Cell::new(None),
+            tree_grip_at: Cell::new(None),
+            canvas_content_w: Cell::new(0),
             fl_cur_row: Cell::new(None),
             fl_cur_for: RefCell::new(None),
             fl_scrub: Cell::new(None),
@@ -3522,8 +3545,12 @@ impl Widget for ImageCanvas {
             && self.config.borrow().file_list
             && !self.fl_entries.borrow().is_empty();
         let tree_on = !chrome::borderless() && !self.tree_nodes.borrow().is_empty();
+        // m373：存内容宽供拖动算比例用（与绘制同一基准）。
+        self.canvas_content_w.set(content.w);
         let tree_w = if file_list_on || tree_on {
-            tree::width_for(content.w as f32) as i32
+            // m373：左栏宽度按用户选的比例（config.file_list_ratio）；拖动抓手改的就是它。
+            let share = self.config.borrow().file_list_ratio;
+            tree::width_for(content.w as f32, share) as i32
         } else {
             0
         };
@@ -4212,6 +4239,25 @@ impl Widget for ImageCanvas {
             self.fl_at.set(None);
         }
 
+        // m373：左栏右缘画一条宽度抓手（视觉 1px + 左右各 8px 热区，与右侧面板
+        // SplitHandle 同款）。只在左栏真的显示时画；几何存下来给 pointer 命中。
+        self.tree_grip_at.set(if tree_w > 0 {
+            let gx = content.x + tree_w;
+            let gy = content.y;
+            let gh = content.h;
+            // 拖动中 / 悬停时给一条亮线，平时低调（次要色），不喧宾夺主。
+            let active = self.tree_width_scrub.get().is_some();
+            let c = if active {
+                tk::strip_thumb()
+            } else {
+                tk::panel_edge()
+            };
+            canvas.fill_rect(gx as f32 - 0.5, gy as f32, 1.0, gh as f32, &Paint::fill(c));
+            Some(Rect::new(gx - 8, gy, 16, gh))
+        } else {
+            None
+        });
+
         // ⑥ 底部缩略图条（常驻的一块地，已在前面从摆图区里扣掉）。
         *self.strip_items.borrow_mut() = if strip_on {
             // 先向状态机要"这一屏该显示哪几张"（顺带为缺图的发起后台解码），
@@ -4861,6 +4907,50 @@ impl ImageCanvas {
                     return true;
                 }
                 _ => {}
+            }
+        }
+        // m373：左栏宽度抓手——优先于其它命中。拖中 Move 改宽度，Up 收尾写配置；
+        // Down 落在 16px 热区才开始（锁定时禁用，与右侧 Handle 同口径）。
+        if let Some(s) = self.tree_width_scrub.get() {
+            match p.kind {
+                PointerKind::Move => {
+                    let w = tree_width_drag(&s, pos.0);
+                    let share = (w / self.canvas_content_w.get().max(1) as f32).clamp(
+                        crate::core::config::FILE_LIST_RATIO_MIN,
+                        crate::core::config::FILE_LIST_RATIO_MAX,
+                    );
+                    {
+                        let mut c = self.config.borrow_mut();
+                        if (c.file_list_ratio - share).abs() > 0.0001 {
+                            c.file_list_ratio = share;
+                            crate::core::config::mark_dirty();
+                        }
+                    }
+                    ctx.mark_dirty();
+                    return true;
+                }
+                PointerKind::Up => {
+                    self.tree_width_scrub.set(None);
+                    ctx.mark_dirty();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if p.kind == PointerKind::Down && p.button == MouseButton::Left && !self.chrome.locked.get()
+        {
+            if let Some(g) = self.tree_grip_at.get() {
+                if g.contains(windui::geometry::Point {
+                    x: pos.0 as i32,
+                    y: pos.1 as i32,
+                }) {
+                    let w0 = self.config.borrow().file_list_ratio
+                        * self.canvas_content_w.get().max(1) as f32;
+                    self.tree_width_scrub
+                        .set(Some(TreeWidthScrub { grab_at: pos.0, w0 }));
+                    ctx.mark_dirty();
+                    return true;
+                }
             }
         }
         match p.kind {
@@ -9423,5 +9513,23 @@ fn system_body(h: &Handles) -> Element {
         assert!(w as u64 * h as u64 <= COMPANION_MAX_PIXELS as u64);
         let (w, h) = companion_decode_box(Rect::new(0, 0, 1, 1), 0.1);
         assert!(w >= 1 && h >= 1, "极小 pane 不许算出 0×0");
+    }
+
+    // m373：宽度抓手拖动换算 —— 按下偏移保证跟手不跳。
+    #[test]
+    fn tree_width_drag_follows_pointer_without_jump() {
+        let s = TreeWidthScrub {
+            grab_at: 100.0,
+            w0: 200.0,
+        };
+        assert_eq!(tree_width_drag(&s, 100.0), 200.0, "原地不动不跳");
+        assert_eq!(tree_width_drag(&s, 150.0), 250.0, "右移 50 → 宽 250");
+        assert_eq!(tree_width_drag(&s, 60.0), 160.0, "左移 40 → 宽 160");
+        assert_eq!(
+            tree_width_drag(&s, 0.0),
+            100.0,
+            "拖到 x=0 左移 100 → 宽 100"
+        );
+        assert_eq!(tree_width_drag(&s, -500.0), 0.0, "继续左拖被夹到非负");
     }
 }

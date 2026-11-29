@@ -30,6 +30,10 @@ fn legacy_ini_loads_without_loss() {
 
     let expected = Config {
         stay_on_top: true,
+        // 旧 fixture 不含 m373 的两个 ratio 键、也没有旧 info_panel_width
+        // → 回默认占比（大屏按百分比变宽）。旧 width→ratio 迁移在 config.rs 单测覆盖。
+        info_panel_ratio: rupix_lib::core::config::INFO_PANEL_RATIO_DEFAULT,
+        file_list_ratio: rupix_lib::core::config::FILE_LIST_RATIO_DEFAULT,
         // 旧 fixture 的 double_click=3 原是「切换全屏」；2026-11-15 全屏退役后
         // 兼容臂把它读成「切换最大化」（写回恒 0/1/2，见 config.rs 的 from_index）。
         dbl_click: DblClick::Maximize,

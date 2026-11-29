@@ -28,7 +28,11 @@ use self::properties::MetaSignals;
 use super::chrome;
 use super::singleton;
 use super::tokens::{self, PanelColors};
-use crate::core::config::{self, Config, INFO_PANEL_W_DEFAULT, INFO_PANEL_W_MAX, INFO_PANEL_W_MIN};
+use crate::core::config::{
+    self, clamp_ratio as clamp_ratio_cfg, Config, INFO_PANEL_RATIO_DEFAULT, INFO_PANEL_RATIO_MAX,
+    INFO_PANEL_RATIO_MIN, INFO_PANEL_W_DEFAULT, INFO_PANEL_W_MAX, INFO_PANEL_W_MIN,
+    SIDE_PANEL_PX_MIN,
+};
 
 pub mod plugin_output;
 pub mod properties;
@@ -153,6 +157,10 @@ pub struct InfoPanel {
     /// 目标宽（逻辑 px，240..=4096，实际上限 = 内容宽的 50%）。窗口缩小时**不改**它，
     /// 恢复后回到用户选的那一档。
     pub width: Cell<i32>,
+    /// m373：面板占内容宽的比例（会话正本，来自 config.info_panel_ratio）。
+    /// 与 `width` 的关系：拖动改 ratio 时由像素反算 share；窗口缩放时由 share 重算像素
+    /// ——这就是"按百分比，大屏按比例变宽"的落点。
+    pub share: Cell<f32>,
     /// 当前实际可见（窄窗 / 无边框会压成 false）。
     pub visible: Cell<bool>,
     /// 根内容宽，由 `tick` 每拍回写；0 = 首帧还不知道。
@@ -190,6 +198,7 @@ impl InfoPanel {
         Self {
             open: Cell::new(false),
             width: Cell::new(INFO_PANEL_W_DEFAULT as i32),
+            share: Cell::new(INFO_PANEL_RATIO_DEFAULT),
             visible: Cell::new(false),
             content_w: Cell::new(0),
             ratio,
@@ -206,9 +215,11 @@ impl InfoPanel {
     /// 建窗时把持久偏好灌成会话态。之后本窗以本结构为真值，配置只作落点。
     pub fn init_from(&self, cfg: &Config) {
         self.open.set(cfg.info_panel);
-        let w = cfg
-            .info_panel_width
-            .clamp(INFO_PANEL_W_MIN, INFO_PANEL_W_MAX) as i32;
+        // m373：ratio 是宽度正本；旧 ini 只有像素宽时折算成比例（迁移一次，之后写回新键）。
+        let share = cfg.info_panel_ratio;
+        self.share.set(share);
+        let approx0 = (cfg.window_w.max(1) as f32 - 16.0).max(1.0) as i32;
+        let w = clamp_share_px(share, approx0).max(SIDE_PANEL_PX_MIN.min(approx0.max(1) / 2));
         self.width.set(w);
         for card in Card::ALL {
             let active = cfg.info_cards.iter().any(|id| card.matches_id(id));
@@ -229,7 +240,9 @@ impl InfoPanel {
         // 1000 宽窗里配 480 的目标宽会摆出 48% 的首帧，下一拍再跳回半宽。
         // 窗窄到面板本就不可见时不估——那几拍的比例没有消费方，留 `new()` 的初值即可。
         if wide {
-            let px = clamp_panel_px(w, approx);
+            // m373：用 share × 内容宽算首帧像素（与 tick 缩放分支同口径）。
+            let px = clamp_share_px(self.share.get(), approx);
+            self.width.set(px);
             let r = ratio_for_panel(px, approx);
             self.ratio.set(r);
             self.last_ratio.set(r);
@@ -266,7 +279,8 @@ impl InfoPanel {
         if cw <= 0 {
             return;
         }
-        let px = clamp_panel_px(self.width.get(), cw);
+        let px = clamp_share_px(self.share.get(), cw);
+        self.width.set(px);
         let r = ratio_for_panel(px, cw);
         self.ratio.set(r);
         self.last_ratio.set(r);
@@ -393,6 +407,8 @@ impl InfoPanel {
             let mut c = cfg.borrow_mut();
             c.info_panel = self.open.get();
             c.info_panel_width = self.width.get().clamp(PANEL_W_MIN, PANEL_W_MAX) as u32;
+            // m373：比例是正本，跟随会话 share 写回（像素键仍写，留作旧版可读）。
+            c.info_panel_ratio = self.share.get();
             // 只写"当前已知卡片"：未知 id（未来版本 / 已删卡片）不在这里续命。
             let mut active = Vec::new();
             let mut collapsed = Vec::new();
@@ -413,14 +429,23 @@ impl InfoPanel {
     /// 拖动过程中每拍写回目标宽。值没变就**不**碰配置——否则每帧都把防抖计时推后，
     /// 用户松手后要再等满 5 秒才落盘。
     pub fn persist_width(&self, cfg: &Rc<RefCell<Config>>) {
+        // m373：拖完写比例（正本）+ 像素（兼容）。值没变就不碰配置，避免每帧推后防抖。
+        let share = self.share.get();
         let w = self.width.get().clamp(PANEL_W_MIN, PANEL_W_MAX) as u32;
         // ★ 先把读数取出来再判：`if cfg.borrow().…` 的临时 `Ref` 在该语句结束时才释放，
         // 下面紧跟的 `borrow_mut` 稍有不慎就是 `RefCell already borrowed`（§七那条禁写）。
-        let current = cfg.borrow().info_panel_width;
-        if current == w {
+        let (cur_share, cur_w) = {
+            let c = cfg.borrow();
+            (c.info_panel_ratio, c.info_panel_width)
+        };
+        if (cur_share - share).abs() < 0.0001 && cur_w == w {
             return;
         }
-        cfg.borrow_mut().info_panel_width = w;
+        {
+            let mut c = cfg.borrow_mut();
+            c.info_panel_ratio = share;
+            c.info_panel_width = w;
+        }
         config::mark_dirty();
     }
 
@@ -445,9 +470,10 @@ impl InfoPanel {
             self.was_visible.set(false);
             return;
         }
-        // 刚变可见（打开 / 窄窗拉宽）：按目标宽重摆一次，别沿用旧比例。
+        // 刚变可见（打开 / 窄窗拉宽）：按 share × 内容宽重摆一次。
         if !self.was_visible.replace(true) {
-            let px = clamp_panel_px(self.width.get(), cw);
+            let px = clamp_share_px(self.share.get(), cw);
+            self.width.set(px);
             let r = ratio_for_panel(px, cw);
             self.ratio.set(r);
             self.last_ratio.set(r);
@@ -456,9 +482,9 @@ impl InfoPanel {
         }
         let r = self.ratio.get();
         if (r - self.last_ratio.get()).abs() > 0.0001 {
-            // 比例变了 = 用户拖了抓手：夹进允许范围，并把夹后的像素**记成新的目标宽**。
+            // 比例变了 = 用户拖了抓手：夹进百分比区间，反算 share 记成正本并写配置。
             let cur = panel_px(r, cw);
-            let px = clamp_panel_px(cur, cw);
+            let px = clamp_share_px(share_of_px(cur, cw), cw);
             if px != cur {
                 self.ratio.set(ratio_for_panel(px, cw));
                 ctx.mark_layout_dirty();
@@ -466,12 +492,23 @@ impl InfoPanel {
             self.last_ratio.set(self.ratio.get());
             if px != self.width.get() {
                 self.width.set(px);
-                self.persist_width(cfg);
             }
+            // m373：用户拖了就把 share 落定（即使 px 没变，比例口径也要更新）。
+            let new_share = clamp_ratio_cfg(
+                share_of_px(px, cw),
+                PANEL_SHARE_MIN,
+                PANEL_SHARE_MAX,
+                INFO_PANEL_RATIO_DEFAULT,
+            );
+            if (new_share - self.share.get()).abs() > 0.0001 {
+                self.share.set(new_share);
+            }
+            self.persist_width(cfg);
         } else {
-            // 比例没变 = 窗口缩放或稳定态：按目标宽反算。★ 这里**不改 `width`**，
-            // 于是窗口缩小时目标宽保留，拉回去仍回到用户选的那一档。
-            let desired = clamp_panel_px(self.width.get(), cw);
+            // m373 行为变化：比例没变 = 窗口缩放/稳定态——按 share × 新内容宽重算像素，
+            // 面板随窗口按比例变宽（不再是"保持固定像素"）。★ 不写配置（缩放不是用户拖动）。
+            let desired = clamp_share_px(self.share.get(), cw);
+            self.width.set(desired);
             let cur = panel_px(r, cw);
             if (cur - desired).abs() > 1 {
                 self.ratio.set(ratio_for_panel(desired, cw));
@@ -535,6 +572,25 @@ pub fn usable_w(content_w: i32) -> i32 {
 pub fn clamp_panel_px(px: i32, content_w: i32) -> i32 {
     let max = panel_max_px(content_w).max(PANEL_W_MIN);
     px.clamp(PANEL_W_MIN, max)
+}
+
+/// m373：面板占内容宽的**比例**区间（用户口径：按百分比限宽，大屏才不显得窄）。
+/// 下界 15% / 上界 50%（与 [`PANEL_MAX_SHARE`] 同）；窗口很窄时用绝对像素兜底，
+/// 免得 15% 算出十几像素、一行中文都放不下。
+pub const PANEL_SHARE_MIN: f32 = INFO_PANEL_RATIO_MIN;
+pub const PANEL_SHARE_MAX: f32 = INFO_PANEL_RATIO_MAX;
+
+/// 把"面板占比"夹进比例区间 + 绝对像素兜底，返回夹后的像素宽。
+pub fn clamp_share_px(share: f32, content_w: i32) -> i32 {
+    let by_pct = (share * content_w as f32).round() as i32;
+    let lo = SIDE_PANEL_PX_MIN.min(content_w.max(1) / 2);
+    let hi = (content_w as f32 * PANEL_SHARE_MAX).round() as i32;
+    by_pct.clamp(lo, hi.max(lo))
+}
+
+/// 像素宽 → 面板占比（与 [`ratio_for_panel`] 配套：ratio = 1 - share）。
+pub fn share_of_px(px: i32, content_w: i32) -> f32 {
+    (px as f32 / usable_w(content_w) as f32).clamp(0.0, 1.0)
 }
 
 /// 像素宽 → 画布占比（`Signal<f32>` 用的那一侧换算）。
@@ -1196,17 +1252,18 @@ mod tests {
         let cfg = crate::core::config::Config {
             window_w: 1000,
             info_panel: true,
-            info_panel_width: 480,
+            info_panel_ratio: 0.90, // 越界：应夹到 50% 上限
             ..crate::core::config::Config::default()
         };
         let info = InfoPanel::new();
         info.init_from(&cfg);
         let approx = 1000 - 16;
         assert_eq!(panel_max_px(approx), 492, "1000 宽窗的半宽上限");
+        // m373：按 share(50%) × 窗口宽算，再夹进绝对兜底 —— 比例上限生效。
         assert_eq!(
             panel_px(info.ratio.get(), approx),
-            clamp_panel_px(480, approx),
-            "种子比例必须已经夹进 240..=窄窗半宽"
+            clamp_share_px(PANEL_SHARE_MAX, approx),
+            "种子比例必须夹进 15%..=50% 上限"
         );
     }
 
@@ -1216,7 +1273,8 @@ mod tests {
         //   `clippy::field_reassign_with_default` 在 `2_scan.bat` 的 `-D warnings` 上判红。
         let cfg = crate::core::config::Config {
             info_panel: true,
-            info_panel_width: 420,
+            // m373：宽度正本是比例；默认窗宽 800，取 0.50 → 上限半宽 392。
+            info_panel_ratio: 0.50,
             info_cards: vec!["info".into()],
             info_cards_collapsed: vec!["info".into()],
             ..crate::core::config::Config::default()
@@ -1224,7 +1282,8 @@ mod tests {
         let info = InfoPanel::new();
         info.init_from(&cfg);
         assert!(info.open.get());
-        assert_eq!(info.width.get(), 420);
+        let approx = 800 - 16;
+        assert_eq!(info.width.get(), clamp_share_px(0.50, approx));
         assert!(info.info_active.get());
         assert!(!info.info_expanded.get());
     }
@@ -1649,7 +1708,7 @@ mod tests {
         crate::ui::chrome::set_borderless(false);
         let cfg = std::rc::Rc::new(std::cell::RefCell::new(crate::core::config::Config {
             info_panel: true,
-            info_panel_width: 300,
+            info_panel_ratio: 0.25, // 1200 宽下 25% = 300px
             ..crate::core::config::Config::default()
         }));
         let info = std::rc::Rc::new(InfoPanel::new());
@@ -1657,7 +1716,7 @@ mod tests {
         assert!(info.visible.get());
         run_tick(&info, &cfg, 1200);
         assert_eq!(info.content_w.get(), 1200);
-        assert_eq!(info.width.get(), 300, "首拍不改变目标宽");
+        assert_eq!(info.width.get(), 300, "首拍按 share×内容宽算 = 1200×25%");
         assert!((info.ratio.get() - ratio_for_panel(300, 1200)).abs() < 1e-6);
     }
 
@@ -1683,13 +1742,13 @@ mod tests {
         assert!((info.ratio.get() - ratio_for_panel(600, 1200)).abs() < 1e-6);
     }
 
-    /// 窗口缩窄：比例跟着重算，但目标宽保留用户选的那一档（拉宽后回来）。
+    /// m373 行为变化：窗口缩窄时面板**按 share 比例变宽**（不再是固定像素）。
     #[test]
-    fn tick_resize_keeps_target_width() {
+    fn tick_resize_scales_width_by_share() {
         crate::ui::chrome::set_borderless(false);
         let cfg = std::rc::Rc::new(std::cell::RefCell::new(crate::core::config::Config {
             info_panel: true,
-            info_panel_width: 300,
+            info_panel_ratio: 0.25,
             ..crate::core::config::Config::default()
         }));
         let info = std::rc::Rc::new(InfoPanel::new());
@@ -1701,9 +1760,15 @@ mod tests {
         info.last_ratio.set(info.ratio.get());
         run_tick(&info, &cfg, 800);
         assert_eq!(info.content_w.get(), 800);
-        assert_eq!(info.width.get(), 300, "缩放不改目标宽");
-        assert_eq!(cfg.borrow().info_panel_width, 300, "缩放不写配置");
-        assert!((info.ratio.get() - ratio_for_panel(300, 800)).abs() < 1e-6);
+        assert_eq!(info.width.get(), 200, "1200→800：25% 从 300px 缩到 200px");
+        assert!(
+            (cfg.borrow().info_panel_ratio - 0.25).abs() < 1e-6,
+            "缩放不写配置"
+        );
+        assert!(
+            (info.ratio.get() - ratio_for_panel(200, 800)).abs() < 1e-3,
+            "宽度已精确 200，ratio 容差放宽到 layout 的浮点精度"
+        );
     }
 
     /// 属性卡收起 / 关闭都要真的把面板变矮：卡片折叠只留标题行，关闭回到空态。

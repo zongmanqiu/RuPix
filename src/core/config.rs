@@ -629,6 +629,30 @@ pub const INFO_PANEL_W_MAX: u32 = 4096;
 /// 信息面板目标宽的出厂默认（逻辑 px）。
 pub const INFO_PANEL_W_DEFAULT: u32 = 300;
 
+// ── m373：两侧面板宽度改成"占内容宽的比例" ──────────────────────────
+// 用户口径：宽度限制按窗口宽度的百分比，大屏才不会显得面板太窄。
+/// 右侧信息面板占内容宽的比例（0..1）；默认 300px / 约 1580px 内容宽 ≈ 0.19。
+pub const INFO_PANEL_RATIO_DEFAULT: f32 = 0.19;
+/// 右侧面板比例下限（15%）与上限（50%，与 `PANEL_MAX_SHARE` 同）。
+pub const INFO_PANEL_RATIO_MIN: f32 = 0.15;
+pub const INFO_PANEL_RATIO_MAX: f32 = 0.50;
+/// 左侧文件面板占内容宽的比例；默认 26%（沿用 m366 的 0.26）。
+pub const FILE_LIST_RATIO_DEFAULT: f32 = 0.26;
+/// 左侧面板比例下限（8%）与上限（30%）。
+pub const FILE_LIST_RATIO_MIN: f32 = 0.08;
+pub const FILE_LIST_RATIO_MAX: f32 = 0.30;
+/// 两侧面板共同的绝对夹取（逻辑 px）：窗口再小也不让面板/画面消失。
+pub const SIDE_PANEL_PX_MIN: i32 = 96;
+pub const SIDE_VIEW_PX_MIN: i32 = 220;
+
+/// 把 0..1 的占比夹进 [lo, hi]；坏值（NaN / 越界）回退默认。
+pub fn clamp_ratio(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if !v.is_finite() {
+        return default;
+    }
+    v.clamp(lo, hi)
+}
+
 /// 窗口整体不透明度的可选区间（百分制）。
 ///
 /// 下限取 10 而不是 0：低于一成的窗口基本看不见边框，"窗口还在"这件事就无从判断，
@@ -977,6 +1001,11 @@ pub struct Config {
     /// 拖面板左缘改的就是它；存的是**目标宽**而不是比例——窗口缩小时面板跟着让位，
     /// 窗口恢复后仍回到用户选的那个宽度。
     pub info_panel_width: u32,
+    /// m373：右侧信息面板占内容宽的比例（ini 键 `info_panel_ratio`）。
+    /// 这是宽度的**正本**；`info_panel_width` 保留为旧版兼容读值（见 init_from 迁移）。
+    pub info_panel_ratio: f32,
+    /// m373：左侧文件面板占内容宽的比例（ini 键 `file_list_ratio`）。
+    pub file_list_ratio: f32,
     /// 面板里当前打开的卡片 id（分号分隔，ini 键 `info_cards`）。
     ///
     /// 空 = 空面板（默认）。存的是“当前开着哪些卡”，与设置页存收起侧的方向相反，
@@ -1057,6 +1086,8 @@ impl Default for Config {
             ui_cards_collapsed: Vec::new(),
             info_panel: false,
             info_panel_width: INFO_PANEL_W_DEFAULT,
+            info_panel_ratio: INFO_PANEL_RATIO_DEFAULT,
+            file_list_ratio: FILE_LIST_RATIO_DEFAULT,
             info_cards: Vec::new(),
             info_cards_collapsed: Vec::new(),
         }
@@ -1182,6 +1213,9 @@ impl Config {
         // 同一份 ini 换个排序结果就变）；只出现旧键时才采纳旧键。
         let mut legacy_show_title: Option<bool> = None;
         let mut minimal_explicit = false;
+        // m373 迁移：旧 ini 只有像素宽、没有新 ratio 键时，按窗口宽折算一次成比例。
+        let mut ratio_explicit = false;
+        let mut legacy_info_width: Option<u32> = None;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -1354,7 +1388,36 @@ impl Config {
                     cfg.info_panel_width = v
                         .parse::<i64>()
                         .map(|n| n.clamp(INFO_PANEL_W_MIN as i64, INFO_PANEL_W_MAX as i64) as u32)
-                        .unwrap_or(INFO_PANEL_W_DEFAULT)
+                        .unwrap_or(INFO_PANEL_W_DEFAULT);
+                    legacy_info_width = Some(cfg.info_panel_width);
+                }
+                // m373：比例是宽度正本；坏值回默认、越界夹紧（与像素键同口径）。
+                "info_panel_ratio" => {
+                    cfg.info_panel_ratio = v
+                        .parse::<f32>()
+                        .map(|n| {
+                            clamp_ratio(
+                                n,
+                                INFO_PANEL_RATIO_MIN,
+                                INFO_PANEL_RATIO_MAX,
+                                INFO_PANEL_RATIO_DEFAULT,
+                            )
+                        })
+                        .unwrap_or(INFO_PANEL_RATIO_DEFAULT);
+                    ratio_explicit = true;
+                }
+                "file_list_ratio" => {
+                    cfg.file_list_ratio = v
+                        .parse::<f32>()
+                        .map(|n| {
+                            clamp_ratio(
+                                n,
+                                FILE_LIST_RATIO_MIN,
+                                FILE_LIST_RATIO_MAX,
+                                FILE_LIST_RATIO_DEFAULT,
+                            )
+                        })
+                        .unwrap_or(FILE_LIST_RATIO_DEFAULT)
                 }
                 // 卡 id 表与 `ui_cards` 同一套写法：分号切分、去空白、丢空串（顺序照原样）。
                 "info_cards" => {
@@ -1424,6 +1487,21 @@ impl Config {
                 cfg.minimal_mode = show;
             }
         }
+        // m373 迁移：旧 ini 没写 info_panel_ratio、但写了旧像素宽时，按窗宽折算一次。
+        // 用与 UI 层 init_from 相同的基准（window_w - 16）与同一组比例夹取，避免
+        // 升级后首帧跳变；新 ratio 键显式出现时恒以它为准，与 ini 行序无关。
+        if !ratio_explicit {
+            if let Some(old_w) = legacy_info_width {
+                let approx = (cfg.window_w.max(1) as f32 - 16.0).max(1.0);
+                let share = old_w as f32 / approx;
+                cfg.info_panel_ratio = clamp_ratio(
+                    share,
+                    INFO_PANEL_RATIO_MIN,
+                    INFO_PANEL_RATIO_MAX,
+                    INFO_PANEL_RATIO_DEFAULT,
+                );
+            }
+        }
         cfg
     }
 
@@ -1454,13 +1532,26 @@ impl Config {
         let info_panel_width = self
             .info_panel_width
             .clamp(INFO_PANEL_W_MIN, INFO_PANEL_W_MAX);
+        // m373：比例也夹一次；写 4 位小数（够 0.01% 精度，且定长便于 diff）。
+        let info_panel_ratio = clamp_ratio(
+            self.info_panel_ratio,
+            INFO_PANEL_RATIO_MIN,
+            INFO_PANEL_RATIO_MAX,
+            INFO_PANEL_RATIO_DEFAULT,
+        );
+        let file_list_ratio = clamp_ratio(
+            self.file_list_ratio,
+            FILE_LIST_RATIO_MIN,
+            FILE_LIST_RATIO_MAX,
+            FILE_LIST_RATIO_DEFAULT,
+        );
         let prefetch_depth = self.prefetch_depth.clamp(1, PREFETCH_DEPTH_MAX);
         let body = format!(
             "stay_on_top={}\ndouble_click={}\nslide_interval={}\nanim_speed={}\nanim_autoplay={}\nminimal_mode={}\n\
              checker={}\nfilmstrip={}\nfile_list={}\nfilmstrip_left={}\nlocked={}\n\
              long_image_fit={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
-             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
+             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
             self.stay_on_top as i32,
             self.dbl_click.index(),
             self.slide_interval,
@@ -1516,6 +1607,8 @@ impl Config {
             self.ui_cards_collapsed.join(";"),
             self.info_panel as i32,
             info_panel_width,
+            info_panel_ratio,
+            file_list_ratio,
             self.info_cards.join(";"),
             self.info_cards_collapsed.join(";"),
         );
@@ -1853,8 +1946,13 @@ hotkeys={hotkeys}
 # 右侧信息面板（1 开 / 0 关；面板默认空，点「属性」才加卡）
 info_panel=0
 
-# 信息面板目标宽（逻辑 px，240..4096；拖面板左缘调整，实际上限为窗口半宽）
+# 信息面板目标宽（逻辑 px，240..4096；旧版遗留，新版宽度以 ratio 为准）
 info_panel_width=300
+
+# 两侧面板宽度（占内容宽比例）：右栏 0.15..0.50、左栏 0.08..0.30
+# 用比例而非固定像素——窗口拉大时面板按比例变宽，大屏不会显得窄
+info_panel_ratio=0.1900
+file_list_ratio=0.2600
 
 # 信息面板里打开的卡片 id，分号分隔（留空 = 空面板）
 info_cards=
@@ -1876,7 +1974,7 @@ info_cards_collapsed=
 ///   ★ 写在 UI 写点处的 `ini 键：<名>` 注释是**给人导航的约定，没有测试读它**（2026-10-24 实测：
 ///   20 个键里 13 个标了，没标的是 `double_click`、`filmstrip`、`locked`、`long_image_fit`、
 ///   `decoders_disabled`、`window_w`、`window_h`）——别把它当成门禁。
-pub const ALL_KEYS: [&str; 56] = [
+pub const ALL_KEYS: [&str; 58] = [
     "stay_on_top",
     "double_click",
     "slide_interval",
@@ -1931,6 +2029,8 @@ pub const ALL_KEYS: [&str; 56] = [
     "ui_cards",
     "info_panel",
     "info_panel_width",
+    "info_panel_ratio",
+    "file_list_ratio",
     "info_cards",
     "info_cards_collapsed",
 ];
@@ -2155,6 +2255,36 @@ mod tests {
     }
 
     /// 临时文件路径（按 pid 区分，多个测试并行跑不会互相踩）。
+    /// m373：旧 ini 只有像素宽（没有 ratio 键）时，按窗宽折算成比例；
+    /// 新 ratio 键显式出现时恒以它为准，与行序无关。
+    #[test]
+    fn legacy_panel_width_migrates_to_ratio() {
+        // 旧值 400，窗宽 1016 → 基准 1000 → share 0.40，夹进 15%..50%。
+        let p = temp_ini("legacy_ratio");
+        std::fs::write(&p, "window_w=1016\ninfo_panel_width=400\n").unwrap();
+        let c = Config::load_from(&p);
+        assert!(
+            (c.info_panel_ratio - 0.40).abs() < 1e-3,
+            "旧 width 400 折成 0.40"
+        );
+
+        // 显式 ratio 优先：即使旧 width 也在，仍用新键。
+        let p2 = temp_ini("explicit_ratio");
+        std::fs::write(
+            &p2,
+            "window_w=1016\ninfo_panel_ratio=0.2200\ninfo_panel_width=400\n",
+        )
+        .unwrap();
+        let c2 = Config::load_from(&p2);
+        assert!((c2.info_panel_ratio - 0.22).abs() < 1e-3, "新 ratio 键胜出");
+
+        // 越界旧值夹进比例上限 50%。
+        let p3 = temp_ini("legacy_ratio_cap");
+        std::fs::write(&p3, "window_w=1016\ninfo_panel_width=900\n").unwrap();
+        let c3 = Config::load_from(&p3);
+        assert!((c3.info_panel_ratio - INFO_PANEL_RATIO_MAX).abs() < 1e-6);
+    }
+
     fn temp_ini(tag: &str) -> std::path::PathBuf {
         crate::core::paths::test_scratch_root().join(format!(
             "rupix_{}_{}.ini",
