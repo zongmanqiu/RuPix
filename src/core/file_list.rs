@@ -48,10 +48,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// 返回上层的一行。`label` 写中文而不写 `..`：m369 用户真机反馈"得有一个返回
+    /// 上层的吧"——`..` 是 Unix 惯例，中文界面里认不出来，等于没有入口。
     pub fn parent(path: PathBuf) -> Self {
         Self {
             kind: Kind::Parent,
-            label: "..".to_string(),
+            label: PARENT_LABEL.to_string(),
             path,
             seg: None,
         }
@@ -145,8 +147,11 @@ pub fn build(entries: Vec<Entry>, parent: Option<PathBuf>) -> Vec<Entry> {
 }
 
 /// 包含匹配（不区分大小写），空查询 = 全列。
+///
+/// ★ Parent 恒命中：过滤是筛文件名，不该把"返回上层"这个**导航入口**一起筛掉——
+/// 否则筛一次就出不了这层（m369 真机反馈）。它排在最首，不碍读。
 pub fn matches(e: &Entry, query: &str) -> bool {
-    if query.trim().is_empty() {
+    if query.trim().is_empty() || e.kind == Kind::Parent {
         return true;
     }
     let q = query.trim().to_lowercase();
@@ -183,6 +188,9 @@ pub fn move_cursor(cur: usize, delta: isize, len: usize) -> usize {
 
 /// 无结果提示（浮层与单测共用唯一真源）。
 pub const EMPTY_HINT: &str = "没有匹配的文件";
+
+/// "返回上层"那行的显示名（唯一真源：条目构造与单测都读它）。
+pub const PARENT_LABEL: &str = "..  返回上层";
 
 /// 从一次目录枚举的结果里分类出当前层的项（纯函数，IO 在调用方）。
 ///
@@ -249,7 +257,7 @@ mod tests {
                 Kind::Image,
             ]
         );
-        assert_eq!(es[0].label, "..");
+        assert_eq!(es[0].label, PARENT_LABEL);
     }
 
     #[test]
@@ -266,10 +274,21 @@ mod tests {
     #[test]
     fn filter_is_case_insensitive_and_contains() {
         let es = sample();
-        assert_eq!(hit_count(&es, "IMG"), 2, "img2/img10 都命中");
-        assert_eq!(hit_count(&es, "sub"), 1);
+        // 每条都算上恒命中的 Parent（见下一条测试），所以比"纯命中数"多 1。
+        assert_eq!(hit_count(&es, "IMG"), 3, "img2/img10 + 恒命中的返回上层");
+        assert_eq!(hit_count(&es, "sub"), 2);
         assert_eq!(hit_count(&es, ""), es.len(), "空查询全列");
-        assert_eq!(hit_count(&es, "zzz"), 0);
+        assert_eq!(hit_count(&es, "zzz"), 1, "只筛剩返回上层，不是空表");
+    }
+
+    /// m369 真机回归：过滤词不该把"返回上层"这个导航入口筛掉——否则筛一次就出不了这层。
+    #[test]
+    fn filter_never_drops_parent_row() {
+        let es = sample();
+        let v = visible(&es, "img1", 0, 20);
+        assert_eq!(v.len(), 2, "img10 + 返回上层");
+        assert_eq!(v[0].kind, Kind::Parent, "恒在第一行");
+        assert_eq!(v[1].label, "img10.png");
     }
 
     #[test]

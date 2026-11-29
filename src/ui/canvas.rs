@@ -3444,7 +3444,11 @@ impl Widget for ImageCanvas {
                             fl.push(e);
                             None
                         }
-                        Some(_) => None, // 已在包根，没有更上一层
+                        // ★ m369：**包根也要能回上一层**——回包**所在目录**，不是落盘
+                        //   临时目录的父级（那是个 temp 路径，进去了没意义）。
+                        //   原先这里写 None，等于进了包就出不来，用户真机反馈"得有一个
+                        //   返回上层的吧"就是这个缺口。
+                        Some((source, _)) => source.parent().map(Path::to_path_buf),
                         None => d.parent().map(Path::to_path_buf),
                     };
                     build(fl, parent_path)
