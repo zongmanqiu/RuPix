@@ -302,6 +302,11 @@ pub struct ImageCanvas {
     /// m373：最近一帧的内容区宽度（绘制时写、拖动时读），保证"画多宽"与"算比例"
     /// 用同一个基准；不能拿 work 宽替代——那会把 chrome 占位算进去。
     canvas_content_w: Cell<i32>,
+    /// m375：无图时的文件面板浏览目录（最近文件所在目录 / exe 目录），**惰性算一次**。
+    /// `None` = 还没算；`Some(Option<..>)` = 已算过（内层 `None` = 连兜底都没有）。
+    /// 不缓存就会每帧 `recent::list()`（clone 整个 Vec）+ `current_exe()`（系统调用），
+    /// 违反"绘制路径不读文件系统"的纪律（m374 埋的雷）。
+    boot_browse_dir: RefCell<Option<Option<PathBuf>>>,
 }
 
 /// m373：左栏宽度抓手的拖动状态（x 轴；与 `TreeScrub` 的 y 轴滚动分开）。
@@ -321,12 +326,36 @@ fn tree_width_drag(s: &TreeWidthScrub, x: f32) -> f32 {
 /// 用户口径：没打开图片时也要显示文件面板——用「最近打开的文件所在目录」作浏览起点，
 /// 首次启动没有历史则退到 exe 所在目录。有当前图（含空目录 gallery）时仍跟 gallery_dir。
 /// 这样面板恒有父目录可返回、恒有内容可点，不会整块消失。
-fn browse_dir(viewer: &Viewer) -> Option<PathBuf> {
-    browse_dir_from(
-        viewer.gallery_dir(),
-        crate::core::recent::list().into_iter().next(),
-        std::env::current_exe().ok(),
-    )
+fn browse_dir(
+    viewer: &Viewer,
+    boot: &std::cell::RefCell<Option<Option<PathBuf>>>,
+) -> Option<PathBuf> {
+    if let Some(d) = viewer.gallery_dir() {
+        return Some(d.to_path_buf());
+    }
+    // 无图：兜底目录只算一次（recent::list + current_exe 都不该每帧跑）。
+    boot.borrow_mut()
+        .get_or_insert_with(|| {
+            let dir = browse_dir_from(
+                None,
+                crate::core::recent::list().into_iter().next(),
+                std::env::current_exe().ok(),
+            );
+            // 算出来的目录可能已被删（最近文件所在目录整个没了）：失效就退到 exe 目录。
+            valid_or_fallback(dir, std::env::current_exe().ok())
+        })
+        .clone()
+}
+
+/// 目录有效性校验：`dir` 存在且是目录就用它，否则退到 `exe` 所在目录（也须存在）。
+/// 抽成纯逻辑便于单测（`is_dir` 的 IO 只在真实调用时发生）。
+fn valid_or_fallback(dir: Option<PathBuf>, exe: Option<PathBuf>) -> Option<PathBuf> {
+    match dir {
+        Some(d) if d.is_dir() => Some(d),
+        _ => exe
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|d| d.is_dir()),
+    }
 }
 
 /// `browse_dir` 的纯逻辑：优先级 当前图目录 → 最近文件所在目录 → exe 目录。
@@ -1222,6 +1251,7 @@ impl ImageCanvas {
             tree_width_scrub: Cell::new(None),
             tree_grip_at: Cell::new(None),
             canvas_content_w: Cell::new(0),
+            boot_browse_dir: RefCell::new(None),
             fl_cur_row: Cell::new(None),
             fl_cur_for: RefCell::new(None),
             fl_scrub: Cell::new(None),
@@ -3441,7 +3471,7 @@ impl Widget for ImageCanvas {
         // m374：没打开图片时也显示文件面板——浏览目录退到最近文件所在目录 / exe 目录。
         let gallery_dir = {
             let v = self.viewer.borrow();
-            browse_dir(&v)
+            browse_dir(&v, &self.boot_browse_dir)
         };
         // m372：改排序也要重排左栏——rare 的显式动作，与换目录走同一条重建路径
         // （树重读一次很便宜；不值得为它拆两套状态机）。
@@ -9601,5 +9631,26 @@ fn system_body(h: &Handles) -> Element {
         );
         // 全无：None（极端）。
         assert_eq!(browse_dir_from(None, None, None), None);
+    }
+
+    // m375：兜底目录有效性——存在的目录留下，不存在的退到 exe 目录。
+    #[test]
+    fn valid_or_fallback_rejects_missing_dir() {
+        use std::path::PathBuf;
+        // 用 crate 根（manifest dir）作为"确实存在的目录"，一个必然不存在的作为失效值。
+        let exists = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let missing = exists.join("__no_such_dir_m375__");
+        // exe 的父目录必须是真实存在的目录（这里用 manifest dir 自身），
+        // 否则 fallback 的 `is_dir()` 过滤会把它丢掉，测的就不是回落逻辑了。
+        let exe = exists.join("rupix_m375_dummy.exe");
+        // 有效目录：原样返回。
+        assert_eq!(
+            valid_or_fallback(Some(exists.clone()), Some(exe.clone())),
+            Some(exists.clone())
+        );
+        // 失效目录：退到 exe 所在目录（manifest dir 存在）。
+        assert_eq!(valid_or_fallback(Some(missing), Some(exe)), Some(exists));
+        // 连兜底目录都没有：None。
+        assert_eq!(valid_or_fallback(None, None), None);
     }
 }
