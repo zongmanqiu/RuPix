@@ -193,6 +193,23 @@ pub fn use_cross() {
     }
 }
 
+/// 左右拖动光标（`IDC_SIZEWE`）——面板边界抓手的悬停/拖动反馈（m381）。
+///
+/// 与右侧信息面板的 `SplitHandle` 完全一致：框架那个控件 `cursor()` 返回
+/// `CursorShape::SizeWE`，在 `WM_SETCURSOR` 里就设成这枚箭头。左栏是自己处理
+/// 事件的，得手动设——否则用户悬停在左栏边界上看到的是普通箭头，右栏却是
+/// 左右箭头，两处手感对不上。
+pub fn use_size_we() {
+    // IDC_SIZEWE 是系统预定义资源（MAKEINTRESOURCE(32644)）；windows crate 没导出这个
+    // 名字，按 `PCWSTR` 直接指过去（低 16 位当资源 id，与框架内部同一种做法）。
+    unsafe {
+        let id = windows::core::PCWSTR(32644 as *const u16);
+        if let Ok(c) = LoadCursorW(None, id) {
+            let _ = SetCursor(Some(c));
+        }
+    }
+}
+
 /// RGBA8 → 32bpp DIB → `CreateIconIndirect`。
 ///
 /// 掩码位图全 0：单色掩码里 0 表示"看彩色位图"，透明与否全交给 alpha 通道。

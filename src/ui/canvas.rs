@@ -4895,6 +4895,20 @@ impl ImageCanvas {
             crate::platform::cursor::use_cross();
             return;
         }
+        // m381：左栏右缘抓手 —— 悬停或正在拖宽度，光标都给左右箭头，与右侧信息面板的
+        //   `SplitHandle`（`CursorShape::SizeWE`）一致。拖动中不看位置：指针可能已经拖出
+        //   那条 16dp 热区，光标不能中途掉回箭头。
+        if self.tree_width_scrub.get().is_some()
+            || self.tree_grip_at.get().is_some_and(|g| {
+                g.contains(windui::geometry::Point {
+                    x: pos.0 as i32,
+                    y: pos.1 as i32,
+                })
+            })
+        {
+            crate::platform::cursor::use_size_we();
+            return;
+        }
         // 图片拖动中不看位置：指针可能已经拖出画布，手型要一直握着。
         // ★ 条拖动 / 拖滚动指示**不在此列**：那两样拖的是列表，给抓手就会让
         //   "手型停在条上"一路带到窗口边框（缩放光标出不来的直接成因）。
@@ -5062,6 +5076,9 @@ impl ImageCanvas {
                 }
                 PointerKind::Up => {
                     self.tree_width_scrub.set(None);
+                    // m381：松手后按指针当前位置复位光标——还在热区就保持左右箭头，
+                    //   已拖离就回到箭头/手型。不刷会停在左右箭头上，直到下次移动。
+                    self.sync_hand(pos);
                     ctx.mark_dirty();
                     return true;
                 }
