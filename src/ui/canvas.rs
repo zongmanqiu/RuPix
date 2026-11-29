@@ -4356,14 +4356,18 @@ impl Widget for ImageCanvas {
                             return true;
                         }
                         Key::Up | Key::Down => {
-                            let n = {
+                            // m371：↑↓ 跳过灰色不可解码行，游标只停可选行。
+                            let d = if k.key == Key::Up { -1 } else { 1 };
+                            let cur = {
                                 let e = self.fl_entries.borrow();
                                 let q = self.fl_query.borrow();
-                                crate::core::file_list::hit_count(&e, q.trim())
+                                crate::core::file_list::move_cursor_selectable(
+                                    &e,
+                                    q.trim(),
+                                    self.fl_cursor.get(),
+                                    d,
+                                )
                             };
-                            let d = if k.key == Key::Up { -1 } else { 1 };
-                            let cur =
-                                crate::core::file_list::move_cursor(self.fl_cursor.get(), d, n);
                             self.fl_cursor.set(cur);
                             ctx.mark_dirty();
                             return true;
@@ -4376,7 +4380,9 @@ impl Widget for ImageCanvas {
                                     .iter()
                                     .filter(|x| crate::core::file_list::matches(x, q.trim()))
                                     .collect();
+                                // m371：灰色不可解码项按 Enter 不打开（与点击同一口径）。
                                 hits.get(self.fl_cursor.get())
+                                    .filter(|x| x.kind.actionable())
                                     .map(|x| (x.path.clone(), x.seg.clone()))
                             };
                             if let Some((path, seg)) = target {
@@ -5415,7 +5421,11 @@ impl ImageCanvas {
                                 hits.get(i).map(|e| (e.kind, e.path.clone(), e.seg.clone()))
                             })
                         };
-                        if let Some((_kind, path, seg)) = target {
+                        // m371：点到灰色不可解码项 = 什么都不做（游标由 ↑↓ 保证不落在它上面，
+                        // 但这里再挡一层：行号错位等意外情况下也不能打开一个非图片）。
+                        if let Some((_kind, path, seg)) =
+                            target.filter(|(kind, _, _)| kind.actionable())
+                        {
                             if let Some(seg) = seg {
                                 // m367：压缩包层项走 archive::enter —— seg 为空 = 回上层，
                                 // 非空 = 进子层（source + 当前 segs + 这一 seg）。

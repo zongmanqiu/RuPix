@@ -417,6 +417,19 @@ fn icon_file(canvas: &mut dyn Canvas, kind: FileKind, x: f32, y: f32, c: Color) 
                 &Paint::fill(tk::tree_bg()),
             );
         }
+        FileKind::Other => {
+            // 不认领的文件（m371）：一个空心的小方框 —— 与图片的实心方框区分，
+            // 一眼看出"这不归它管"。颜色由调用方传 muted，整行置灰。
+            canvas.stroke_round_rect(
+                x + 1.0,
+                y + 1.0,
+                ICON - 2.0,
+                ICON - 2.0,
+                1.0,
+                1.0,
+                &Paint::fill(c),
+            );
+        }
     }
 }
 
@@ -436,11 +449,12 @@ pub fn paint_file_list(
     if entries.is_empty() || panel.w <= 0 || panel.h <= 0 {
         return;
     }
-    // 命中表：与 canvas 侧 visible() 同源；这里只重画可见的那几行。
-    let q = query.trim().to_lowercase();
+    // 命中表：★ m371 统一走 `file_list::matches`——与 canvas 侧的点击 / ↑↓ / 高亮
+    // 完全同源。原先这里手写了一套 filter（Parent 不恒命中），正是 m370 行号错位
+    // 那类"同一判断两处实现"的隐患；加了灰行后更不能留两份。
     let hits: Vec<&FileEntry> = entries
         .iter()
-        .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q))
+        .filter(|e| crate::core::file_list::matches(e, query))
         .collect();
     let cap = capacity(panel.h, false);
     if hits.is_empty() {
@@ -493,7 +507,8 @@ pub fn paint_file_list(
         }
         let ix = r.x as f32;
         let iy = r.y as f32 + (ROW_H as f32 - ICON) / 2.0;
-        let c = if entry.kind == FileKind::Parent {
+        let c = if entry.kind == FileKind::Parent || entry.kind == FileKind::Other {
+            // m371：不可解码的文件与"返回上层"同用次要色——整行置灰，与可选行一眼可分。
             tk::overlay_text_muted()
         } else {
             tk::overlay_text_active()

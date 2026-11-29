@@ -24,10 +24,15 @@ pub enum Kind {
     Pack,
     /// 图片文件。
     Image,
+    /// 非图片 / 本程序不认领的后缀（m371：用户真机要求"所有文件都显示"）。
+    /// 列表里置灰、不可打开，但保留列名——这样返回上层后那层哪怕只有 .txt，
+    /// 面板也不会整块收起（entries 非空），用户仍能看见"返回上层"。
+    Other,
 }
 
 impl Kind {
     /// 这一项能不能"打开"（进层 / 看图）。Parent 也返回 true（回上层）。
+    /// `Other`（不认领的文件）恒 false：看得见、选不得。
     pub fn actionable(self) -> bool {
         matches!(self, Kind::Parent | Kind::Dir | Kind::Pack | Kind::Image)
     }
@@ -85,13 +90,15 @@ impl Entry {
 }
 
 /// 排序键：Parent 恒首；其余同类型按自然序（不区分大小写），类型间固定顺序
-/// 目录 → 子包 → 图片。这样"图片夹在目录中间"不会因枚举次序变化而抖。
+/// 目录 → 子包 → 图片 → 其他文件（m371 置灰项沉底，不挤占图片的位置）。
+/// 这样"图片夹在目录中间"不会因枚举次序变化而抖。
 fn sort_key(e: &Entry) -> (u8, String) {
     let rank = match e.kind {
         Kind::Parent => 0,
         Kind::Dir => 1,
         Kind::Pack => 2,
         Kind::Image => 3,
+        Kind::Other => 4,
     };
     (rank, e.label.to_lowercase())
 }
@@ -186,6 +193,29 @@ pub fn move_cursor(cur: usize, delta: isize, len: usize) -> usize {
     (((cur as isize + delta) % n + n) % n) as usize
 }
 
+/// 带"跳过不可选项"的 ↑↓ 游标移动（m371）。
+///
+/// 与 `visible` / `hit_count` 同源同序：先走一格，再沿同方向跳过所有
+/// `!actionable()` 的灰行，最多绕命中表一圈。Parent 恒命中且 actionable，
+/// 所以只要表非空必能落到可选行；极端情况（全灰且无 Parent）退回夹取后的格。
+pub fn move_cursor_selectable(entries: &[Entry], query: &str, cur: usize, delta: isize) -> usize {
+    let hits: Vec<&Entry> = entries.iter().filter(|e| matches(e, query)).collect();
+    let n = hits.len();
+    if n == 0 {
+        return 0;
+    }
+    let nz = n as isize;
+    let step = if delta < 0 { -1isize } else { 1 };
+    let mut i = ((cur as isize + delta) % nz + nz) % nz;
+    for _ in 0..n {
+        if hits[i as usize].kind.actionable() {
+            return i as usize;
+        }
+        i = (i + step) % nz;
+    }
+    i as usize
+}
+
 /// 无结果提示（浮层与单测共用唯一真源）。
 pub const EMPTY_HINT: &str = "没有匹配的文件";
 
@@ -195,8 +225,12 @@ pub const PARENT_LABEL: &str = "..  返回上层";
 /// 从一次目录枚举的结果里分类出当前层的项（纯函数，IO 在调用方）。
 ///
 /// `classified(label) -> Option<Kind>` 由 UI 层用 `formats::declared_exts()` /
-/// `archive::is_archive` 判定；返回 `None` 的项（无后缀 / 不认领）不进列表——
-/// 与 `gallery::listing` 同口径：目录清单只列认得的图片，不被 `.txt` 之类淹没。
+/// `archive::is_archive` 判定；返回 `None` 的项（无后缀 / 不认领）记成 `Kind::Other`
+/// —— **m371 用户真机要求"所有文件都显示"**：置灰、不可打开，但仍占一行。
+/// 这样那层哪怕只有 `.txt`，`entries` 也非空、面板不会整块收起，"返回上层"还看得见。
+///
+/// 注意：这改变了 m366 的旧口径（原先不认领的直接丢弃，与 `gallery::listing`
+/// 同口径）。看图清单只列认得的图片没变；**左侧文件列表**如今是全量目录视图。
 ///
 /// 参数 `is_dir` 来自 `read_dir` 已经递到手的 `DirEntry::file_type()`，不为分类再 stat 一遍。
 pub fn classify_layer<F>(raw: Vec<(String, PathBuf, bool)>, classified: F) -> Vec<Entry>
@@ -212,7 +246,8 @@ where
                 Some(Kind::Pack) => Kind::Pack,
                 Some(Kind::Image) => Kind::Image,
                 // 子目录后缀的压缩包在这里当作 Pack（read_dir 把它当文件）。
-                _ => continue,
+                // 其余一律 Other：置灰不可选，但保留列名（m371）。
+                _ => Kind::Other,
             }
         };
         out.push(Entry::new(kind, label, path));
@@ -316,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_layer_splits_dirs_packs_images_and_drops_unclaimed() {
+    fn classify_layer_keeps_unclaimed_as_other_at_the_bottom() {
         use std::path::PathBuf;
         let raw = vec![
             ("sub".to_string(), PathBuf::from("sub"), true),
@@ -337,10 +372,53 @@ mod tests {
         let kinds: Vec<Kind> = got.iter().map(|e| e.kind).collect();
         assert_eq!(
             kinds,
-            vec![Kind::Parent, Kind::Dir, Kind::Pack, Kind::Image,],
-            "notes.txt 不认领 ⇒ 不进列表"
+            vec![
+                Kind::Parent,
+                Kind::Dir,
+                Kind::Pack,
+                Kind::Image,
+                Kind::Other,
+            ],
+            "m371：notes.txt 不认领 ⇒ Other 沉底但保留，不丢弃"
         );
-        assert_eq!(got.len(), 4);
+        assert_eq!(got.len(), 5);
+        assert!(!got.last().unwrap().kind.actionable(), "Other 不可打开");
+    }
+
+    /// m371 真机：只有非图片文件的层，classify 后也不是空表 ⇒ 面板不收。
+    #[test]
+    fn unclaimed_only_layer_is_not_empty() {
+        let raw = vec![
+            ("notes.txt".to_string(), PathBuf::from("notes.txt"), false),
+            ("readme.md".to_string(), PathBuf::from("readme.md"), false),
+        ];
+        let got = classify_layer(raw, |_| None);
+        assert_eq!(got.len(), 2, "全是非图片也占行，面板有内容可显示");
+        assert!(got.iter().all(|e| e.kind == Kind::Other));
+    }
+
+    /// m371：↑↓ 跳过灰色不可选项，只停在可选行上。
+    #[test]
+    fn cursor_skips_non_actionable_entries() {
+        let es = build(
+            vec![
+                e(Kind::Image, "a.png"),
+                e(Kind::Other, "notes.txt"),
+                e(Kind::Other, "todo.md"),
+                e(Kind::Image, "b.png"),
+            ],
+            Some(PathBuf::from("..")),
+        );
+        // 排序后：Parent(0), a.png(1), b.png(2), notes.txt(3), todo.md(4)
+        assert_eq!(es[3].kind, Kind::Other);
+        // 从 a.png 往下：跨过两个灰行到 b.png（index 2）。
+        assert_eq!(move_cursor_selectable(&es, "", 1, 1), 2);
+        // 从 Parent 往下：a.png（index 1）。
+        assert_eq!(move_cursor_selectable(&es, "", 0, 1), 1);
+        // 从 b.png 往上：回到 a.png（跳过两灰行）。
+        assert_eq!(move_cursor_selectable(&es, "", 2, -1), 1);
+        // 从末尾灰行往下：环绕回 Parent（index 0）。
+        assert_eq!(move_cursor_selectable(&es, "", 4, 1), 0);
     }
 
     #[test]
