@@ -385,6 +385,18 @@ cost=…ms bitmap=…`、`[decode-req] kind=… tier=… verdict=…`、`[close]
 
 ## 七、源码已知陷阱（改代码前必读）
 
+### ★ 自绘面板 / 控件：三条不写在类型里的契约（K218）
+- **边缘线归谁画**：面板的「直角」与「描边」是两个正交位（`FlatEdges::right_edge` 与
+  `quiet_right()`）。贴着相邻控件的那条边**只能有一方画线**——面板内缘画了、旁边的
+  `PanelSplitHandle` 再画一条就是 2dp，而且标题行底色恰好盖住内侧那条的上半段，
+  表现成"上细下粗"。加任何面板前先回答一句：这条边的线归谁画。
+- **`Widget::preserves_focus()` 默认 `false`**：点一个不可聚焦的附属控件会先把焦点清成
+  `None`（`dispatch_key` 的目标是 `Option<NodeId>`），画布上那些全局快捷键（Alt+K / ↑↓ /
+  Enter / Esc）从此**全部静默失灵**，界面与日志都看不出原因。附属面板（左栏、菜单栏）必须返回 `true`。
+- **「按下后还要跟手」的交互必须 `ctx.capture()`**：不抓指针就只能靠命中测试续命，指针一滑进
+  相邻的 `raised()` 控件（分隔条命中区更宽）就再也收不到 Move——滚动条会自己停住。
+  `on_up` 里对应 `release_capture()`。
+
 ### ★ windui：scroll 里放 weight 子节点会塌成 0 高
 - `list_signal(...).weight(1.0)` 一旦身处外层 `Element::scroll()`：滚动容器按无限高度
   测量子元素，权重子在 `measure_linear` 里两遍都被跳过 → 永远量不到 → arrange 0 高。
