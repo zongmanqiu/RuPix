@@ -501,7 +501,7 @@ fn file_name_of(path: &Path) -> String {
 
 /// `SystemTime` → UNIX 纪元起的纳秒。取不到（或早于 1970）记 `None`——排序时排末位，
 /// 而不是伪造一个 0 让人误以为"这张比 1970 还老"。
-fn epoch_nanos(t: Option<std::time::SystemTime>) -> Option<u64> {
+pub(crate) fn epoch_nanos(t: Option<std::time::SystemTime>) -> Option<u64> {
     let d = t?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(d.as_nanos().min(u64::MAX as u128) as u64)
 }

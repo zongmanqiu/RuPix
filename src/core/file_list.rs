@@ -13,6 +13,8 @@
 use std::cmp::Ordering;
 use std::path::PathBuf;
 
+use super::gallery::{SortBy, SortSpec};
+
 /// 列表项类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -38,6 +40,16 @@ impl Kind {
     }
 }
 
+/// 排序素材（m372）：由 UI 层 `read_dir` 时顺手从 `DirEntry::metadata()` 收下，
+/// core 不碰文件系统。三个字段口径与 `gallery::Found` 完全一致（时间用 UNIX 纪元纳秒，
+/// 读不到记 `None`）——这样左栏与主图按同一维度排时，时间缺失都恒沉底。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub size: u64,
+    pub created: Option<u64>,
+    pub modified: Option<u64>,
+}
+
 /// 一条列表项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -50,6 +62,8 @@ pub struct Entry {
     /// 压缩包层的进层段（`archive::enter` 的 seg）。普通目录项恒 `None`；
     /// `Some` 时点击走 `open_layer_in(source, segs + seg)` 而不是 `Viewer::open(path)`。
     pub seg: Option<String>,
+    /// 排序素材；默认全空（Parent / 树补的子层没有文件元数据，按名字排）。
+    pub meta: Meta,
 }
 
 impl Entry {
@@ -61,6 +75,7 @@ impl Entry {
             label: PARENT_LABEL.to_string(),
             path,
             seg: None,
+            meta: Meta::default(),
         }
     }
 
@@ -70,6 +85,7 @@ impl Entry {
             label: label.into(),
             path,
             seg: None,
+            meta: Meta::default(),
         }
     }
 
@@ -85,22 +101,67 @@ impl Entry {
             label: label.into(),
             path,
             seg: Some(seg.into()),
+            meta: Meta::default(),
         }
+    }
+
+    /// 带上排序素材（m372）：UI 层 `read_dir` 时把元数据塞进来。
+    pub fn with_meta(mut self, meta: Meta) -> Self {
+        self.meta = meta;
+        self
     }
 }
 
-/// 排序键：Parent 恒首；其余同类型按自然序（不区分大小写），类型间固定顺序
-/// 目录 → 子包 → 图片 → 其他文件（m371 置灰项沉底，不挤占图片的位置）。
-/// 这样"图片夹在目录中间"不会因枚举次序变化而抖。
-fn sort_key(e: &Entry) -> (u8, String) {
-    let rank = match e.kind {
+/// 类型分组（m372 口径：分组恒定，不受排序维度/方向影响）：
+/// Parent 恒首 → 目录 → 子包 → 图片 → 其他文件（灰项沉底）。
+/// 用户与主图共用一个 `sort_by`，但左栏仍按类型分块，不让目录插进图片里。
+fn group_rank(kind: Kind) -> u8 {
+    match kind {
         Kind::Parent => 0,
         Kind::Dir => 1,
         Kind::Pack => 2,
         Kind::Image => 3,
         Kind::Other => 4,
+    }
+}
+
+/// 组内的比较器（m372）：完全照搬 `gallery::sort_found` 的口径——
+/// 时间读不到恒沉底（不因倒序翻上来）；并列用名字自然序；倒序整条反转。
+/// 只比较同组内的两项（调用方已保证 group_rank 相等）。
+fn cmp_in_group(a: &Entry, b: &Entry, sort: SortSpec) -> Ordering {
+    let a_missing = matches!(sort.by, SortBy::Created | SortBy::Modified)
+        && meta_time(a.meta, sort.by).is_none();
+    let b_missing = matches!(sort.by, SortBy::Created | SortBy::Modified)
+        && meta_time(b.meta, sort.by).is_none();
+    if a_missing != b_missing {
+        return if a_missing {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    let primary = match sort.by {
+        SortBy::Name => Ordering::Equal,
+        SortBy::Size => a.meta.size.cmp(&b.meta.size),
+        SortBy::Created | SortBy::Modified => {
+            meta_time(a.meta, sort.by).cmp(&meta_time(b.meta, sort.by))
+        }
     };
-    (rank, e.label.to_lowercase())
+    let ord = primary.then_with(|| natural_cmp(&a.label, &b.label));
+    if sort.desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// 取某个时间维度的元数据。
+fn meta_time(meta: Meta, by: SortBy) -> Option<u64> {
+    match by {
+        SortBy::Created => meta.created,
+        SortBy::Modified => meta.modified,
+        _ => None,
+    }
 }
 
 /// 自然序比较：逐字符比，数字段按数值（"img2" < "img10"）。
@@ -139,16 +200,23 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len())
 }
 
-/// 建列：给定当前层项，插入 Parent（如果 `parent` 有值）并排序。
+/// 建列（默认口径 = 文件名升序）：测试与无配置的调用点用它。
 pub fn build(entries: Vec<Entry>, parent: Option<PathBuf>) -> Vec<Entry> {
+    build_with_sort(entries, parent, SortSpec::DEFAULT)
+}
+
+/// 建列（m372）：插入 Parent 并按口径排序——**分组恒定**（Parent 恒首 / 目录 /
+/// 子包 / 图片 / 灰项），组内按 `sort` 的维度与方向排。这样用户选「修改日期 ▸ 倒序」
+/// 时左栏与主图同序，但目录不会插进图片堆里。
+pub fn build_with_sort(entries: Vec<Entry>, parent: Option<PathBuf>, sort: SortSpec) -> Vec<Entry> {
     let mut out = entries;
     if let Some(p) = parent {
         out.push(Entry::parent(p));
     }
     out.sort_by(|a, b| {
-        let (ar, al) = sort_key(a);
-        let (br, bl) = sort_key(b);
-        ar.cmp(&br).then_with(|| natural_cmp(&al, &bl))
+        let ga = group_rank(a.kind);
+        let gb = group_rank(b.kind);
+        ga.cmp(&gb).then_with(|| cmp_in_group(a, b, sort))
     });
     out
 }
@@ -445,5 +513,98 @@ mod tests {
         assert!(es[0].kind.actionable());
         assert_eq!(es[0].path, PathBuf::from(".."));
         assert_eq!(EMPTY_HINT, "没有匹配的文件");
+    }
+
+    // ── m372：排序口径 ───────────────────────────────────────────────
+
+    fn im(label: &str, size: u64, created: Option<u64>, modified: Option<u64>) -> Entry {
+        e(Kind::Image, label).with_meta(Meta {
+            size,
+            created,
+            modified,
+        })
+    }
+
+    fn labels(es: &[Entry]) -> Vec<&str> {
+        es.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_by_size_within_group_and_parent_stays_first() {
+        let es = build_with_sort(
+            vec![
+                im("big.png", 300, None, None),
+                im("small.png", 100, None, None),
+                Entry::new(Kind::Dir, "zdir", PathBuf::from("zdir")),
+            ],
+            Some(PathBuf::from("..")),
+            SortSpec::new(SortBy::Size, false),
+        );
+        // 分组：Parent / 目录 / 图片（按 size 升序）
+        assert_eq!(labels(&es)[0], PARENT_LABEL);
+        assert_eq!(labels(&es)[1], "zdir");
+        assert_eq!(labels(&es)[2..], ["small.png", "big.png"]);
+    }
+
+    #[test]
+    fn sort_desc_reverses_whole_order_including_ties() {
+        let es = build_with_sort(
+            vec![
+                im("b.png", 100, None, None),
+                im("a.png", 100, None, None),
+                im("c.png", 200, None, None),
+            ],
+            None,
+            SortSpec::new(SortBy::Size, true),
+        );
+        // 倒序：size 降序（200,100），并列的名字键也翻（b 在 a 前）。
+        assert_eq!(labels(&es), ["c.png", "b.png", "a.png"]);
+    }
+
+    #[test]
+    fn sort_by_modified_missing_time_always_last_even_desc() {
+        let es = build_with_sort(
+            vec![
+                im("unknown.png", 1, None, None),
+                im("new.png", 1, None, Some(200)),
+                im("old.png", 1, None, Some(100)),
+            ],
+            None,
+            SortSpec::new(SortBy::Modified, false),
+        );
+        assert_eq!(labels(&es), ["old.png", "new.png", "unknown.png"]);
+        // ★ 倒序时"时间缺失"仍沉底，不跟其它项一起翻到最前（gallery M33 同口径）。
+        let es_desc = build_with_sort(
+            vec![
+                im("unknown.png", 1, None, None),
+                im("new.png", 1, None, Some(200)),
+                im("old.png", 1, None, Some(100)),
+            ],
+            None,
+            SortSpec::new(SortBy::Modified, true),
+        );
+        assert_eq!(labels(&es_desc), ["new.png", "old.png", "unknown.png"]);
+    }
+
+    #[test]
+    fn sort_groups_never_mix_even_when_sizes_cross() {
+        // m372 拍板口径：类型分组恒定，目录/图片不混排，即使 size 一个大一个小。
+        let es = build_with_sort(
+            vec![
+                im("tiny_img.png", 1, None, None),
+                Entry::new(Kind::Dir, "huge_dir", PathBuf::from("huge_dir")).with_meta(Meta {
+                    size: 9999,
+                    created: None,
+                    modified: None,
+                }),
+            ],
+            None,
+            SortSpec::new(SortBy::Size, true),
+        );
+        assert_eq!(
+            labels(&es),
+            ["huge_dir", "tiny_img.png"],
+            "目录恒在图片组前"
+        );
     }
 }

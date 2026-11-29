@@ -274,6 +274,9 @@ pub struct ImageCanvas {
     fl_entries: RefCell<Vec<crate::core::file_list::Entry>>,
     /// 这批条目属于哪个目录。换目录才重读，避免每帧 read_dir。
     fl_for: RefCell<Option<PathBuf>>,
+    /// m372：建表时的排序口径。改排序（右键「排序 ▸」/设置页）也要重排左栏，
+    /// 但不必重读盘——用这格比对口径变化，复用已读的元数据重排。
+    fl_sort_for: Cell<crate::core::gallery::SortSpec>,
     /// 底部过滤词（只筛这张表，不写配置）。
     fl_query: RefCell<String>,
     /// 首行 / 游标 / 悬停（命中表下标）。
@@ -1158,6 +1161,7 @@ impl ImageCanvas {
             tree_scrub: Cell::new(None),
             fl_entries: RefCell::new(Vec::new()),
             fl_for: RefCell::new(None),
+            fl_sort_for: Cell::new(crate::core::gallery::SortSpec::DEFAULT),
             fl_query: RefCell::new(String::new()),
             fl_first: Cell::new(0),
             fl_cursor: Cell::new(0),
@@ -3381,8 +3385,13 @@ impl Widget for ImageCanvas {
         // 换层 / 换文件才重读。★ 不能每帧调 `tree_of`：它要读 `layer.tsv` 才知道
         // "这一层是不是包层"，那是每帧一次文件系统调用。
         let gallery_dir = self.viewer.borrow().gallery_dir().map(Path::to_path_buf);
-        let reload = self.tree_for.borrow().as_deref() != gallery_dir.as_deref();
+        // m372：改排序也要重排左栏——rare 的显式动作，与换目录走同一条重建路径
+        // （树重读一次很便宜；不值得为它拆两套状态机）。
+        let sort_now = self.config.borrow().sort_spec();
+        let sort_changed = self.fl_sort_for.get() != sort_now;
+        let reload = self.tree_for.borrow().as_deref() != gallery_dir.as_deref() || sort_changed;
         if reload {
+            self.fl_sort_for.set(sort_now);
             // 一次拿到「这棵树」与「当前层在哪」，两处都只在换层 / 换文件时算。
             let (nodes, cur) = match gallery_dir.as_deref() {
                 Some(d) => match crate::core::archive::here(d) {
@@ -3412,15 +3421,37 @@ impl Widget for ImageCanvas {
             let entries = gallery_dir
                 .as_deref()
                 .map(|d| {
-                    use crate::core::file_list::{build, classify_layer, Entry, Kind};
+                    use crate::core::file_list::{
+                        build_with_sort, classify_layer, Entry, Kind, Meta,
+                    };
                     let declared = crate::core::formats::declared_exts();
+                    // m372：read_dir 时顺手收元数据（std 的 DirEntry::metadata 走目录项
+                    // 已有的 WIN32_FIND_DATAW，不额外 stat——与 gallery::listing 同口径）。
+                    // 时间用 epoch_nanos 统一成「纪元纳秒 / None」，与主图排序同源。
+                    let mut meta_by_path: std::collections::HashMap<PathBuf, Meta> =
+                        std::collections::HashMap::new();
                     let raw: Vec<(String, PathBuf, bool)> = std::fs::read_dir(d)
                         .map(|rd| {
                             rd.filter_map(|e| e.ok())
                                 .filter_map(|e| {
                                     let is_dir = e.file_type().ok()?.is_dir();
                                     let label = e.file_name().to_string_lossy().into_owned();
-                                    Some((label, e.path(), is_dir))
+                                    let path = e.path();
+                                    if let Ok(m) = e.metadata() {
+                                        meta_by_path.insert(
+                                            path.clone(),
+                                            Meta {
+                                                size: m.len(),
+                                                created: crate::core::gallery::epoch_nanos(
+                                                    m.created().ok(),
+                                                ),
+                                                modified: crate::core::gallery::epoch_nanos(
+                                                    m.modified().ok(),
+                                                ),
+                                            },
+                                        );
+                                    }
+                                    Some((label, path, is_dir))
                                 })
                                 .collect()
                         })
@@ -3437,6 +3468,13 @@ impl Widget for ImageCanvas {
                             None
                         }
                     });
+                    // m372：把刚收下的元数据回填到各条目（按 path 找；子目录后缀的
+                    // 压缩包在这里已被 classify 认成 Pack，同样有真实文件元数据）。
+                    for entry in fl.iter_mut() {
+                        if let Some(m) = meta_by_path.get(&entry.path) {
+                            entry.meta = *m;
+                        }
+                    }
                     // 压缩包层：补上 subs.tsv 里的子层（落盘目录里没有实体目录）。
                     let here = crate::core::archive::here(d);
                     if let Some((source, _segs)) = &here {
@@ -3461,7 +3499,8 @@ impl Widget for ImageCanvas {
                         Some((source, _)) => source.parent().map(Path::to_path_buf),
                         None => d.parent().map(Path::to_path_buf),
                     };
-                    build(fl, parent_path)
+                    // m372：按当前口径排（分组恒定、组内按 sort 的维度与方向）。
+                    build_with_sort(fl, parent_path, sort_now)
                 })
                 .unwrap_or_default();
             *self.fl_entries.borrow_mut() = entries;
