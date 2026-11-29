@@ -50,6 +50,7 @@ fn legacy_ini_loads_without_loss() {
         // 旧版 fixture 不含 checker/filmstrip/locked → 全部回默认（关）。
         checker: false,
         filmstrip: false,
+        file_list: false,
         filmstrip_left: false,
         locked: false,
         long_image_fit: true,

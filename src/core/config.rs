@@ -734,6 +734,12 @@ pub struct Config {
     pub checker: bool,
     /// 缩略图条（m53 起落盘；默认关。开了会占掉画面一条）。
     pub filmstrip: bool,
+    /// 左侧文件列表（m368 起落盘；**默认关**）。
+    ///
+    /// 用户 2026-11-29 真机反馈"左侧一直出现文件面板、关不掉"——m366 第一版让它
+    /// 只要有条目就常驻，等于给每个普通目录强加一条侧栏。改为按需开：默认关，
+    /// 右键「界面 ▸ 文件列表」勾选才出现，勾选态落盘。
+    pub file_list: bool,
     /// 缩略图条贴**左边**（m253；默认关 = 贴底）。
     ///
     /// 宽屏上竖排比横排划算：横排扣掉一整条高、竖排只扣 112 宽，画面高度全留
@@ -1005,6 +1011,7 @@ impl Default for Config {
             minimal_mode: false,
             checker: false,
             filmstrip: false,
+            file_list: false,
             filmstrip_left: false,
             locked: false,
             long_image_fit: false,
@@ -1208,6 +1215,7 @@ impl Config {
                 // 取代、翻图恒重置变换、关窗恒直关，读到只当未知键忽略。
                 "checker" => set_bool(&mut cfg.checker, v, "checker"),
                 "filmstrip" => set_bool(&mut cfg.filmstrip, v, "filmstrip"),
+                "file_list" => set_bool(&mut cfg.file_list, v, "file_list"),
                 "filmstrip_left" => set_bool(&mut cfg.filmstrip_left, v, "filmstrip_left"),
                 "locked" => set_bool(&mut cfg.locked, v, "locked"),
                 "long_image_fit" => set_bool(&mut cfg.long_image_fit, v, "long_image_fit"),
@@ -1449,7 +1457,7 @@ impl Config {
         let prefetch_depth = self.prefetch_depth.clamp(1, PREFETCH_DEPTH_MAX);
         let body = format!(
             "stay_on_top={}\ndouble_click={}\nslide_interval={}\nanim_speed={}\nanim_autoplay={}\nminimal_mode={}\n\
-             checker={}\nfilmstrip={}\nfilmstrip_left={}\nlocked={}\n\
+             checker={}\nfilmstrip={}\nfile_list={}\nfilmstrip_left={}\nlocked={}\n\
              long_image_fit={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
              assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
@@ -1461,6 +1469,7 @@ impl Config {
             self.minimal_mode as i32,
             self.checker as i32,
             self.filmstrip as i32,
+            self.file_list as i32,
             self.filmstrip_left as i32,
             self.locked as i32,
             self.long_image_fit as i32,
@@ -1676,6 +1685,10 @@ checker=0
 # 缩略图条（1 开 / 0 关；开着会占掉画面一条）
 filmstrip=0
 
+# 左侧文件列表（1 开 / 0 关；默认关——按需开，开着占掉画面一条宽）
+# 右键「界面 ▸ 文件列表」勾选切换；Alt+K 进入筛选（↑↓ 选、Enter 打开、Esc 退出）
+file_list=0
+
 # 缩略图条贴左边（1 左 / 0 底；宽屏竖排比横排省画面）
 filmstrip_left=0
 
@@ -1863,7 +1876,7 @@ info_cards_collapsed=
 ///   ★ 写在 UI 写点处的 `ini 键：<名>` 注释是**给人导航的约定，没有测试读它**（2026-10-24 实测：
 ///   20 个键里 13 个标了，没标的是 `double_click`、`filmstrip`、`locked`、`long_image_fit`、
 ///   `decoders_disabled`、`window_w`、`window_h`）——别把它当成门禁。
-pub const ALL_KEYS: [&str; 55] = [
+pub const ALL_KEYS: [&str; 56] = [
     "stay_on_top",
     "double_click",
     "slide_interval",
@@ -1872,6 +1885,7 @@ pub const ALL_KEYS: [&str; 55] = [
     "minimal_mode",
     "checker",
     "filmstrip",
+    "file_list",
     "filmstrip_left",
     "locked",
     "long_image_fit",

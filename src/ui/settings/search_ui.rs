@@ -213,7 +213,13 @@ pub fn build_popup_content(ui: SearchUi, h: Handles) -> Element {
 /// 窗口级 on_shortcut 用：Ctrl+K 打开浮层。返回 true = 已消费。
 /// Esc / Enter 在输入框的 on_nav_key / on_submit 里处理（那里有 EventCtx）。
 pub fn open_shortcut(ui: &SearchUi, ev: &KeyEvent) -> bool {
-    if !ui.open.get() && ev.pressed && ev.ctrl && !ev.alt && !ev.meta && ev.key == Key::Char('k') {
+    // ★ 用户 2026-11-29 真机反馈"Ctrl+K 没反应"。根因在平台层：Win32 的字母键走
+    //   `WM_KEYDOWN` → `map_vk(VK_K)` → **`Key::Other(0x4B)`**，只有 `WM_CHAR`
+    //   （纯文本输入）才给 `Key::Char`。而 Ctrl+字母通常不产生 `WM_CHAR`，
+    //   所以只匹配 `Key::Char('k')` 永远命中不了。
+    //   两种表示都认：`Char('k')`（某些平台/输入法路径）+ `Other(0x4B)`（VK_K 本尊）。
+    let is_k = matches!(ev.key, Key::Char('k') | Key::Char('K')) || ev.key == Key::Other(0x4B);
+    if !ui.open.get() && ev.pressed && ev.ctrl && !ev.alt && !ev.meta && is_k {
         ui.show();
         return true;
     }
@@ -247,6 +253,42 @@ mod tests {
         ui.query.set("已输入".into());
         assert!(!open_shortcut(&ui, &ev), "开着时不再消费 Ctrl+K");
         assert_eq!(ui.query.get(), "已输入", "不重置正在输入的词");
+        ui.close();
+    }
+
+    /// 用户真机反馈"Ctrl+K 没反应"的回归钉：Win32 字母键走 `Key::Other(VK_K)`，
+    /// 只认 `Char('k')` 时永远打不开。
+    #[test]
+    fn ctrl_k_accepts_both_char_and_vk_forms() {
+        let ui = search_ui();
+        let vk = KeyEvent {
+            key: Key::Other(0x4B), // VK_K
+            pressed: true,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        ui.close();
+        assert!(
+            open_shortcut(&ui, &vk),
+            "VK_K 形式必须能开（真机走的就是这条）"
+        );
+        assert!(ui.open.get());
+        ui.close();
+
+        let ch = KeyEvent {
+            key: Key::Char('k'),
+            pressed: true,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        assert!(
+            open_shortcut(&ui, &ch),
+            "Char 形式也要认（其它平台/输入法路径）"
+        );
         ui.close();
     }
 

@@ -2295,6 +2295,30 @@ impl ImageCanvas {
             it
         });
 
+        // ── 文件列表（m368）：左侧 dock 的开关，排在缩略图条之后 ──
+        // 用户真机反馈"一直出现、关不掉"——补这一颗。默认关；勾选态落盘。
+        // 无边框形态没有左侧面板可承载，与信息面板同一条处置：不进菜单。
+        if !chrome::borderless() {
+            out.push({
+                let cfg = self.config.clone();
+                let hub = self.hub.clone();
+                let on = self.config.borrow().file_list;
+                let mut it = MenuItem::run(
+                    "文件列表",
+                    move |ctx| {
+                        let on = !cfg.borrow().file_list;
+                        persist_session(&cfg, &hub, |c| c.file_list = on);
+                        ctx.mark_layout_dirty();
+                        ctx.mark_dirty();
+                    },
+                    on,
+                );
+                it.checkable = true;
+                it.checked = on;
+                it
+            });
+        }
+
         // ── 信息面板（2026-11-14）：右侧 dock 的总开关，排在缩略图条之后 ──
         // 缩略图条是"底部常驻区"，信息面板是"右侧常驻区"，两个常驻区挨着排。
         // 无边框形态没有右侧面板可承载（`InfoPanel::refresh_visible` 会把它压成不可见），
@@ -3434,10 +3458,15 @@ impl Widget for ImageCanvas {
         }
         // 无边框形态下 chrome 全隐（含标题栏、缩略图条、信息条），树一起收：那时
         // 整块画面就是标题栏，留一条常驻面板就不叫无边框了（判据同缩略图条）。
-        // m366：包层用树、普通目录用文件列表，两者互斥共用左侧这一条宽度。
-        let left_panel_on = !chrome::borderless()
-            && (!self.tree_nodes.borrow().is_empty() || !self.fl_entries.borrow().is_empty());
-        let tree_w = if left_panel_on {
+        // m368：左侧文件列表**按需开**（配置键 `file_list`，默认关）。
+        // 用户真机反馈"一直出现、关不掉"——m366 第一版只要有条目就常驻，等于给
+        // 每个普通目录强加一条侧栏。现在只有勾选了才占宽度，无边框形态一律不显示。
+        // ★ 关掉之后**压缩包层回落到 m300 的层级树**（那是既有行为，不跟着一起关）。
+        let file_list_on = !chrome::borderless()
+            && self.config.borrow().file_list
+            && !self.fl_entries.borrow().is_empty();
+        let tree_on = !chrome::borderless() && !self.tree_nodes.borrow().is_empty();
+        let tree_w = if file_list_on || tree_on {
             tree::width_for(content.w as f32) as i32
         } else {
             0
@@ -4057,8 +4086,8 @@ impl Widget for ImageCanvas {
         // `work` 里推导），先后只影响"谁盖谁"这种不可能发生的情况。
         self.tree_at.set(None);
         // m367：文件列表优先——普通目录与压缩包层都由它接管左栏（列图片 + 子层 + 回上层）。
-        // m300 的层级树退为"整包导航"备用视图，本轮不再画（E13-P2 的统一口径）。
-        if tree_w > 0 && !self.fl_entries.borrow().is_empty() {
+        // m368：只有勾选了「界面 ▸ 文件列表」才走这条；关着时包层回落到 m300 层级树。
+        if tree_w > 0 && self.config.borrow().file_list && !self.fl_entries.borrow().is_empty() {
             let entries = self.fl_entries.borrow();
             let p = tree::panel(content, tree_w as f32);
             let query = self.fl_query.borrow().clone();
@@ -4345,10 +4374,8 @@ impl Widget for ImageCanvas {
                         }
                         _ => {}
                     }
-                } else if k.key == Key::Char('k')
-                    && k.alt
-                    && !k.ctrl
-                    && !k.meta
+                } else if is_alt_k(k)
+                    && self.config.borrow().file_list
                     && !self.fl_entries.borrow().is_empty()
                 {
                     self.fl_filtering.set(true);
@@ -4797,6 +4824,34 @@ impl ImageCanvas {
                                 + wheel_nav_dir(dir) * (if p.mods.shift { 5 } else { 1 }))
                             .clamp(0, max as isize) as usize;
                             if self.tree_first.replace(next) != next {
+                                ctx.mark_dirty();
+                            }
+                        }
+                        return true;
+                    }
+                }
+                // m368：左侧文件列表内滚轮 = 滚列表，**不缩放、不换图**。
+                // 用户真机反馈"在文件面板滚轮会变成图片缩放、像两块重叠"——
+                // m366/367 只接了绘制与点击，没接滚轮，事件穿透到了画布的缩放分支。
+                if let Some(fp) = self.fl_at.get() {
+                    if fp.contains(windui::geometry::Point {
+                        x: pos.0 as i32,
+                        y: pos.1 as i32,
+                    }) {
+                        let (acc, dir) = wheel_detent(self.wheel_acc.get(), delta);
+                        self.wheel_acc.set(acc);
+                        if dir != 0 {
+                            let hits = {
+                                let e = self.fl_entries.borrow();
+                                let q = self.fl_query.borrow();
+                                crate::core::file_list::hit_count(&e, q.trim())
+                            };
+                            let cap = tree::capacity(fp.h, false);
+                            let max = tree::max_first(hits, cap) as isize;
+                            let step = if p.mods.shift { cap } else { 1 } as isize;
+                            let next = (self.fl_first.get() as isize + wheel_nav_dir(dir) * step)
+                                .clamp(0, max) as usize;
+                            if self.fl_first.replace(next) != next {
                                 ctx.mark_dirty();
                             }
                         }
@@ -6208,6 +6263,19 @@ fn open_layer_in(viewer: &Rc<RefCell<Viewer>>, source: &Path, segs: &[String]) {
         Ok(layer) => viewer.borrow_mut().open_layer(&layer),
         Err(e) => viewer.borrow_mut().report_error(e),
     }
+}
+
+/// Alt+K 是不是这一次按键（进入 / 退出左栏文件列表的筛选）。
+///
+/// ★ 键码有两种表示：Win32 字母键走 `WM_KEYDOWN` → `map_vk(VK_K)` → `Key::Other(0x4B)`，
+///   只有纯文本输入才给 `Key::Char`。Alt+字母不产生 `WM_CHAR`，所以只判 `Char('k')`
+///   永远命中不了——用户 2026-11-29 真机反馈"Ctrl+K 没反应"是同一个根因
+///   （见 `settings::search_ui::open_shortcut` 的注释）。两种都认。
+fn is_alt_k(k: &KeyEvent) -> bool {
+    k.alt
+        && !k.ctrl
+        && !k.meta
+        && (matches!(k.key, Key::Char('k') | Key::Char('K')) || k.key == Key::Other(0x4B))
 }
 
 /// WASD 四个动作 → 方向编码（0=上 1=左 2=下 3=右）。
