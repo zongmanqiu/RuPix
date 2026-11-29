@@ -307,6 +307,11 @@ pub struct ImageCanvas {
     /// 不缓存就会每帧 `recent::list()`（clone 整个 Vec）+ `current_exe()`（系统调用），
     /// 违反"绘制路径不读文件系统"的纪律（m374 埋的雷）。
     boot_browse_dir: RefCell<Option<Option<PathBuf>>>,
+    /// m379：文件面板**自己的**浏览目录——用户点目录 / 「返回上层」时刻意导航的目标。
+    /// 优先级低于 `viewer.gallery_dir()`（看图目录恒优先、打开图自动跟随），但高于
+    /// recent/exe 兜底：这样返回上层到**空目录**也能停在原地继续返回，而不是被
+    /// `Viewer::open` 的"NoImages"清空后退回最近目录。`None` = 用户还没主动导航过。
+    fl_browse_dir: RefCell<Option<PathBuf>>,
 }
 
 /// m373：左栏宽度抓手的拖动状态（x 轴；与 `TreeScrub` 的 y 轴滚动分开）。
@@ -326,14 +331,23 @@ fn tree_width_drag(s: &TreeWidthScrub, x: f32) -> f32 {
 /// 用户口径：没打开图片时也要显示文件面板——用「最近打开的文件所在目录」作浏览起点，
 /// 首次启动没有历史则退到 exe 所在目录。有当前图（含空目录 gallery）时仍跟 gallery_dir。
 /// 这样面板恒有父目录可返回、恒有内容可点，不会整块消失。
+/// m379：文件面板该浏览哪个目录（三级）：当前看图目录 → 用户主动导航目录 → 兜底目录。
+///
+/// 看图目录恒优先（打开图就跟随）；用户「返回上层」到空目录时 `viewer.gallery_dir()`
+/// 会被 `NoImages` 清空，此时退到 `fl_browse_dir`（用户点的那一级），面板仍停得住；
+/// 都没有才用兜底（最近文件目录 / exe 目录，惰性只算一次）。
 fn browse_dir(
     viewer: &Viewer,
+    fl_browse: &std::cell::RefCell<Option<PathBuf>>,
     boot: &std::cell::RefCell<Option<Option<PathBuf>>>,
 ) -> Option<PathBuf> {
     if let Some(d) = viewer.gallery_dir() {
         return Some(d.to_path_buf());
     }
-    // 无图：兜底目录只算一次（recent::list + current_exe 都不该每帧跑）。
+    if let Some(d) = fl_browse.borrow().clone() {
+        return Some(d);
+    }
+    // 无图且用户没导航过：兜底目录只算一次（recent::list + current_exe 都不该每帧跑）。
     boot.borrow_mut()
         .get_or_insert_with(|| {
             let dir = browse_dir_from(
@@ -1267,6 +1281,7 @@ impl ImageCanvas {
             tree_grip_at: Cell::new(None),
             canvas_content_w: Cell::new(0),
             boot_browse_dir: RefCell::new(None),
+            fl_browse_dir: RefCell::new(None),
             fl_cur_row: Cell::new(None),
             fl_cur_for: RefCell::new(None),
             fl_scrub: Cell::new(None),
@@ -3486,7 +3501,7 @@ impl Widget for ImageCanvas {
         // m374：没打开图片时也显示文件面板——浏览目录退到最近文件所在目录 / exe 目录。
         let gallery_dir = {
             let v = self.viewer.borrow();
-            browse_dir(&v, &self.boot_browse_dir)
+            browse_dir(&v, &self.fl_browse_dir, &self.boot_browse_dir)
         };
         // m372：改排序也要重排左栏——rare 的显式动作，与换目录走同一条重建路径
         // （树重读一次很便宜；不值得为它拆两套状态机）。
@@ -4255,7 +4270,7 @@ impl Widget for ImageCanvas {
             let p = tree::panel(content, tree_w as f32);
             let query = self.fl_query.borrow().clone();
             let hits = crate::core::file_list::hit_count(&entries, &query);
-            let cap = tree::capacity(p.h, false);
+            let cap = tree::capacity(p.h, true);
             let max = tree::max_first(hits, cap);
             let mut first = self.fl_first.get().min(max);
 
@@ -4330,13 +4345,10 @@ impl Widget for ImageCanvas {
                     (th.split.handle(&th.palette), 1.0)
                 }
             };
-            canvas.fill_rect(
-                gx as f32 - (t / 2.0),
-                gy as f32,
-                t,
-                gh as f32,
-                &Paint::fill(c),
-            );
+            // m379：整数对齐画（不再 `- t/2`）——右栏 `SplitHandle` 的线落在整数槽里、
+            //   清晰 1px；旧写法 `gx-0.5` 把线压在半像素边界上，抗锯齿会糊成约 2px 的
+            //   灰线，两边看着粗细不同。直接贴看图区左缘画，与右栏同宽同清晰度。
+            canvas.fill_rect(gx as f32, gy as f32, t, gh as f32, &Paint::fill(c));
             Some(Rect::new(gx - 8, gy, 16, gh))
         } else {
             None
@@ -4541,7 +4553,7 @@ impl Widget for ImageCanvas {
                             // m376：游标移出可视窗口时列表跟着滚（否则 ↑↓ 把光标
                             // 移到看不见的行上，用户以为没反应）。cap 取上一帧面板几何。
                             if let Some(fp) = self.fl_at.get() {
-                                let cap = tree::capacity(fp.h, false).max(1);
+                                let cap = tree::capacity(fp.h, true).max(1);
                                 let first = follow_cursor(cur, self.fl_first.get(), cap);
                                 if first != self.fl_first.get() {
                                     self.fl_first.set(first);
@@ -4561,9 +4573,9 @@ impl Widget for ImageCanvas {
                                 // m371：灰色不可解码项按 Enter 不打开（与点击同一口径）。
                                 hits.get(self.fl_cursor.get())
                                     .filter(|x| x.kind.actionable())
-                                    .map(|x| (x.path.clone(), x.seg.clone()))
+                                    .map(|x| (x.kind, x.path.clone(), x.seg.clone()))
                             };
-                            if let Some((path, seg)) = target {
+                            if let Some((kind, path, seg)) = target {
                                 if let Some(seg) = seg {
                                     let cur = self
                                         .viewer
@@ -4579,6 +4591,15 @@ impl Widget for ImageCanvas {
                                         open_layer_in(&self.viewer, &source, &segs);
                                     }
                                 } else {
+                                    // m379：Enter 打开目录 / 「返回上层」同样记导航意图
+                                    //   （见点击分支同一段理由）。
+                                    if matches!(
+                                        kind,
+                                        crate::core::file_list::Kind::Parent
+                                            | crate::core::file_list::Kind::Dir
+                                    ) {
+                                        *self.fl_browse_dir.borrow_mut() = Some(path.clone());
+                                    }
                                     self.viewer.borrow_mut().open(&path);
                                 }
                             }
@@ -4626,7 +4647,7 @@ impl Widget for ImageCanvas {
                     };
                     self.fl_cursor.set(cursor);
                     let first = match self.fl_at.get() {
-                        Some(fp) => follow_cursor(cursor, 0, tree::capacity(fp.h, false).max(1)),
+                        Some(fp) => follow_cursor(cursor, 0, tree::capacity(fp.h, true).max(1)),
                         None => 0,
                     };
                     self.fl_first.set(first);
@@ -5143,7 +5164,7 @@ impl ImageCanvas {
                                 let q = self.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, q.trim())
                             };
-                            let cap = tree::capacity(fp.h, false);
+                            let cap = tree::capacity(fp.h, true);
                             let max = tree::max_first(hits, cap) as isize;
                             let step = if p.mods.shift { cap } else { 1 } as isize;
                             let next = (self.fl_first.get() as isize + wheel_nav_dir(dir) * step)
@@ -5354,9 +5375,9 @@ impl ImageCanvas {
                         let entries = self.fl_entries.borrow();
                         let query = self.fl_query.borrow().clone();
                         let n = crate::core::file_list::hit_count(&entries, &query);
-                        let cap = tree::capacity(fp.h, false);
+                        let cap = tree::capacity(fp.h, true);
                         let first = self.fl_first.get().min(tree::max_first(n, cap));
-                        tree::hit(fp, n, first, pos, false)
+                        tree::hit(fp, n, first, pos, true)
                     }
                     _ => None,
                 };
@@ -5601,10 +5622,10 @@ impl ImageCanvas {
                                 let q = self.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, &q)
                             };
-                            let cap = tree::capacity(fp.h, false);
+                            let cap = tree::capacity(fp.h, true);
                             let cur_first = self.fl_first.get().min(tree::max_first(hits_n, cap));
                             if let Some((track, thumb)) =
-                                tree::scroll_at(fp, cur_first, cap, hits_n, false, pos)
+                                tree::scroll_at(fp, cur_first, cap, hits_n, true, pos)
                             {
                                 let span = (track.h - thumb.h).max(0) as f32;
                                 let max_first = tree::max_first(hits_n, cap);
@@ -5656,15 +5677,15 @@ impl ImageCanvas {
                                 .iter()
                                 .filter(|e| crate::core::file_list::matches(e, &query))
                                 .collect();
-                            let cap = tree::capacity(fp.h, false);
+                            let cap = tree::capacity(fp.h, true);
                             let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
-                            tree::hit(fp, hits.len(), first, pos, false).and_then(|i| {
+                            tree::hit(fp, hits.len(), first, pos, true).and_then(|i| {
                                 hits.get(i).map(|e| (e.kind, e.path.clone(), e.seg.clone()))
                             })
                         };
                         // m371：点到灰色不可解码项 = 什么都不做（游标由 ↑↓ 保证不落在它上面，
                         // 但这里再挡一层：行号错位等意外情况下也不能打开一个非图片）。
-                        if let Some((_kind, path, seg)) =
+                        if let Some((kind, path, seg)) =
                             target.filter(|(kind, _, _)| kind.actionable())
                         {
                             if let Some(seg) = seg {
@@ -5684,6 +5705,17 @@ impl ImageCanvas {
                                     open_layer_in(&self.viewer, &source, &segs);
                                 }
                             } else {
+                                // m379：点目录 / 「返回上层」时先记下用户的导航目标——
+                                //   目标若没有图片，`Viewer::open` 会报 NoImages 清空清单，
+                                //   但文件面板靠 `fl_browse_dir` 仍停在该目录、可继续返回。
+                                //   点图片则不记（看图目录由 gallery_dir 优先接管）。
+                                if matches!(
+                                    kind,
+                                    crate::core::file_list::Kind::Parent
+                                        | crate::core::file_list::Kind::Dir
+                                ) {
+                                    *self.fl_browse_dir.borrow_mut() = Some(path.clone());
+                                }
                                 // 普通目录：图片 / 目录 / 回上层都走 Viewer::open。
                                 self.viewer.borrow_mut().open(&path);
                             }

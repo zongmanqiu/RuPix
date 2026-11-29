@@ -565,13 +565,18 @@ pub fn usable_w(content_w: i32) -> i32 {
     (content_w - HANDLE_W).max(1)
 }
 
-/// 把像素目标宽夹进 `[PANEL_W_MIN, max(PANEL_W_MIN, panel_max_px)]`。
+/// 把像素目标宽夹进比例区间（15%..50%）+ 96px 绝对兜底，见 [`PANEL_SHARE_MIN`] / [`PANEL_SHARE_MAX`]。
 ///
-/// 上界的 `max(PANEL_W_MIN)` 是给窄窗兜底的：600 以下面板本来就隐藏，但拖动中/刚打开那几拍
-/// 仍会算像素，若上界掉到 240 以下，`clamp` 的 lo > hi 会 panic。
+/// m379 起下限不再是绝对 240px：统一到百分比口径，与 `clamp_share_px` / `tick` /
+/// `SplitHandle` 同源（旧的双下限会让右栏拖到最右时宽度跳跃）。
 pub fn clamp_panel_px(px: i32, content_w: i32) -> i32 {
-    let max = panel_max_px(content_w).max(PANEL_W_MIN);
-    px.clamp(PANEL_W_MIN, max)
+    // ★ m379：统一到**百分比**口径（15%..50% + 96px 绝对兜底），与 `clamp_share_px`
+    //   和 `tick` 同源。旧版下限写死 `PANEL_W_MIN=240`：m373 把面板改成百分比后，
+    //   窗宽 1000 时 15%=150 < 240，`SplitHandle` 拖到最右把宽度设成 150、这里又夹回
+    //   240，两者每帧往返 ⇒ 用户看到「右栏拖到最右宽度反复跳跃」。左栏没有这条
+    //   组件回路，所以不跳。统一后三段（组件设 / 抽手夹 / tick 重算）一致。
+    let share = share_of_px(px, content_w).clamp(PANEL_SHARE_MIN, PANEL_SHARE_MAX);
+    clamp_share_px(share, content_w)
 }
 
 /// m373：面板占内容宽的**比例**区间（用户口径：按百分比限宽，大屏才不显得窄）。
@@ -1072,10 +1077,17 @@ pub struct PanelSplitHandle {
 
 impl PanelSplitHandle {
     pub fn new(chrome: Rc<chrome::Chrome>) -> Self {
+        // ★ m379：抓手的可拖范围必须与面板自己的比例限界**同一套**。
+        //   `SplitHandle` 的 ratio 是"看图区占比"（第一栏），面板占比 share = 1−ratio；
+        //   面板限界 share∈[PANEL_SHARE_MIN, PANEL_SHARE_MAX] ⇒ ratio∈[1−MAX, 1−MIN]。
+        //   旧值写死 0.05..0.95：拖到最右时组件把 ratio 顶到 0.95（面板 5%），
+        //   `tick` 又按面板下限夹回 0.85（面板 15%），两者每帧往返 ⇒ 右栏宽度跳跃。
+        //   左栏是自己夹取、没有这条组件回路，所以不跳。对齐后组件自己就夹在合法域，
+        //   `tick` 不再需要纠正，跳跃消失。
         let opts = SplitOpts {
             thickness: HANDLE_W,
-            min: 0.05,
-            max: 0.95,
+            min: 1.0 - PANEL_SHARE_MAX,
+            max: 1.0 - PANEL_SHARE_MIN,
         };
         let inner = SplitHandle::new(Axis::Horizontal, chrome.info.ratio, opts);
         Self {
@@ -1154,10 +1166,13 @@ mod tests {
     }
 
     #[test]
-    fn clamp_keeps_panel_inside_240_4096_and_share() {
-        assert_eq!(clamp_panel_px(100, 1000), 240);
-        assert_eq!(clamp_panel_px(999, 1000), 500);
-        assert_eq!(clamp_panel_px(350, 1000), 350);
+    fn clamp_keeps_panel_inside_share_bounds() {
+        // m379：下限改用百分比 15%（旧 240）。1000 宽：15% = 150，50% = 500。
+        assert_eq!(clamp_panel_px(100, 1000), 150, "低于 15% 抬到 150");
+        assert_eq!(clamp_panel_px(999, 1000), 500, "超过 50% 压到 500");
+        assert_eq!(clamp_panel_px(350, 1000), 350, "区间内原样");
+        // 绝对兜底：极窄窗也不低于 96px（不会被 15% 算成几十像素）。
+        assert!(clamp_panel_px(10, 200) >= 96);
     }
 
     #[test]
@@ -1181,9 +1196,17 @@ mod tests {
     #[test]
     fn clamp_ratio_stops_at_both_edges() {
         let cw = 1000;
-        assert_eq!(panel_px(clamp_ratio(0.10, cw), cw), 500);
-        assert_eq!(panel_px(clamp_ratio(0.90, cw), cw), 240);
-        assert_eq!(panel_px(clamp_ratio(0.30, cw), cw), 500);
+        assert_eq!(panel_px(clamp_ratio(0.10, cw), cw), 500, "面板最大 50%");
+        assert_eq!(
+            panel_px(clamp_ratio(0.90, cw), cw),
+            150,
+            "m379：面板最小 15%（旧 240px）"
+        );
+        assert_eq!(
+            panel_px(clamp_ratio(0.30, cw), cw),
+            500,
+            "面板 70% 压回 50%"
+        );
     }
 
     #[test]

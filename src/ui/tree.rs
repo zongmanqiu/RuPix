@@ -498,9 +498,14 @@ pub fn paint_file_list(
         .iter()
         .filter(|e| crate::core::file_list::matches(e, query))
         .collect();
-    let cap = capacity(panel.h, false);
+    // m379：底部**恒留一行**当状态栏（与树的注脚区同一块 `notice_rect`）。旧写法
+    //   容量不预留底部、有过滤词时却把文字画在底部，会压住最后一行；根数还少算一屏。
+    //   现在容量 / 滚动条 / 命中三处都按 `notice=true` 走，行区与状态栏互不重叠。
+    let cap = capacity(panel.h, true);
+    // 「对象数」不含「返回上层」那行 —— 用户要的是这一层有多少项，不是含导航行。
+    let objects = hits.iter().filter(|e| e.kind != FileKind::Parent).count();
     if hits.is_empty() {
-        paint_notice(canvas, panel);
+        paint_file_status(canvas, panel, 0, query);
         return;
     }
     let max_first = max_first(hits.len(), cap);
@@ -560,21 +565,34 @@ pub fn paint_file_list(
             &ts,
         );
     }
-    if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), false) {
+    if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), true) {
         paint_scroll(canvas, track, thumb);
     }
-    // 过滤词显示在面板底部（与树的"还有层没列出"同一块注脚区），用户能看见自己筛了什么。
-    if !query.trim().is_empty() {
-        let r = notice_rect(panel);
-        let shown = format!("筛选: {}", query.trim());
-        canvas.draw_text(
-            &clip(&shown, r.w as f32, super::tokens::SIZE_BODY),
-            r,
-            tk::overlay_text_muted(),
-            Align::Start,
-            &ts,
-        );
+    // m379：底部状态栏固定显示对象数；有筛选词时追加，用户既知道总数也seeing自己筛了什么。
+    paint_file_status(canvas, panel, objects, query);
+}
+
+/// m379：文件面板底部状态栏（画在 `notice_rect`，与树的「还有层没列出」同一块注脚区）。
+///
+/// 文案：无筛选「共 N 项」；有筛选「N 项匹配 · 筛「词」」。`objects` 不含「返回上层」。
+fn paint_file_status(canvas: &mut dyn Canvas, panel: Rect, objects: usize, query: &str) {
+    let r = notice_rect(panel);
+    if r.w <= 0 {
+        return;
     }
+    let ts = TextStyle::new(super::tokens::SIZE_BODY);
+    let label = if query.trim().is_empty() {
+        format!("共 {objects} 项")
+    } else {
+        format!("{objects} 项匹配 · 筛「{}」", query.trim())
+    };
+    canvas.draw_text(
+        &clip(&label, r.w as f32, super::tokens::SIZE_BODY),
+        r,
+        tk::overlay_text_muted(),
+        Align::Start,
+        &ts,
+    );
 }
 
 #[cfg(test)]
