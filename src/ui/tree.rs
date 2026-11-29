@@ -70,6 +70,17 @@ pub fn panel(content: Rect, w: f32) -> Rect {
 
 /// 截断提示占的高度：与一行节点同高，画在面板最下面。
 const NOTICE_H: i32 = ROW_H;
+/// m380：文件面板底部状态栏高度。比一行节点矮——用户真机「状态栏太高」，26dp 只放
+/// 一句「共 N 项」太空。18dp 够一行小字（SIZE_BODY 13）且不抢列表空间。
+pub const STATUS_H: i32 = 18;
+/// 树的底部预留高度：有截断提示占一行，否则 0。调用处用它代替原来的 `notice` 布尔。
+pub fn tree_bottom(truncated: bool) -> i32 {
+    if truncated {
+        NOTICE_H
+    } else {
+        0
+    }
+}
 
 /// 滚动指示的视觉厚度 / 最小滑块长 / 命中热区。
 /// ★ m374：`BAR_T` 改用 windui 框架滚动条的 `TRACK_W`（7），`BAR_HIT` 已是框架的
@@ -81,26 +92,31 @@ const BAR_HIT: f32 = windui::core::scrollbar::HIT_W as f32;
 /// 树没列全时给的一句。短到最窄的树也装得下（112 - 16 = 96dp）。
 const NOTICE_TEXT: &str = "还有层没列出";
 
-/// 一屏能放几行（至少 1）。`notice` 为真时给底部提示让出一整行。
-pub fn capacity(ph: i32, notice: bool) -> usize {
-    let usable = ph - 2 * PAD - if notice { NOTICE_H } else { 0 };
+/// 一屏能放几行（至少 1）。`bottom` = 底部预留的像素高度（树的提示行 / 文件面板的状态栏）。
+pub fn capacity(ph: i32, bottom: i32) -> usize {
+    let usable = ph - 2 * PAD - bottom;
     ((usable / ROW_H).max(1)) as usize
 }
 
-/// 截断提示的矩形（**视口绝对坐标**，与 `row_rect` / `hit` 同一套）。
-pub fn notice_rect(panel: Rect) -> Rect {
+/// 底部预留区（状态栏 / 提示行）的矩形（**视口绝对坐标**，与 `row_rect` / `hit` 同一套）。
+pub fn bottom_rect(panel: Rect, bottom: i32) -> Rect {
     Rect::new(
         panel.x + PAD,
-        panel.y + panel.h - PAD - NOTICE_H,
+        panel.y + panel.h - PAD - bottom,
         (panel.w - 2 * PAD).max(1),
-        NOTICE_H,
+        bottom,
     )
+}
+
+/// 截断提示的矩形（树专用，固定一行高）。
+pub fn notice_rect(panel: Rect) -> Rect {
+    bottom_rect(panel, NOTICE_H)
 }
 
 /// 节点占用的那块矩形（扣掉上下内边距与底部提示行）。滚动条只走这一块，
 /// 所以它永远不会压住「还有层没列出」那一行。
-pub fn rows_area(panel: Rect, notice: bool) -> Rect {
-    let h = panel.h - 2 * PAD - if notice { NOTICE_H } else { 0 };
+pub fn rows_area(panel: Rect, bottom: i32) -> Rect {
+    let h = panel.h - 2 * PAD - bottom;
     Rect::new(
         panel.x + PAD,
         panel.y + PAD,
@@ -118,18 +134,20 @@ pub fn scroll_bar(
     first: usize,
     cap: usize,
     n: usize,
-    notice: bool,
+    bottom: i32,
 ) -> Option<(Rect, Rect)> {
     let cap = cap.max(1);
     if n <= cap || panel.w <= 0 || panel.h <= 0 {
         return None;
     }
-    let area = rows_area(panel, notice);
+    let area = rows_area(panel, bottom);
     let (track_h, thumb_h) = bar_lens(area, cap, n);
     let max_first = (n - cap) as f32;
     let traveled = (first.min(n - cap)) as f32 / max_first;
     let slide = ((track_h - thumb_h) as f32 * traveled) as i32;
-    let x = panel.x + panel.w - PAD - BAR_T as i32;
+    // m380：滚动条离右缘用 windui 框架的 `MARGIN`（3dp），不再用行区左留白的 `PAD`（8dp）。
+    //   旧版条离边 8px，和右栏 / 设置页那套贴边滚动条（3px）对不齐，用户一眼看出"不是一家"。
+    let x = panel.x + panel.w - windui::core::scrollbar::MARGIN as i32 - BAR_T as i32;
     Some((
         Rect::new(x, area.y, BAR_T as i32, track_h),
         Rect::new(x, area.y + slide, BAR_T as i32, thumb_h),
@@ -153,10 +171,10 @@ pub fn scroll_at(
     first: usize,
     cap: usize,
     n: usize,
-    notice: bool,
+    bottom: i32,
     pos: (f32, f32),
 ) -> Option<(Rect, Rect)> {
-    let (track, thumb) = scroll_bar(panel, first, cap, n, notice)?;
+    let (track, thumb) = scroll_bar(panel, first, cap, n, bottom)?;
     let pad = ((BAR_HIT - BAR_T) / 2.0) as i32;
     let hot = Rect::new(track.x - pad, track.y, BAR_HIT as i32, track.h);
     let inside = pos.0 >= hot.x as f32
@@ -184,7 +202,7 @@ pub fn max_first(n: usize, cap: usize) -> usize {
 }
 
 /// 点到了哪一行（返回节点下标）。点在面板外、或者落在最后半行留白上 ⇒ `None`。
-pub fn hit(panel: Rect, n: usize, first: usize, pos: (f32, f32), notice: bool) -> Option<usize> {
+pub fn hit(panel: Rect, n: usize, first: usize, pos: (f32, f32), bottom: i32) -> Option<usize> {
     let p = Point {
         x: pos.0 as i32,
         y: pos.1 as i32,
@@ -204,11 +222,11 @@ pub fn hit(panel: Rect, n: usize, first: usize, pos: (f32, f32), notice: bool) -
     }
     // ★ m306：提示那一行不是节点，点它不许进层；顺带把「点到一屏之外」也挡掉
     //   （原来只查 idx < n，尾部留白上的点击会命中一个根本没画出来的节点）。
-    if notice && notice_rect(panel).contains(p) {
+    if bottom > 0 && bottom_rect(panel, bottom).contains(p) {
         return None;
     }
     let idx = first + (dy / ROW_H) as usize;
-    let cap = capacity(panel.h, notice);
+    let cap = capacity(panel.h, bottom);
     (idx < n && idx < first + cap).then_some(idx)
 }
 
@@ -220,7 +238,7 @@ pub fn paint(
     cur: Option<usize>,
     first: usize,
     hover: Option<usize>,
-    notice: bool,
+    bottom: i32,
 ) {
     if nodes.is_empty() || panel.w <= 0 || panel.h <= 0 {
         return;
@@ -239,7 +257,7 @@ pub fn paint(
         &Paint::fill(panel_edge_color()),
     );
 
-    let cap = capacity(panel.h, notice);
+    let cap = capacity(panel.h, bottom);
     let ts = TextStyle::new(super::tokens::SIZE_BODY);
     let text = tk::overlay_text();
 
@@ -332,11 +350,11 @@ pub fn paint(
     }
     // ★ m306：树被层级预算截断时，被截掉的那几支「看起来就是没有子层」。
     //   只在 `notice` 为真时多这一行；普通包一个字都不多，节点数量也不变。
-    if notice {
-        paint_notice(canvas, panel);
+    if bottom > 0 {
+        paint_notice(canvas, panel, bottom);
     }
     // ★ m307：树比一屏长才有滚动指示。轨道只覆盖 `rows_area`，不压提示行。
-    if let Some((track, thumb)) = scroll_bar(panel, first, cap, nodes.len(), notice) {
+    if let Some((track, thumb)) = scroll_bar(panel, first, cap, nodes.len(), bottom) {
         paint_scroll(canvas, track, thumb);
     }
 }
@@ -366,8 +384,8 @@ fn paint_scroll(canvas: &mut dyn Canvas, track: Rect, thumb: Rect) {
 }
 
 /// 树底部的一行提示。用次要色，看着是注脚而不是又一个可点的层。
-fn paint_notice(canvas: &mut dyn Canvas, panel: Rect) {
-    let r = notice_rect(panel);
+fn paint_notice(canvas: &mut dyn Canvas, panel: Rect, bottom: i32) {
+    let r = bottom_rect(panel, bottom);
     canvas.draw_text(
         &clip(NOTICE_TEXT, r.w as f32, super::tokens::SIZE_BODY),
         r,
@@ -501,7 +519,7 @@ pub fn paint_file_list(
     // m379：底部**恒留一行**当状态栏（与树的注脚区同一块 `notice_rect`）。旧写法
     //   容量不预留底部、有过滤词时却把文字画在底部，会压住最后一行；根数还少算一屏。
     //   现在容量 / 滚动条 / 命中三处都按 `notice=true` 走，行区与状态栏互不重叠。
-    let cap = capacity(panel.h, true);
+    let cap = capacity(panel.h, STATUS_H);
     // 「对象数」不含「返回上层」那行 —— 用户要的是这一层有多少项，不是含导航行。
     let objects = hits.iter().filter(|e| e.kind != FileKind::Parent).count();
     if hits.is_empty() {
@@ -545,10 +563,13 @@ pub fn paint_file_list(
         let ix = r.x as f32;
         let iy = r.y as f32 + (ROW_H as f32 - ICON) / 2.0;
         let c = if entry.kind == FileKind::Parent || entry.kind == FileKind::Other {
-            // m371：不可解码的文件与"返回上层"同用次要色——整行置灰，与可选行一眼可分。
+            // 不可解码的文件与"返回上层"同用次要色——整行置灰，与可选行一眼可分。
             tk::overlay_text_muted()
         } else {
-            tk::overlay_text_active()
+            // m380：正文改用**常规文字色**（与右侧信息面板 `colors.text` 同值 208 灰白）。
+            //   旧版用 `overlay_text_active()`（深色档是亮绿 126,201,126）——文件名满屏
+            //   泛绿，和右栏的灰白是"两套色"。用户真机："都是面板，别搞这么不同"。
+            tk::overlay_text()
         };
         icon_file(canvas, entry.kind, ix, iy, c);
         let tx = ix + ICON + ICON_GAP as f32;
@@ -565,7 +586,7 @@ pub fn paint_file_list(
             &ts,
         );
     }
-    if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), true) {
+    if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), STATUS_H) {
         paint_scroll(canvas, track, thumb);
     }
     // m379：底部状态栏固定显示对象数；有筛选词时追加，用户既知道总数也seeing自己筛了什么。
@@ -576,7 +597,7 @@ pub fn paint_file_list(
 ///
 /// 文案：无筛选「共 N 项」；有筛选「N 项匹配 · 筛「词」」。`objects` 不含「返回上层」。
 fn paint_file_status(canvas: &mut dyn Canvas, panel: Rect, objects: usize, query: &str) {
-    let r = notice_rect(panel);
+    let r = bottom_rect(panel, STATUS_H);
     if r.w <= 0 {
         return;
     }
@@ -641,18 +662,18 @@ mod tests {
         let content = Rect::new(0, 0, 800, 600);
         let p = panel(content, TREE_W);
         let nodes: Vec<TreeNode> = (0..10).map(|i| node(&[&format!("n{i}")], true)).collect();
-        let cap = capacity(p.h, false);
+        let cap = capacity(p.h, 0);
         assert_eq!(cap, ((600 - 16) / 26) as usize);
         // 每一行的正中都该命中它自己（行数比节点多时，多出来的行无主）。
         for i in 0..cap.min(nodes.len()) {
             let r = row_rect(p, i);
             let mid = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
-            assert_eq!(hit(p, nodes.len(), 0, mid, false), Some(i));
+            assert_eq!(hit(p, nodes.len(), 0, mid, 0), Some(i));
         }
         // 滚起来之后，同一位置对应下一批节点。
         let r = row_rect(p, 0);
         let mid = ((r.x + 2) as f32, (r.y + 2) as f32);
-        assert_eq!(hit(p, nodes.len(), 3, mid, false), Some(3));
+        assert_eq!(hit(p, nodes.len(), 3, mid, 0), Some(3));
     }
 
     #[test]
@@ -660,13 +681,13 @@ mod tests {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
         let nodes = [node(&["a"], true)];
         // 面板右边外。
-        assert_eq!(hit(p, nodes.len(), 0, (TREE_W + 5.0, 20.0), false), None);
+        assert_eq!(hit(p, nodes.len(), 0, (TREE_W + 5.0, 20.0), 0), None);
         // 顶部留白。
-        assert_eq!(hit(p, nodes.len(), 0, (10.0, 2.0), false), None);
+        assert_eq!(hit(p, nodes.len(), 0, (10.0, 2.0), 0), None);
         // 最后一行之后的空白。
-        assert_eq!(hit(p, nodes.len(), 0, (10.0, 500.0), false), None);
+        assert_eq!(hit(p, nodes.len(), 0, (10.0, 500.0), 0), None);
         // 下标越过节点数。
-        assert_eq!(hit(p, nodes.len(), 5, (10.0, 20.0), false), None);
+        assert_eq!(hit(p, nodes.len(), 5, (10.0, 20.0), 0), None);
     }
 
     #[test]
@@ -720,26 +741,30 @@ mod tests {
     #[test]
     fn truncation_notice_takes_one_row_and_is_not_clickable() {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
-        let plain = capacity(p.h, false);
-        assert_eq!(capacity(p.h, true), plain - 1, "提示正好占一行");
+        let plain = capacity(p.h, 0);
+        assert_eq!(capacity(p.h, NOTICE_H), plain - 1, "提示正好占一行");
         let r = notice_rect(p);
         let last = row_rect(p, plain - 2);
         assert!(r.y >= last.y + last.h, "提示不许压住最后一个节点");
         let mid = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
-        assert_eq!(hit(p, 100, 0, mid, true), None, "点提示行不许选中任何层");
+        assert_eq!(
+            hit(p, 100, 0, mid, NOTICE_H),
+            None,
+            "点提示行不许选中任何层"
+        );
         // 负向臂：同一位置、没提示时必须命中一个节点——否则上面那个 None
         // 可能只是「点在了留白上」，这条就测不到提示。
-        assert!(hit(p, 100, 0, mid, false).is_some());
+        assert!(hit(p, 100, 0, mid, 0).is_some());
     }
 
     /// m306 负向臂：普通包（notice=false）的容量与命中一个字都不许变。
     #[test]
     fn notice_off_keeps_the_original_geometry() {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
-        assert_eq!(capacity(p.h, false), ((600 - 16) / 26) as usize);
+        assert_eq!(capacity(p.h, 0), ((600 - 16) / 26) as usize);
         let r = row_rect(p, 0);
         let mid = ((r.x + 2) as f32, (r.y + 2) as f32);
-        assert_eq!(hit(p, 10, 0, mid, false), Some(0));
+        assert_eq!(hit(p, 10, 0, mid, 0), Some(0));
         assert_eq!(NOTICE_TEXT, "还有层没列出");
     }
 
@@ -748,9 +773,9 @@ mod tests {
     fn notice_is_drawn_from_the_same_paint_path() {
         let all = include_str!("tree.rs");
         let prod = &all[..all.find("\n#[cfg(test)]").unwrap_or(all.len())];
-        assert!(prod.contains("if notice {"), "paint 里没有提示分支");
+        assert!(prod.contains("if bottom > 0 {"), "paint 里没有提示分支");
         assert!(
-            prod.contains("paint_notice(canvas, panel)"),
+            prod.contains("paint_notice(canvas, panel, bottom)"),
             "提示没走同一份几何"
         );
     }
@@ -758,17 +783,19 @@ mod tests {
     #[test]
     fn scroll_bar_appears_only_when_the_tree_cannot_fit() {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
-        let cap = capacity(p.h, false);
-        assert!(
-            scroll_bar(p, 0, cap, cap, false).is_none(),
-            "正好一屏不该有条"
+        let cap = capacity(p.h, 0);
+        assert!(scroll_bar(p, 0, cap, cap, 0).is_none(), "正好一屏不该有条");
+        let (track, thumb) = scroll_bar(p, 0, cap, 40, 0).expect("放不下就该有条");
+        // m380：条离右缘改用框架 MARGIN(3dp)，不再用行留白 PAD(8dp)，与其它面板一致。
+        assert_eq!(
+            track.x + track.w,
+            p.x + p.w - windui::core::scrollbar::MARGIN as i32,
+            "条贴右缘内侧，不压相接边"
         );
-        let (track, thumb) = scroll_bar(p, 0, cap, 40, false).expect("放不下就该有条");
-        assert_eq!(track.x + track.w, p.x + p.w - 8, "条贴右缘内侧，不压相接边");
         assert!(thumb.h >= 24, "滑块不许细到抓不住");
         // 末屏贴齐：差 1 像素都是「滚到底却还差一点」那种一眼能看出来的错。
         let last = max_first(40, cap);
-        let (t2, th2) = scroll_bar(p, last, cap, 40, false).unwrap();
+        let (t2, th2) = scroll_bar(p, last, cap, 40, 0).unwrap();
         assert_eq!(th2.y + th2.h, t2.y + t2.h, "末屏滑块没贴到底");
         assert!(th2.y > thumb.y, "滚到底滑块该往下走");
     }
@@ -777,8 +804,8 @@ mod tests {
     #[test]
     fn scroll_bar_never_covers_the_notice_row() {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
-        let cap = capacity(p.h, true);
-        let (track, _) = scroll_bar(p, 0, cap, 60, true).expect("放不下就该有条");
+        let cap = capacity(p.h, NOTICE_H);
+        let (track, _) = scroll_bar(p, 0, cap, 60, NOTICE_H).expect("放不下就该有条");
         let n = notice_rect(p);
         assert!(
             track.y + track.h <= n.y,
@@ -792,16 +819,16 @@ mod tests {
     #[test]
     fn scroll_at_uses_a_thicker_hot_zone() {
         let p = panel(Rect::new(0, 0, 800, 600), TREE_W);
-        let cap = capacity(p.h, false);
-        let (track, _) = scroll_bar(p, 0, cap, 40, false).unwrap();
+        let cap = capacity(p.h, 0);
+        let (track, _) = scroll_bar(p, 0, cap, 40, 0).unwrap();
         let mid_y = track.y as f32 + 30.0;
-        assert!(scroll_at(p, 0, cap, 40, false, (track.x as f32 + 3.0, mid_y)).is_some());
+        assert!(scroll_at(p, 0, cap, 40, 0, (track.x as f32 + 3.0, mid_y)).is_some());
         // 视觉条左右各多出 5dp（16 vs 6）⇒ 条外 3dp 仍算命中。
-        assert!(scroll_at(p, 0, cap, 40, false, (track.x as f32 - 3.0, mid_y)).is_some());
+        assert!(scroll_at(p, 0, cap, 40, 0, (track.x as f32 - 3.0, mid_y)).is_some());
         // 再远就不算。
-        assert!(scroll_at(p, 0, cap, 40, false, (track.x as f32 - 12.0, mid_y)).is_none());
+        assert!(scroll_at(p, 0, cap, 40, 0, (track.x as f32 - 12.0, mid_y)).is_none());
         // 负向臂：一屏放得下时既没有条也没有热区。
-        assert!(scroll_at(p, 0, cap, cap, false, (track.x as f32 + 3.0, mid_y)).is_none());
+        assert!(scroll_at(p, 0, cap, cap, 0, (track.x as f32 + 3.0, mid_y)).is_none());
     }
 
     /// m309：当前层要「不透明底 + 左缘竖条」两个信号。

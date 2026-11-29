@@ -4270,7 +4270,7 @@ impl Widget for ImageCanvas {
             let p = tree::panel(content, tree_w as f32);
             let query = self.fl_query.borrow().clone();
             let hits = crate::core::file_list::hit_count(&entries, &query);
-            let cap = tree::capacity(p.h, true);
+            let cap = tree::capacity(p.h, tree::STATUS_H);
             let max = tree::max_first(hits, cap);
             let mut first = self.fl_first.get().min(max);
 
@@ -4311,7 +4311,7 @@ impl Widget for ImageCanvas {
                 .and_then(|s| nodes.iter().position(|n| &n.segs == s));
             // 滚动夹一次：换层后节点数变少时，旧首行可能越界（那时整棵树都是空的，
             // 夹到 0 比留一个越界值安全）。
-            let cap = tree::capacity(p.h, self.tree_truncated.get());
+            let cap = tree::capacity(p.h, tree::tree_bottom(self.tree_truncated.get()));
             let max = tree::max_first(nodes.len(), cap);
             let first = self.tree_first.get().min(max);
             self.tree_first.set(first);
@@ -4322,33 +4322,29 @@ impl Widget for ImageCanvas {
                 cur,
                 first,
                 self.tree_hover.get(),
-                self.tree_truncated.get(),
+                tree::tree_bottom(self.tree_truncated.get()),
             );
             self.tree_at.set(Some(p));
         } else {
             self.fl_at.set(None);
         }
 
-        // m373：左栏右缘画一条宽度抓手（视觉 1px + 左右各 8px 热区，与右侧面板
-        // SplitHandle 同款）。m374：颜色也同源——静止用 `split.handle`（与面板细线
-        // 同一条、同一色），拖动中 2px `split.handle_active`，与右栏手感逐项对齐。
+        // m373：左栏右缘宽度抓手（左右各 8px 热区，与右侧面板 SplitHandle 同款）。
+        //
+        // ★ m380 根系：静止时**不再自己画线**——1px 分隔线已由 `fill_panel_open` 的
+        //   内缘 `edge`（`panel.x+panel.w-1`，与右栏 `split.handle` 同色）画出。旧版在
+        //   这里再补一条画在 `gx`（= `panel.x+panel.w`），两条相邻像素叠在一起 ⇒
+        //   视觉 2px，正是用户反复说的"文件面板那条线更粗"。现在只有拖动中才画，
+        //   且以 `gx-1` 起 2px 覆盖内缘那条（加粗反馈），与右栏 active 手感一致。
         self.tree_grip_at.set(if tree_w > 0 {
             let gx = content.x + tree_w;
             let gy = content.y;
             let gh = content.h;
-            let active = self.tree_width_scrub.get().is_some();
-            let (c, t) = {
+            if self.tree_width_scrub.get().is_some() {
                 let th = windui::theme::current();
-                if active {
-                    (th.split.handle_active(&th.palette), 2.0)
-                } else {
-                    (th.split.handle(&th.palette), 1.0)
-                }
-            };
-            // m379：整数对齐画（不再 `- t/2`）——右栏 `SplitHandle` 的线落在整数槽里、
-            //   清晰 1px；旧写法 `gx-0.5` 把线压在半像素边界上，抗锯齿会糊成约 2px 的
-            //   灰线，两边看着粗细不同。直接贴看图区左缘画，与右栏同宽同清晰度。
-            canvas.fill_rect(gx as f32, gy as f32, t, gh as f32, &Paint::fill(c));
+                let c = th.split.handle_active(&th.palette);
+                canvas.fill_rect(gx as f32 - 1.0, gy as f32, 2.0, gh as f32, &Paint::fill(c));
+            }
             Some(Rect::new(gx - 8, gy, 16, gh))
         } else {
             None
@@ -4553,7 +4549,7 @@ impl Widget for ImageCanvas {
                             // m376：游标移出可视窗口时列表跟着滚（否则 ↑↓ 把光标
                             // 移到看不见的行上，用户以为没反应）。cap 取上一帧面板几何。
                             if let Some(fp) = self.fl_at.get() {
-                                let cap = tree::capacity(fp.h, true).max(1);
+                                let cap = tree::capacity(fp.h, tree::STATUS_H).max(1);
                                 let first = follow_cursor(cur, self.fl_first.get(), cap);
                                 if first != self.fl_first.get() {
                                     self.fl_first.set(first);
@@ -4647,7 +4643,9 @@ impl Widget for ImageCanvas {
                     };
                     self.fl_cursor.set(cursor);
                     let first = match self.fl_at.get() {
-                        Some(fp) => follow_cursor(cursor, 0, tree::capacity(fp.h, true).max(1)),
+                        Some(fp) => {
+                            follow_cursor(cursor, 0, tree::capacity(fp.h, tree::STATUS_H).max(1))
+                        }
                         None => 0,
                     };
                     self.fl_first.set(first);
@@ -5135,7 +5133,8 @@ impl ImageCanvas {
                         let (acc, dir) = wheel_detent(self.wheel_acc.get(), delta);
                         self.wheel_acc.set(acc);
                         if dir != 0 {
-                            let cap = tree::capacity(tp.h, self.tree_truncated.get());
+                            let cap =
+                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
                             let max = tree::max_first(self.tree_nodes.borrow().len(), cap);
                             let from = self.tree_first.get();
                             let next = (from as isize
@@ -5164,7 +5163,7 @@ impl ImageCanvas {
                                 let q = self.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, q.trim())
                             };
-                            let cap = tree::capacity(fp.h, true);
+                            let cap = tree::capacity(fp.h, tree::STATUS_H);
                             let max = tree::max_first(hits, cap) as isize;
                             let step = if p.mods.shift { cap } else { 1 } as isize;
                             let next = (self.fl_first.get() as isize + wheel_nav_dir(dir) * step)
@@ -5351,10 +5350,17 @@ impl ImageCanvas {
                         });
                         if inside {
                             let nodes = self.tree_nodes.borrow();
-                            let cap = tree::capacity(tp.h, self.tree_truncated.get());
+                            let cap =
+                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
                             let first =
                                 self.tree_first.get().min(tree::max_first(nodes.len(), cap));
-                            tree::hit(tp, nodes.len(), first, pos, self.tree_truncated.get())
+                            tree::hit(
+                                tp,
+                                nodes.len(),
+                                first,
+                                pos,
+                                tree::tree_bottom(self.tree_truncated.get()),
+                            )
                         } else {
                             None
                         }
@@ -5375,9 +5381,9 @@ impl ImageCanvas {
                         let entries = self.fl_entries.borrow();
                         let query = self.fl_query.borrow().clone();
                         let n = crate::core::file_list::hit_count(&entries, &query);
-                        let cap = tree::capacity(fp.h, true);
+                        let cap = tree::capacity(fp.h, tree::STATUS_H);
                         let first = self.fl_first.get().min(tree::max_first(n, cap));
-                        tree::hit(fp, n, first, pos, true)
+                        tree::hit(fp, n, first, pos, tree::STATUS_H)
                     }
                     _ => None,
                 };
@@ -5622,10 +5628,10 @@ impl ImageCanvas {
                                 let q = self.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, &q)
                             };
-                            let cap = tree::capacity(fp.h, true);
+                            let cap = tree::capacity(fp.h, tree::STATUS_H);
                             let cur_first = self.fl_first.get().min(tree::max_first(hits_n, cap));
                             if let Some((track, thumb)) =
-                                tree::scroll_at(fp, cur_first, cap, hits_n, true, pos)
+                                tree::scroll_at(fp, cur_first, cap, hits_n, tree::STATUS_H, pos)
                             {
                                 let span = (track.h - thumb.h).max(0) as f32;
                                 let max_first = tree::max_first(hits_n, cap);
@@ -5677,9 +5683,9 @@ impl ImageCanvas {
                                 .iter()
                                 .filter(|e| crate::core::file_list::matches(e, &query))
                                 .collect();
-                            let cap = tree::capacity(fp.h, true);
+                            let cap = tree::capacity(fp.h, tree::STATUS_H);
                             let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
-                            tree::hit(fp, hits.len(), first, pos, true).and_then(|i| {
+                            tree::hit(fp, hits.len(), first, pos, tree::STATUS_H).and_then(|i| {
                                 hits.get(i).map(|e| (e.kind, e.path.clone(), e.seg.clone()))
                             })
                         };
@@ -5733,7 +5739,7 @@ impl ImageCanvas {
                     });
                     if inside {
                         // ★ m307：先判滚动指示——点在条上不是「进那一层」。
-                        let notice = self.tree_truncated.get();
+                        let notice = tree::tree_bottom(self.tree_truncated.get());
                         let n = self.tree_nodes.borrow().len();
                         let cap = tree::capacity(tp.h, notice);
                         let cur_first = self.tree_first.get().min(tree::max_first(n, cap));
@@ -5783,11 +5789,17 @@ impl ImageCanvas {
                         }
                         let (segs, same) = {
                             let nodes = self.tree_nodes.borrow();
-                            let cap = tree::capacity(tp.h, self.tree_truncated.get());
+                            let cap =
+                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
                             let first =
                                 self.tree_first.get().min(tree::max_first(nodes.len(), cap));
-                            match tree::hit(tp, nodes.len(), first, pos, self.tree_truncated.get())
-                            {
+                            match tree::hit(
+                                tp,
+                                nodes.len(),
+                                first,
+                                pos,
+                                tree::tree_bottom(self.tree_truncated.get()),
+                            ) {
                                 Some(i) => {
                                     let s = nodes[i].segs.clone();
                                     let same =
