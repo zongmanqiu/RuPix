@@ -251,7 +251,10 @@ pub fn paint(
         canvas,
         panel,
         10.0,
-        FlatEdges::new(false, true, false),
+        // ★ m383：右缘直角但**不描边**——那条线由旁边的 `PanelSplitHandle` 独占。
+        //   面板再画一条（`x+w-1`）就与把手那条（`x+w`）成了相邻两像素，视觉 2dp；
+        //   而且标题行会盖住内侧那条的上半段，看着"上半细、下半粗"。
+        FlatEdges::new(false, true, false).quiet_right(),
         true,
         &Paint::fill(tk::tree_bg()),
         &Paint::fill(panel_edge_color()),
@@ -503,7 +506,10 @@ pub fn paint_file_list(
         canvas,
         panel,
         10.0,
-        FlatEdges::new(false, true, false),
+        // ★ m383：右缘直角但**不描边**——那条线由旁边的 `PanelSplitHandle` 独占。
+        //   面板再画一条（`x+w-1`）就与把手那条（`x+w`）成了相邻两像素，视觉 2dp；
+        //   而且标题行会盖住内侧那条的上半段，看着"上半细、下半粗"。
+        FlatEdges::new(false, true, false).quiet_right(),
         true,
         &Paint::fill(tk::tree_bg()),
         &Paint::fill(panel_edge_color()),
@@ -601,15 +607,27 @@ fn paint_file_status(canvas: &mut dyn Canvas, panel: Rect, objects: usize, query
     if r.w <= 0 {
         return;
     }
+    // ★ m383：给状态栏铺**与标题行同一档底色**（`tk::pill_bg()`，也是 `PanelColors::header`
+    //   的来源）。之前只有一行灰字压在面板底色上，列表滚到底时与最后一项糊在一起，
+    //   用户实报"看不出来"——它得是一块看得见的条，而不是飘在列表尾巴上的注释。
+    canvas.fill_rect(
+        r.x as f32,
+        r.y as f32,
+        r.w as f32,
+        r.h as f32,
+        &Paint::fill(tk::pill_bg()),
+    );
     let ts = TextStyle::new(super::tokens::SIZE_BODY);
     let label = if query.trim().is_empty() {
         format!("共 {objects} 项")
     } else {
         format!("{objects} 项匹配 · 筛「{}」", query.trim())
     };
+    // 左内边距 10：与标题行 `padding_xy(10, 0)` 同一条基线，两栏文字左边齐。
+    let text = Rect::new(r.x + 10, r.y, (r.w - 10).max(1), r.h);
     canvas.draw_text(
-        &clip(&label, r.w as f32, super::tokens::SIZE_BODY),
-        r,
+        &clip(&label, text.w as f32, super::tokens::SIZE_BODY),
+        text,
         tk::overlay_text_muted(),
         Align::Start,
         &ts,
@@ -717,8 +735,8 @@ mod tests {
         let prod = &all[..all.find("\n#[cfg(test)]").unwrap_or(all.len())];
         assert!(prod.contains("fill_panel_open("), "树背板没走相接边直角");
         assert!(
-            prod.contains("FlatEdges::new(false, true, false)"),
-            "贴左的树该让右缘平直"
+            prod.contains("FlatEdges::new(false, true, false).quiet_right()"),
+            "贴左的树该让右缘平直，且那条线交给分隔条独占（不许自己再描一条）"
         );
         assert!(
             prod.contains("&Paint::fill(tk::tree_bg())"),

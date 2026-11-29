@@ -118,11 +118,27 @@ pub(crate) struct FlatEdges {
     pub top: bool,
     pub right: bool,
     pub left: bool,
+    /// 右缘那条 1dp 线画不画。**直角与描边是两件事**：左栏右缘要直角（贴画布），
+    /// 但那条线由旁边的 `PanelSplitHandle` 独占——面板再画一条就成了相邻两像素的
+    /// 2dp 双线（用户 m380 / m382 两次报"文件面板那条线更宽"）。
+    pub right_edge: bool,
 }
 
 impl FlatEdges {
     pub(crate) const fn new(top: bool, right: bool, left: bool) -> Self {
-        Self { top, right, left }
+        Self {
+            top,
+            right,
+            left,
+            // 默认沿用旧行为：直角的那条边就画线。
+            right_edge: right,
+        }
+    }
+
+    /// 右缘仍是直角，但**不描边**（线交给旁边的分隔条独占）。
+    pub(crate) fn quiet_right(mut self) -> Self {
+        self.right_edge = false;
+        self
     }
 }
 
@@ -199,7 +215,7 @@ fn edge_lines(rect: Rect, flat: FlatEdges) -> [Option<(f32, f32, f32, f32)>; 2] 
     let (x, y, w, h) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
     [
         flat.top.then_some((x, y, w, 1.0)),
-        flat.right.then_some((x + w - 1.0, y, 1.0, h)),
+        (flat.right && flat.right_edge).then_some((x + w - 1.0, y, 1.0, h)),
     ]
 }
 

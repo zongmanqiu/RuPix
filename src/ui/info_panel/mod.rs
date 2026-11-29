@@ -647,9 +647,14 @@ pub fn build(
 ///
 /// `on_collapse` 收到的是点击收起钮的回调；两栏的"收起"落到各自的持久化开关上
 /// （右：`chrome.info.set_open(false)`，左：`config.file_list = false`）。
+///
+/// `chevron` 是收起钮的字形：右栏用 `\u{E76B}`（ChevronLeft，向左收），左栏用
+/// `\u{E76C}`（ChevronRight，向右收）。★ m383：两栏共用这份布局时**方向必须跟栏位走**
+/// ——左栏在左侧却画一个朝左的箭头，读起来是"往窗外收"，用户 2026-11-30 实报"很别扭"。
 pub fn panel_header(
     title: &str,
     tip: &str,
+    chevron: char,
     colors: PanelColors,
     on_collapse: impl Fn(&mut EventCtx) + 'static,
 ) -> Element {
@@ -668,8 +673,8 @@ pub fn panel_header(
                 .truncate(Truncate::End),
         )
         .child(
-            // 收起用 MDL2 的 ChevronLeft（与主窗标题栏同一套图标字体 / 统一图标尺寸）。
-            Element::icon_button("\u{E76B}")
+            // 收起用 MDL2 的 Chevron（与主窗标题栏同一套图标字体 / 统一图标尺寸）。
+            Element::icon_button(chevron.to_string())
                 .size(40, 40)
                 .font_family(super::tokens::FAMILY_ICON)
                 .font_size(super::tokens::SIZE_ICON)
@@ -708,7 +713,8 @@ pub fn build_one(
             ctx.mark_dirty();
         }
     };
-    let header = panel_header("信息", "收起信息面板", colors, close_panel);
+    // 右栏在右侧 ⇒ 收起方向朝左（ChevronLeft）。
+    let header = panel_header("信息", "收起信息面板", '\u{E76B}', colors, close_panel);
 
     // 没有卡片时的空态：只写一句提示，不占位。`info_active` 为假时才显示，
     // 与卡片互斥——两者若同时可见，用户会以为卡片下面还挂着一张空卡。

@@ -74,9 +74,11 @@ fn left_one(
     };
     Element::col()
         .fill()
+        // 左栏在左侧 ⇒ 收起方向朝右（ChevronRight），与右栏的朝左互为镜像。
         .child(info_panel::panel_header(
             "文件",
             "收起文件面板",
+            '\u{E76C}',
             colors,
             collapse,
         ))
