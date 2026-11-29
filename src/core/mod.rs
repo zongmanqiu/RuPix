@@ -25,6 +25,8 @@ pub mod error;
 pub mod ext;
 /// 扩展进程的请求/响应 JSON 契约（传输层无关）。
 pub mod ext_protocol;
+/// 左侧文件列表的纯逻辑（m366）：条目模型、进层/回层、包含匹配与可见行窗口；离屏可测。
+pub mod file_list;
 pub mod formats;
 pub mod gallery;
 pub mod geometry;

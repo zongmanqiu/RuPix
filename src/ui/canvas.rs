@@ -267,6 +267,23 @@ pub struct ImageCanvas {
     tree_truncated: Cell<bool>,
     /// 正在拖树的滚动指示（m307）。`None` = 没在拖。
     tree_scrub: Cell<Option<TreeScrub>>,
+
+    // ── 普通目录文件列表（m366 / E13-P1）──
+    /// 当前目录层的条目（子目录 + 子包 + 图片 + Parent），只在普通目录非空。
+    /// 与 tree_nodes 互斥：压缩图层用树，普通目录用这张表。
+    fl_entries: RefCell<Vec<crate::core::file_list::Entry>>,
+    /// 这批条目属于哪个目录。换目录才重读，避免每帧 read_dir。
+    fl_for: RefCell<Option<PathBuf>>,
+    /// 底部过滤词（只筛这张表，不写配置）。
+    fl_query: RefCell<String>,
+    /// 首行 / 游标 / 悬停（命中表下标）。
+    fl_first: Cell<usize>,
+    fl_cursor: Cell<usize>,
+    fl_hover: Cell<Option<usize>>,
+    /// 上一帧画出的面板几何（视口绝对坐标）；事件据此判断是否点在列表上。
+    fl_at: Cell<Option<Rect>>,
+    /// 过滤输入是否激活（Alt+K 进入）。激活时字符键写入 fl_query，不触发看图快捷键。
+    fl_filtering: Cell<bool>,
 }
 
 /// 滚轮翻页档每张图需要的增量（一格 WHEEL_DELTA）。
@@ -1132,6 +1149,14 @@ impl ImageCanvas {
             tree_hover: Cell::new(None),
             tree_truncated: Cell::new(false),
             tree_scrub: Cell::new(None),
+            fl_entries: RefCell::new(Vec::new()),
+            fl_for: RefCell::new(None),
+            fl_query: RefCell::new(String::new()),
+            fl_first: Cell::new(0),
+            fl_cursor: Cell::new(0),
+            fl_hover: Cell::new(None),
+            fl_at: Cell::new(None),
+            fl_filtering: Cell::new(false),
             menu_action_at: Rc::new(Cell::new(None)),
         }
     }
@@ -3342,16 +3367,70 @@ impl Widget for ImageCanvas {
                     .is_some_and(crate::core::archive::tree_truncated),
             );
             *self.tree_segs.borrow_mut() = cur;
-            *self.tree_for.borrow_mut() = gallery_dir;
+            *self.tree_for.borrow_mut() = gallery_dir.clone();
             self.tree_first.set(0);
             self.tree_hover.set(None);
+
+            // m366 / E13-P1：普通目录（不是压缩包层）读当前层的子目录 + 子包 + 图片。
+            // 与树互斥：包层走 tree_nodes，普通目录走 fl_entries。只读一层、不递归。
+            let entries = gallery_dir
+                .as_deref()
+                .and_then(|d| match crate::core::archive::here(d) {
+                    Some(_) => None, // 压缩包层：留给树
+                    None => Some(d),
+                })
+                .map(|d| {
+                    let declared = crate::core::formats::declared_exts();
+                    let raw: Vec<(String, PathBuf, bool)> = std::fs::read_dir(d)
+                        .map(|rd| {
+                            rd.filter_map(|e| e.ok())
+                                .filter_map(|e| {
+                                    let is_dir = e.file_type().ok()?.is_dir();
+                                    let label = e.file_name().to_string_lossy().into_owned();
+                                    Some((label, e.path(), is_dir))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let fl = crate::core::file_list::classify_layer(raw, |label| {
+                        let lower = label.to_lowercase();
+                        if lower.ends_with(".zip")
+                            || lower.ends_with(".cbz")
+                            || lower.ends_with(".7z")
+                            || lower.ends_with(".cb7")
+                            || lower.ends_with(".rar")
+                            || lower.ends_with(".cbr")
+                            || lower.ends_with(".tar")
+                        {
+                            Some(crate::core::file_list::Kind::Pack)
+                        } else if crate::core::gallery::is_image_ext_in(
+                            std::path::Path::new(label),
+                            &declared,
+                        ) {
+                            Some(crate::core::file_list::Kind::Image)
+                        } else {
+                            None
+                        }
+                    });
+                    let parent = d.parent().map(Path::to_path_buf);
+                    crate::core::file_list::build(fl, parent)
+                })
+                .unwrap_or_default();
+            *self.fl_entries.borrow_mut() = entries;
+            *self.fl_for.borrow_mut() = gallery_dir;
+            self.fl_first.set(0);
+            self.fl_cursor.set(0);
+            self.fl_query.borrow_mut().clear();
         }
         // 无边框形态下 chrome 全隐（含标题栏、缩略图条、信息条），树一起收：那时
         // 整块画面就是标题栏，留一条常驻面板就不叫无边框了（判据同缩略图条）。
-        let tree_w = if chrome::borderless() || self.tree_nodes.borrow().is_empty() {
-            0
-        } else {
+        // m366：包层用树、普通目录用文件列表，两者互斥共用左侧这一条宽度。
+        let left_panel_on = !chrome::borderless()
+            && (!self.tree_nodes.borrow().is_empty() || !self.fl_entries.borrow().is_empty());
+        let tree_w = if left_panel_on {
             tree::width_for(content.w as f32) as i32
+        } else {
+            0
         };
         // ★ 条占的是**树的右边**，所以"放不放得下"要按扣掉树之后的宽算——拿整块
         //   `content.w` 去判会得出"放得下"，然后条压到树上。
@@ -3991,6 +4070,29 @@ impl Widget for ImageCanvas {
                 self.tree_truncated.get(),
             );
             self.tree_at.set(Some(p));
+        } else if tree_w > 0 && !self.fl_entries.borrow().is_empty() {
+            // m366 / E13-P1：普通目录的文件列表（与树互斥，共用左栏宽度）。
+            let entries = self.fl_entries.borrow();
+            let p = tree::panel(content, tree_w as f32);
+            let query = self.fl_query.borrow().clone();
+            let hits = crate::core::file_list::hit_count(&entries, &query);
+            let cap = tree::capacity(p.h, false);
+            let max = tree::max_first(hits, cap);
+            let first = self.fl_first.get().min(max);
+            self.fl_first.set(first);
+            let cur = self.fl_cursor.get().min(hits.saturating_sub(1));
+            tree::paint_file_list(
+                canvas,
+                p,
+                &entries,
+                &query,
+                Some(cur),
+                first,
+                self.fl_hover.get(),
+            );
+            self.fl_at.set(Some(p));
+        } else {
+            self.fl_at.set(None);
         }
 
         // ⑥ 底部缩略图条（常驻的一块地，已在前面从摆图区里扣掉）。
@@ -4156,6 +4258,72 @@ impl Widget for ImageCanvas {
                 // 其它键照常派发——切图/缩放时取色器保持开启，方便连续取色。
                 if self.chrome.picker.get() && k.key == Key::Escape {
                     self.chrome.close_picker();
+                    ctx.mark_dirty();
+                    return true;
+                }
+                // m366 / E13-P1：左栏文件列表过滤。Alt+K 进入；激活时字符键写入查询、
+                // ↑↓ 移动游标、Enter 打开当前项、Esc 退出过滤（不清查询，方便再次进入）。
+                if self.fl_filtering.get() {
+                    match k.key {
+                        Key::Escape => {
+                            self.fl_filtering.set(false);
+                            ctx.mark_dirty();
+                            return true;
+                        }
+                        Key::Up | Key::Down => {
+                            let n = {
+                                let e = self.fl_entries.borrow();
+                                let q = self.fl_query.borrow();
+                                crate::core::file_list::hit_count(&e, q.trim())
+                            };
+                            let d = if k.key == Key::Up { -1 } else { 1 };
+                            let cur =
+                                crate::core::file_list::move_cursor(self.fl_cursor.get(), d, n);
+                            self.fl_cursor.set(cur);
+                            ctx.mark_dirty();
+                            return true;
+                        }
+                        Key::Enter => {
+                            let target = {
+                                let e = self.fl_entries.borrow();
+                                let q = self.fl_query.borrow();
+                                let hits: Vec<_> = e
+                                    .iter()
+                                    .filter(|x| crate::core::file_list::matches(x, q.trim()))
+                                    .collect();
+                                hits.get(self.fl_cursor.get()).map(|x| x.path.clone())
+                            };
+                            if let Some(path) = target {
+                                self.viewer.borrow_mut().open(&path);
+                            }
+                            self.fl_filtering.set(false);
+                            ctx.mark_dirty();
+                            return true;
+                        }
+                        Key::Backspace => {
+                            let mut q = self.fl_query.borrow_mut();
+                            q.pop();
+                            self.fl_cursor.set(0);
+                            self.fl_first.set(0);
+                            ctx.mark_dirty();
+                            return true;
+                        }
+                        Key::Char(c) if !k.ctrl && !k.alt && !k.meta => {
+                            self.fl_query.borrow_mut().push(c);
+                            self.fl_cursor.set(0);
+                            self.fl_first.set(0);
+                            ctx.mark_dirty();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                } else if k.key == Key::Char('k')
+                    && k.alt
+                    && !k.ctrl
+                    && !k.meta
+                    && !self.fl_entries.borrow().is_empty()
+                {
+                    self.fl_filtering.set(true);
                     ctx.mark_dirty();
                     return true;
                 }
@@ -4787,6 +4955,26 @@ impl ImageCanvas {
                 if self.tree_hover.replace(th) != th {
                     ctx.mark_dirty();
                 }
+                // m366：普通目录文件列表的悬停（与树互斥，fl_at 有值才算）。
+                let fh = match self.fl_at.get() {
+                    Some(fp)
+                        if fp.contains(windui::geometry::Point {
+                            x: pos.0 as i32,
+                            y: pos.1 as i32,
+                        }) =>
+                    {
+                        let entries = self.fl_entries.borrow();
+                        let query = self.fl_query.borrow().clone();
+                        let n = crate::core::file_list::hit_count(&entries, &query);
+                        let cap = tree::capacity(fp.h, false);
+                        let first = self.fl_first.get().min(tree::max_first(n, cap));
+                        tree::hit(fp, n, first, pos, false)
+                    }
+                    _ => None,
+                };
+                if self.fl_hover.replace(fh) != fh {
+                    ctx.mark_dirty();
+                }
                 // 缩略图条悬停高亮：只在这一格的归属变了才重绘。
                 // 坐标已统一：filmstrip::layout 和 paint 坝均使用 work rect 坐标系
                 // 直接使用 pos 进行命中测试，无需额外补偿
@@ -5006,6 +5194,40 @@ impl ImageCanvas {
                     }
                     ctx.mark_dirty();
                     return true;
+                }
+                // m366 / E13-P1：普通目录文件列表——点图片打开、点目录进层、点 `..` 回上层。
+                // 与树互斥：fl_at 有值且这一击落在里面才拦。
+                if let Some(fp) = self.fl_at.get() {
+                    let inside = fp.contains(windui::geometry::Point {
+                        x: pos.0 as i32,
+                        y: pos.1 as i32,
+                    });
+                    if inside {
+                        let target = {
+                            let entries = self.fl_entries.borrow();
+                            let query = self.fl_query.borrow().clone();
+                            let hits: Vec<&crate::core::file_list::Entry> = entries
+                                .iter()
+                                .filter(|e| {
+                                    query.trim().is_empty()
+                                        || e.label
+                                            .to_lowercase()
+                                            .contains(&query.trim().to_lowercase())
+                                })
+                                .collect();
+                            let cap = tree::capacity(fp.h, false);
+                            let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
+                            tree::hit(fp, hits.len(), first, pos, false)
+                                .and_then(|i| hits.get(i).map(|e| (e.kind, e.path.clone())))
+                        };
+                        if let Some((_kind, path)) = target {
+                            // 图片 / 目录 / 回上层都走 `Viewer::open`：它按路径分流
+                            // （图片直接开、目录建 Gallery），与双击资源管理器同口径。
+                            self.viewer.borrow_mut().open(&path);
+                            ctx.mark_dirty();
+                        }
+                        return true;
+                    }
                 }
                 // 文件树（m300）：点一行 = 进那一层。命中与绘制共用 `tree_at`
                 // （同一帧几何），所以点得到的一定看得见、看得见的一定点得到。

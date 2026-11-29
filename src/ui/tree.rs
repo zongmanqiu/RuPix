@@ -16,6 +16,7 @@ use windui::text::TextStyle;
 
 use super::{fill_panel_open, tokens as tk, FlatEdges};
 use crate::core::archive::TreeNode;
+use crate::core::file_list::{Entry as FileEntry, Kind as FileKind};
 
 /// 树的目标宽度（逻辑 dp）：够放「两级缩进 + 图标 + 八来个中文字」。
 pub const TREE_W: f32 = 184.0;
@@ -386,6 +387,162 @@ fn clip(text: &str, max_w: f32, size: f32) -> String {
         out.push(c);
     }
     out
+}
+
+/// 文件列表的一行图形：目录 / 子包 / 图片 / 回上层，各用一个可分辨的小图标。
+/// 与树的图标同一套尺寸（ICON / ICON_GAP），并排站着不像是两套东西。
+fn icon_file(canvas: &mut dyn Canvas, kind: FileKind, x: f32, y: f32, c: Color) {
+    match kind {
+        FileKind::Dir => icon_dir(canvas, x, y, c),
+        FileKind::Pack => icon_pack(canvas, x, y, c),
+        FileKind::Parent => {
+            // 回上层：一个左箭头。
+            canvas.fill_rect(
+                x + ICON * 0.4,
+                y + ICON / 2.0 - 1.0,
+                ICON * 0.6,
+                2.0,
+                &Paint::fill(c),
+            );
+            canvas.fill_rect(x, y + ICON / 2.0 - 3.0, 6.0, 6.0, &Paint::fill(c));
+        }
+        FileKind::Image => {
+            // 图片：方框里一个小点（"画面"）。
+            canvas.fill_rect(x, y, ICON, ICON, &Paint::fill(c));
+            canvas.fill_rect(
+                x + ICON / 2.0 - 1.0,
+                y + ICON / 2.0 - 1.0,
+                2.0,
+                2.0,
+                &Paint::fill(tk::tree_bg()),
+            );
+        }
+    }
+}
+
+/// 画普通目录的文件列表（m366 / E13-P1）。
+///
+/// 与 `paint`（层树）共用面板几何 / 行矩形 / 滚动条 / 截断提示，
+/// 只是数据换成 `core::file_list::Entry`。两者互斥出现，不叠加。
+pub fn paint_file_list(
+    canvas: &mut dyn Canvas,
+    panel: Rect,
+    entries: &[FileEntry],
+    query: &str,
+    cur: Option<usize>,
+    first: usize,
+    hover: Option<usize>,
+) {
+    if entries.is_empty() || panel.w <= 0 || panel.h <= 0 {
+        return;
+    }
+    // 命中表：与 canvas 侧 visible() 同源；这里只重画可见的那几行。
+    let q = query.trim().to_lowercase();
+    let hits: Vec<&FileEntry> = entries
+        .iter()
+        .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q))
+        .collect();
+    let cap = capacity(panel.h, false);
+    if hits.is_empty() {
+        paint_notice(canvas, panel);
+        return;
+    }
+    let max_first = max_first(hits.len(), cap);
+    let first = first.min(max_first);
+
+    fill_panel_open(
+        canvas,
+        panel,
+        10.0,
+        FlatEdges::new(false, true, false),
+        true,
+        &Paint::fill(tk::tree_bg()),
+        &Paint::fill(tk::panel_edge()),
+    );
+
+    let ts = TextStyle::new(super::tokens::SIZE_BODY);
+    let text = tk::overlay_text();
+    for (i, entry) in hits.iter().enumerate().skip(first).take(cap) {
+        let r = row_rect(panel, i - first);
+        if cur == Some(i) {
+            canvas.fill_round_rect(
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                r.h as f32,
+                4.0,
+                &Paint::fill(tk::tree_cur()),
+            );
+            canvas.fill_round_rect(
+                panel.x as f32 + 3.0,
+                r.y as f32 + 3.0,
+                3.0,
+                (ROW_H - 6) as f32,
+                1.5,
+                &Paint::fill(text),
+            );
+        } else if hover == Some(i) {
+            canvas.fill_round_rect(
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                r.h as f32,
+                4.0,
+                &Paint::fill(tk::slot_hover()),
+            );
+        }
+        let ix = r.x as f32;
+        let iy = r.y as f32 + (ROW_H as f32 - ICON) / 2.0;
+        let c = if entry.kind == FileKind::Parent {
+            tk::overlay_text_muted()
+        } else {
+            tk::overlay_text_active()
+        };
+        icon_file(canvas, entry.kind, ix, iy, c);
+        let tx = ix + ICON + ICON_GAP as f32;
+        let avail = (r.right() - PAD) as f32 - tx;
+        if avail <= 4.0 {
+            continue;
+        }
+        let label = clip(&entry.label, avail, super::tokens::SIZE_BODY);
+        canvas.draw_text(
+            &label,
+            Rect::new(tx as i32, r.y, avail.max(1.0) as i32, ROW_H),
+            text,
+            Align::Start,
+            &ts,
+        );
+    }
+    if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), false) {
+        canvas.fill_round_rect(
+            track.x as f32,
+            track.y as f32,
+            track.w as f32,
+            track.h as f32,
+            1.0,
+            &Paint::fill(tk::strip_track()),
+        );
+        canvas.fill_round_rect(
+            thumb.x as f32,
+            thumb.y as f32,
+            thumb.w as f32,
+            thumb.h as f32,
+            1.0,
+            &Paint::fill(tk::strip_thumb()),
+        );
+    }
+    // 过滤词显示在面板底部（与树的"还有层没列出"同一块注脚区），用户能看见自己筛了什么。
+    if !query.trim().is_empty() {
+        let r = notice_rect(panel);
+        let shown = format!("筛选: {}", query.trim());
+        canvas.draw_text(
+            &clip(&shown, r.w as f32, super::tokens::SIZE_BODY),
+            r,
+            tk::overlay_text_muted(),
+            Align::Start,
+            &ts,
+        );
+    }
 }
 
 #[cfg(test)]
