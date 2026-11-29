@@ -4264,15 +4264,10 @@ impl Widget for ImageCanvas {
             let cur_path = self.viewer.borrow().current_path();
             if *self.fl_cur_for.borrow() != cur_path {
                 *self.fl_cur_for.borrow_mut() = cur_path.clone();
-                let row = cur_path.as_deref().and_then(|want| {
-                    entries
-                        .iter()
-                        .filter(|e| crate::core::file_list::matches(e, &query))
-                        .position(|e| {
-                            e.kind == crate::core::file_list::Kind::Image
-                                && e.path.as_path() == want
-                        })
-                });
+                // m377：行号计算与 Alt+K 进入筛选共用同一个 `row_of_path`。
+                let row = cur_path
+                    .as_deref()
+                    .and_then(|want| crate::core::file_list::row_of_path(&entries, &query, want));
                 self.fl_cur_row.set(row);
                 // 换图就跟随：目标行不在窗口里时翻过去，落在 1/3 处（上下都留余量）。
                 if let Some(row) = row {
@@ -4614,10 +4609,29 @@ impl Widget for ImageCanvas {
                 {
                     // m370：每次进入都是**一次新的筛选**——清空上次的词，游标落到
                     // 当前正在看的那张（没有就落第一行）。带着旧词进来看不出全表。
+                    // m377：游标落在当前图那一行时，首行也要跟过去——大目录里当前图
+                    //   在第几千行、first 却置 0，游标就在视野外，用户以为"没定位到我
+                    //   正在看的图"。用 follow_cursor 把 first 对齐到游标（复用 m376）。
+                    // ★ 行号按**清空后的查询**（全表）现算：缓存的 `fl_cur_row` 是旧
+                    //   查询下的位置，清词后行号会错位（不能直接拿来当游标）。
                     self.fl_filtering.set(true);
                     self.fl_query.borrow_mut().clear();
-                    self.fl_cursor.set(self.fl_cur_row.get().unwrap_or(0));
-                    self.fl_first.set(0);
+                    let cursor = {
+                        let cur_path = self.viewer.borrow().current_path();
+                        let e = self.fl_entries.borrow();
+                        cur_path
+                            .as_deref()
+                            .and_then(|p| crate::core::file_list::row_of_path(&e, "", p))
+                            .unwrap_or(0)
+                    };
+                    self.fl_cursor.set(cursor);
+                    let first = match self.fl_at.get() {
+                        Some(fp) => follow_cursor(cursor, 0, tree::capacity(fp.h, false).max(1)),
+                        None => 0,
+                    };
+                    self.fl_first.set(first);
+                    // 查询已清空：旧的高亮行号作废，下一帧按全表重算。
+                    *self.fl_cur_for.borrow_mut() = None;
                     ctx.mark_dirty();
                     return true;
                 }

@@ -252,6 +252,17 @@ pub fn hit_count(entries: &[Entry], query: &str) -> usize {
     entries.iter().filter(|e| matches(e, query)).count()
 }
 
+/// 某张图在**命中表**里是第几行（m377）。与 `visible` / `hit_count` 同源同序。
+///
+/// 只认 `Kind::Image` 且路径相等——与"当前图高亮"同一口径。找不到返回 `None`。
+/// 绘制（高亮行号）与 Alt+K 进入筛选（游标落点）共用这一份，避免两处各写一遍过滤。
+pub fn row_of_path(entries: &[Entry], query: &str, path: &std::path::Path) -> Option<usize> {
+    entries
+        .iter()
+        .filter(|e| matches(e, query))
+        .position(|e| e.kind == Kind::Image && e.path.as_path() == path)
+}
+
 /// ↑↓ 游标移动：环绕，空表保持 0。
 pub fn move_cursor(cur: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
@@ -606,5 +617,24 @@ mod tests {
             ["huge_dir", "tiny_img.png"],
             "目录恒在图片组前"
         );
+    }
+
+    /// m377：行号计算与高亮/筛选同源——只认 Image 且路径相等，空查询给全表行号。
+    #[test]
+    fn row_of_path_matches_paint_filter() {
+        use std::path::Path;
+        let es = sample();
+        // 全表顺序：Parent, sub(dir), album.zip(pack), a.JPG, img2.png, img10.png
+        let i2 = row_of_path(&es, "", Path::new("img2.png")).expect("img2 在全表里");
+        assert_eq!(
+            es.iter().filter(|e| matches(e, "")).nth(i2).unwrap().label,
+            "img2.png"
+        );
+        // 找不到（不在表里）：None。
+        assert_eq!(row_of_path(&es, "", Path::new("nope.png")), None);
+        // 带查询时按拍过滤后的顺序算："img10" 只剩 Parent + img10 命中。
+        assert_eq!(row_of_path(&es, "img10", Path::new("img10.png")), Some(1));
+        // 目录不是 Image：即使路径对也不认（高亮只跟图）。
+        assert_eq!(row_of_path(&es, "", Path::new("sub")), None);
     }
 }
