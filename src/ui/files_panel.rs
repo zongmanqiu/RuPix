@@ -294,6 +294,7 @@ impl FilePanel {
         let was = self.state.tree_scrub.replace(None).is_some();
         let was_fl = self.state.fl_scrub.replace(None).is_some();
         if was || was_fl {
+            ctx.release_capture();
             ctx.mark_dirty();
             return true;
         }
@@ -356,6 +357,10 @@ impl FilePanel {
                         span,
                         max_first,
                     }));
+                    // m384：抓住指针。不抓的话拖动靠"指针还在本控件里"命中，手一滑到
+                    //   旁边的分隔条（命中区更宽 + raised）就再也收不到 Move，滚动条会
+                    //   自己停住——用户实报"移动到间隔线上就停了"。
+                    ctx.capture();
                     ctx.mark_dirty();
                     return true;
                 }
@@ -448,6 +453,8 @@ impl FilePanel {
                     span,
                     max_first,
                 }));
+                // 同上：包层树的滚动指示也要抓住指针。
+                ctx.capture();
                 ctx.mark_dirty();
                 return true;
             }
@@ -529,6 +536,7 @@ impl FilePanel {
             cur,
             first,
             state.fl_hover.get(),
+            state.fl_scrub.get().is_some(),
         );
         // 命中几何与绘制同源：指针处理直接用这一份（"画在哪就点在哪"）。
         state.fl_at.set(Some(panel));
@@ -564,6 +572,7 @@ impl FilePanel {
             first,
             state.tree_hover.get(),
             bottom,
+            state.tree_scrub.get().is_some(),
         );
         state.tree_at.set(Some(panel));
         state.fl_at.set(None);

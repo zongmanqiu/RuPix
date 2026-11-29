@@ -277,10 +277,6 @@ struct Overlay {
     slot_hover: [u8; 4],
     /// 缩略图格（当前图）。
     slot_cur: [u8; 4],
-    /// 缩略图条滚动指示的轨道（只在目录长于一屏时出现）。
-    strip_track: [u8; 4],
-    /// 缩略图条滚动指示的滑块。
-    strip_thumb: [u8; 4],
     /// 浮层上的正文。
     text: [u8; 3],
     /// 浮层上的次要文字（时间 / 尺寸那类）。
@@ -323,8 +319,6 @@ const DARK_OVERLAY: Overlay = Overlay {
     slot_bg: [255, 255, 255, 12],
     slot_hover: [255, 255, 255, 34],
     slot_cur: [255, 255, 255, 22],
-    strip_track: [255, 255, 255, 20],
-    strip_thumb: [255, 255, 255, 78],
     text: [208, 208, 208],
     text_muted: [140, 140, 140],
     text_active: [126, 201, 126],
@@ -368,8 +362,6 @@ const LIGHT_OVERLAY: Overlay = Overlay {
     slot_bg: [0, 0, 0, 10],
     slot_hover: [0, 0, 0, 28],
     slot_cur: [0, 0, 0, 16],
-    strip_track: [0, 0, 0, 14],
-    strip_thumb: [0, 0, 0, 62],
     text: [42, 48, 52],
     text_muted: [110, 118, 124],
     text_active: [40, 150, 80],
@@ -463,13 +455,6 @@ pub fn slot_cur() -> Color {
     to_color4(overlay().slot_cur)
 }
 /// 缩略图条滚动指示的轨道。
-pub fn strip_track() -> Color {
-    to_color4(overlay().strip_track)
-}
-/// 缩略图条滚动指示的滑块。
-pub fn strip_thumb() -> Color {
-    to_color4(overlay().strip_thumb)
-}
 /// 浮层正文。
 pub fn overlay_text() -> Color {
     to_color(overlay().text)

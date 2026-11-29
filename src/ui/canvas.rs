@@ -4290,22 +4290,12 @@ impl Widget for ImageCanvas {
             // （缩略图之上，避开窗口底部那圈缩放边框）、左条压靠画面的右缘；
             // 视觉 6dp、命中热区 16dp，不加按钮（按钮会吃掉一格且要维护四个态）。
             if let Some((track, thumb)) = filmstrip::scroll_bar(at, first, n, len) {
-                canvas.fill_round_rect(
-                    track.x as f32,
-                    track.y as f32,
-                    track.w as f32,
-                    track.h as f32,
-                    1.0,
-                    &Paint::fill(tk::strip_track()),
-                );
-                canvas.fill_round_rect(
-                    thumb.x as f32,
-                    thumb.y as f32,
-                    thumb.w as f32,
-                    thumb.h as f32,
-                    1.0,
-                    &Paint::fill(tk::strip_thumb()),
-                );
+                // ★ m384：与左栏文件列表、右栏信息面板**同一支画笔**（框架主题那一套）。
+                //   旧版这里用 `tk::strip_track/strip_thumb`——一套半透明白/黑的浮层色，
+                //   于是同一个窗口里出现两种滚动条（用户实报"缩略图的滚动条样式与颜色
+                //   和别的地方不一样"）。条本来就画在缩略图条的底色上，不是压在图片像素
+                //   上，用主题色完全站得住。
+                super::paint_scrollbar(canvas, track, thumb, self.strip_scrub.get().is_some());
             }
             slots.iter().map(|s| (s.idx, s.rect)).collect()
         } else {

@@ -219,6 +219,37 @@ fn edge_lines(rect: Rect, flat: FlatEdges) -> [Option<(f32, f32, f32, f32)>; 2] 
     ]
 }
 
+/// 本仓**自绘刮动条的唯一画笔**：左栏文件列表、包层树、缩略图条三处共用一份。
+///
+/// ★ m384：用户实报"文件面板 / 缩略图条的滚动条和别的地方不统一"。根因是三套实现
+/// 各写各的——左栏取框架主题（`core::scrollbar`，7dp、实色滑块、不画轨道），缩略图条
+/// 另有一套"浮层色"（`tk::strip_track/strip_thumb`，6dp、半透明白/黑）。右侧信息面板与
+/// 设置页走 `Element::scroll`，用的又是框架主题那一套。于是同一个窗口里出现了两种滚动条。
+///
+/// 现在自绘的两处统一到这里，**尺寸与颜色只认框架主题**（`theme.scrollbar`）：
+/// 宽度 `scrollbar::track_w()`、滑块 `scrollbar::thumb(active)`（拖动态加深一档）、
+/// 轨道 `scrollbar::track()`（默认 `None` = 不画底衬，与框架一致）。三处因此是同一个东西。
+pub(crate) fn paint_scrollbar(canvas: &mut dyn Canvas, track: Rect, thumb: Rect, active: bool) {
+    if let Some(c) = windui::core::scrollbar::track() {
+        canvas.fill_round_rect(
+            track.x as f32,
+            track.y as f32,
+            track.w as f32,
+            track.h as f32,
+            1.0,
+            &Paint::fill(c),
+        );
+    }
+    canvas.fill_round_rect(
+        thumb.x as f32,
+        thumb.y as f32,
+        thumb.w as f32,
+        thumb.h as f32,
+        1.0,
+        &Paint::fill(windui::core::scrollbar::thumb(active)),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

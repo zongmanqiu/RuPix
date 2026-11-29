@@ -231,6 +231,9 @@ pub fn hit(panel: Rect, n: usize, first: usize, pos: (f32, f32), bottom: i32) ->
 }
 
 /// 画整棵树。`cur` 是当前层在 `nodes` 里的下标（`None` = 找不到，不高亮）。
+// 8 参 = 画一块列表要的全部输入（画布 / 几何 / 数据 / 高亮 / 滚动 / 悬停 / 底留 / 拖动中）；
+// 打结构体只会把它们在调用点再拆一次，读起来更远。
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
     canvas: &mut dyn Canvas,
     panel: Rect,
@@ -239,6 +242,8 @@ pub fn paint(
     first: usize,
     hover: Option<usize>,
     bottom: i32,
+    // 正在拖动滚动指示（滑块加深一档，与框架 / 右栏同一条反馈）。
+    scrubbing: bool,
 ) {
     if nodes.is_empty() || panel.w <= 0 || panel.h <= 0 {
         return;
@@ -358,32 +363,8 @@ pub fn paint(
     }
     // ★ m307：树比一屏长才有滚动指示。轨道只覆盖 `rows_area`，不压提示行。
     if let Some((track, thumb)) = scroll_bar(panel, first, cap, nodes.len(), bottom) {
-        paint_scroll(canvas, track, thumb);
+        super::paint_scrollbar(canvas, track, thumb, scrubbing);
     }
-}
-
-/// m374：滚动条绘制——与 windui 框架的 `scrollbar` 同口径（同色、同宽）。
-/// `track()` 默认 `None`（不画轨道，只露滑块），与信息面板 / 设置页那套一致；
-/// 旧的 `strip_track/strip_thumb` 是另一套浮层样式，才显得"文件面板的滚动条不同"。
-fn paint_scroll(canvas: &mut dyn Canvas, track: Rect, thumb: Rect) {
-    if let Some(track_color) = windui::core::scrollbar::track() {
-        canvas.fill_round_rect(
-            track.x as f32,
-            track.y as f32,
-            track.w as f32,
-            track.h as f32,
-            1.0,
-            &Paint::fill(track_color),
-        );
-    }
-    canvas.fill_round_rect(
-        thumb.x as f32,
-        thumb.y as f32,
-        thumb.w as f32,
-        thumb.h as f32,
-        1.0,
-        &Paint::fill(windui::core::scrollbar::thumb(false)),
-    );
 }
 
 /// 树底部的一行提示。用次要色，看着是注脚而不是又一个可点的层。
@@ -488,6 +469,7 @@ fn icon_file(canvas: &mut dyn Canvas, kind: FileKind, x: f32, y: f32, c: Color) 
 ///
 /// 与 `paint`（层树）共用面板几何 / 行矩形 / 滚动条 / 截断提示，
 /// 只是数据换成 `core::file_list::Entry`。两者互斥出现，不叠加。
+#[allow(clippy::too_many_arguments)]
 pub fn paint_file_list(
     canvas: &mut dyn Canvas,
     panel: Rect,
@@ -496,6 +478,8 @@ pub fn paint_file_list(
     cur: Option<usize>,
     first: usize,
     hover: Option<usize>,
+    // 正在拖动滚动指示（滑块加深一档）。
+    scrubbing: bool,
 ) {
     if panel.w <= 0 || panel.h <= 0 {
         return;
@@ -593,7 +577,7 @@ pub fn paint_file_list(
         );
     }
     if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), STATUS_H) {
-        paint_scroll(canvas, track, thumb);
+        super::paint_scrollbar(canvas, track, thumb, scrubbing);
     }
     // m379：底部状态栏固定显示对象数；有筛选词时追加，用户既知道总数也seeing自己筛了什么。
     paint_file_status(canvas, panel, objects, query);
@@ -603,18 +587,24 @@ pub fn paint_file_list(
 ///
 /// 文案：无筛选「共 N 项」；有筛选「N 项匹配 · 筛「词」」。`objects` 不含「返回上层」。
 fn paint_file_status(canvas: &mut dyn Canvas, panel: Rect, objects: usize, query: &str) {
-    let r = bottom_rect(panel, STATUS_H);
-    if r.w <= 0 {
+    // ★ m384：状态栏是**一条铺满整宽、贴着面板底边的横条**，不是"给文字加个背景块"。
+    //   旧写法走 `bottom_rect`（`PAD=8` 内缩），于是底色只有文字那一小段：左右各留
+    //   8px 面板色、底下还悬空 8px——用户实报"怎么感觉是文本加了背景颜色"。
+    let bar = Rect::new(
+        panel.x,
+        panel.y + panel.h - STATUS_H,
+        panel.w.max(1),
+        STATUS_H,
+    );
+    if bar.w <= 0 || bar.h <= 0 {
         return;
     }
-    // ★ m383：给状态栏铺**与标题行同一档底色**（`tk::pill_bg()`，也是 `PanelColors::header`
-    //   的来源）。之前只有一行灰字压在面板底色上，列表滚到底时与最后一项糊在一起，
-    //   用户实报"看不出来"——它得是一块看得见的条，而不是飘在列表尾巴上的注释。
+    // 与标题行同一档底色（`tk::pill_bg()` 也是 `PanelColors::header` 的来源）。
     canvas.fill_rect(
-        r.x as f32,
-        r.y as f32,
-        r.w as f32,
-        r.h as f32,
+        bar.x as f32,
+        bar.y as f32,
+        bar.w as f32,
+        bar.h as f32,
         &Paint::fill(tk::pill_bg()),
     );
     let ts = TextStyle::new(super::tokens::SIZE_BODY);
@@ -624,7 +614,7 @@ fn paint_file_status(canvas: &mut dyn Canvas, panel: Rect, objects: usize, query
         format!("{objects} 项匹配 · 筛「{}」", query.trim())
     };
     // 左内边距 10：与标题行 `padding_xy(10, 0)` 同一条基线，两栏文字左边齐。
-    let text = Rect::new(r.x + 10, r.y, (r.w - 10).max(1), r.h);
+    let text = Rect::new(bar.x + 10, bar.y, (bar.w - 10).max(1), bar.h);
     canvas.draw_text(
         &clip(&label, text.w as f32, super::tokens::SIZE_BODY),
         text,
