@@ -10,6 +10,8 @@
 //!
 //! - **超时**（`DEFAULT_TIMEOUT_MS`）：四个阶段都设，缺一个都能挂到天荒地老
 //!   （典型是 TCP 连上了但服务器不回，只设 connect 超时的代码会永远等下去）。
+//! - **总时限**（`budget_for`，M47）：阶段超时只约束"单次调用"，服务端每次挤几字节
+//!   就能让一条下载线程长期不返回。判据是**最低平均速率**换算出的时刻，随已收字节续期。
 //! - **响应体上限**：调用方传入 `max_bytes`，超了立即报错并关连接——不解压、不落盘，
 //!   一份"清单"不该有几十 MB。
 //! - **状态码**：非 200 一律报错并带上码值。gitee 的 raw 地址在文件不存在时返回 404 页面，
@@ -22,6 +24,7 @@
 //! `foruda.gitee.com` / `objects.githubusercontent.com`。本模块不自己读 `Location`，
 //! 实测 WinHTTP 会跟随；真遇到未跟随的 3xx 仍如实报 `HTTP 302`，不静默猜地址。
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
@@ -39,6 +42,34 @@ use windows::Win32::Networking::WinHttp::{
 /// 用户 2026-10-26 拍板 **30 秒**：给 DNS / 代理 / TLS / Gitee CDN 留足余量；超时仍会
 /// 如实报（界面只说"连接超时"，不显示十六进制码）。
 pub const DEFAULT_TIMEOUT_MS: i32 = 30_000;
+
+/// 总时限的**速率下限**（M47）：低于这条线就当这次连接不值得再等。
+///
+/// 取 32 KiB/s 而不是"固定 N 秒"：固定秒数要么冤枉一次 32 MiB 解码器的正常下载，
+/// 要么挡不住一份 1 KiB 清单的无限滴流。按速率换算，预算随已收字节自己续期。
+const RATE_FLOOR: u64 = 32 * 1024;
+
+/// 硬上限：速率达标也不许无限占着一条后台线程。512 MiB 的插件包（
+/// `extensions::install` 的上限）在这一档封顶，等于把下限抬到 ≈290 KiB/s。
+const ABSOLUTE_BUDGET: Duration = Duration::from_secs(1800);
+
+/// 收到 `got` 字节时，这次 GET 允许的最长总耗时（纯函数，离线可钉）。
+///
+/// 起步档刻意等于**四个阶段超时之和**：一次慢握手 + 慢首字节（各 30 s）用满四段，
+/// 也不该被速率线提前判死——那一档的失败由阶段超时自己报，文案与归因都更准。
+/// ★ 封顶在"下一块到达时"才生效：一次 `WinHttpReadData` 最长再等一个 receive 超时。
+fn budget_for(got: u64) -> Duration {
+    let startup = Duration::from_millis(4 * DEFAULT_TIMEOUT_MS as u64);
+    (startup + Duration::from_secs(got / RATE_FLOOR)).min(ABSOLUTE_BUDGET)
+}
+
+/// 读循环每收一块之后要问的那一句（M47 的判据出口）。
+///
+/// 单独成一个函数只为一件事：把"该不该收手"从 `Instant::now()` 里剥出来，
+/// 于是滴流那一档能在离线用例里两侧对拍（不到点 / 到点），而不是只能读代码。
+fn over_budget(spent: Duration, got: u64) -> bool {
+    spent > budget_for(got)
+}
 
 /// User-Agent。带上项目名让服务端日志里能认出来；不带版本号——我们不靠它做兼容分支。
 const AGENT: &str = "RuPix-catalog/1";
@@ -154,6 +185,8 @@ fn fetch(
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     let u = split_url(url)?;
+    // 总时限的起点从**整次调用**算起（M47）：慢速滴流靠阶段超时抓不到。
+    let started = Instant::now();
     let agent = wide(AGENT);
     let host = wide(&u.host);
     let path = wide(&u.path);
@@ -260,6 +293,18 @@ fn fetch(
                     "响应超过 {max_bytes} 字节上限（这不是一份清单该有的大小）"
                 ));
             }
+            // 每一块都落在 receive 超时之内的"滴流"服务端，靠阶段超时永远等得完：
+            // 这里按最低平均速率给它一条总预算，用尽就当场失败（后台线程不再悬着）。
+            let spent = started.elapsed();
+            if over_budget(spent, body.len() as u64) {
+                log::warn!(
+                    "[http] url={url} got={} spent={}s budget={}s verdict=too-slow",
+                    body.len(),
+                    spent.as_secs(),
+                    budget_for(body.len() as u64).as_secs()
+                );
+                return Err("下载过慢，请检查网络或稍后重试".to_string());
+            }
         }
         Ok(body)
     }
@@ -304,4 +349,62 @@ mod tests {
 
     // ★ 真联网那条不放在这里：`platform` 不许引 `decoders`（分层门禁），
     //   而清单地址属于解码器分发约定，测试放在 `decoders::remote` 里。
+
+    /// M47 的判据本体：预算随已收字节续期、有硬上限，且**起步档盖得住四个阶段超时之和**。
+    #[test]
+    fn total_budget_renews_by_bytes_and_stays_capped() {
+        let four_phases = Duration::from_millis(4 * DEFAULT_TIMEOUT_MS as u64);
+        assert_eq!(
+            budget_for(0),
+            four_phases,
+            "起步档低于四阶段超时之和＝慢握手会被速率线提前判死，报出来的错就指错方向"
+        );
+        // 单调：收得更多 ⇒ 预算只增不减（否则 32 MiB 的解码器永远下不完）
+        assert!(budget_for(1 << 20) > budget_for(0));
+        assert!(budget_for(8 << 20) > budget_for(1 << 20));
+        // 封顶：连 u64 的荒谬字节数也不许算出天文数字，更不许在 Duration 里溢出
+        assert_eq!(budget_for(u64::MAX), ABSOLUTE_BUDGET);
+        // 滴流为什么非得这一条：每 25 s 挤 1 KiB 的 1 MiB 要 25600 s，而预算给到 152 s。
+        assert!(
+            budget_for(1 << 20) < Duration::from_secs(25 * 1024),
+            "慢速滴流必须在总时限内被判死，而不是等它滴完"
+        );
+    }
+
+    /// 判据两侧的读数：未到点放行、到点收手；封顶那一档同样两侧。
+    #[test]
+    fn over_budget_fires_on_both_sides_of_the_line() {
+        // 1 MiB 已收 ⇒ 预算 152 s：151 s 还在跑，153 s 就该收手
+        assert!(!over_budget(Duration::from_secs(151), 1 << 20));
+        assert!(over_budget(Duration::from_secs(153), 1 << 20));
+        // 硬上限 1800 s：哪怕速率早就达标（512 MiB 已收），过线也一样停
+        assert!(!over_budget(Duration::from_secs(1799), 512 << 20));
+        assert!(over_budget(Duration::from_secs(1801), 512 << 20));
+        // 一个字节都没收到 ⇒ 只有起步档在计时，慢握手不该被判成"过慢"
+        assert!(!over_budget(Duration::from_secs(119), 0));
+        assert!(over_budget(Duration::from_secs(121), 0));
+    }
+
+    /// 判据必须装在**读循环里**：写在循环外就只量一次，滴流照样跑得过去。
+    #[test]
+    fn the_budget_is_consulted_inside_the_read_loop() {
+        let src = include_str!("http.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        let s = prod.find("fn fetch(").expect("fetch 不在了");
+        let body = &prod[s..];
+        let loop_at = body.find("loop {").expect("读循环不在了");
+        // ★ 断的是**完整那一句**：只找 `over_budget(` 的话，`if false && over_budget(...)`
+        //   这种被短路掉的判据照样过关（本轮真踩过一次，变异没还原干净）。
+        let check_at = body
+            .find("if over_budget(spent, body.len() as u64) {")
+            .expect("总时限判据不在 fetch 里（或被短路掉了）");
+        assert!(
+            check_at > loop_at && check_at < body.find("Ok(body)").expect("循环终点"),
+            "判据必须落在 loop 体内、每收一块就问一次"
+        );
+        assert!(
+            body.contains("started.elapsed()"),
+            "量的必须是整次调用的耗时，不是单块之间的间隔"
+        );
+    }
 }

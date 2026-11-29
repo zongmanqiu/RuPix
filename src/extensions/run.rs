@@ -107,8 +107,13 @@ pub enum JobOutput {
     /// 命令型：文本结果（进结果窗）。
     Text {
         text: String,
-        /// 协议 v2 的多块输出；空 = 旧插件，走文本结果窗。
-        outputs: Vec<crate::core::ext_protocol::OutputBlock>,
+        /// 协议 v2 的多块输出，**已解码**（图片是 RGBA8）；空 = 旧插件，走文本结果窗。
+        /// 解码在插件回包线程做完（M57）：1600 万像素的 PNG 放在 16 ms 那一拍里，
+        /// 界面会实打实卡 100–300 ms。
+        outputs: Vec<crate::core::ext_protocol::ReadyBlock>,
+        /// 有结构化输出但解不开（base64 / PNG 非法）。带着原因回来，UI 据此走
+        /// 「输出无法显示」那条老路——以前这一步在 UI 线程上做，错误也在那儿现出。
+        output_error: Option<String>,
         /// 插件声明了 `clipboard.write` → 宿主已把文本写进系统剪贴板。
         /// UI 靠它把"复制"按钮换成"已复制"，不让用户对着空按钮猜。
         copied: bool,
@@ -141,6 +146,12 @@ pub struct JobOutcome {
     pub id: String,
     /// 编辑型的源文件路径（命令型 None）。
     pub target: Option<PathBuf>,
+    /// **发起窗的身份**：取该窗 `Rc<RefCell<Viewer>>` 的地址（`Rc::as_ptr`）。
+    ///
+    /// 只用于把结果投回发起它的那扇窗（多窗时 A 窗的插件卡不该在 B 窗弹 toast）。
+    /// 不解引用、不持有所有权；窗关掉后这个数就只作废，不再有意义。
+    /// `0` = 无归属（设置窗发起的调用），由当拍第一扇扫到的窗接手。
+    pub origin: usize,
     pub result: Result<JobOutput, String>,
     /// 本次结果是否来自被取消的调用：runtime 的 poll 臂据此静默吞掉
     /// 取消结果（不弹失败 toast、不移卡——旧任务被取消是为了给新任务让路）。
@@ -154,8 +165,12 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 /// 所以它们登记在表里，而不是留在 run_* 的栈上。
 struct JobHandle {
     child: Mutex<Option<process::Child>>,
-    /// 还阻塞在 `ConnectNamedPipe` 时的线程句柄；取消用它打断。
-    accept_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// 正在等插件连上来的管道名（M25）——叫醒那次等待**只**需要它。
+    ///
+    /// 登记发生在 accept 线程起跑之前；早先存的是线程句柄并用 `CancelSynchronousIo`
+    /// 打断，那一招只认"那次同步 I/O 已经在跑"，取消早一拍落地就是 no-op，
+    /// 于是 worker 永久阻塞、线程与管道句柄双双滞留。
+    accept_pipe: Mutex<Option<String>>,
     /// 进程组兜底：宿主异常退出时内核杀整组子进程（KILL_ON_JOB_CLOSE）。
     job: Mutex<Option<job::Job>>,
     cancelled: AtomicBool,
@@ -181,7 +196,7 @@ fn register(id: &str) -> Result<Arc<JobHandle>, String> {
     }
     let job = Arc::new(JobHandle {
         child: Mutex::new(None),
-        accept_worker: Mutex::new(None),
+        accept_pipe: Mutex::new(None),
         job: Mutex::new(None),
         cancelled: AtomicBool::new(false),
     });
@@ -217,16 +232,27 @@ fn cancelled(job: &JobHandle) -> bool {
     job.cancelled.load(Ordering::SeqCst)
 }
 
-/// 用户取消：置停止位 → 打断阻塞中的 accept（worker 的 Drop 关句柄）→
-/// 杀整组进程。返回是否真的取消了任务。
+/// 叫醒可能挂在 accept 上的那次等待（M25）：拿登记过的管道名自连一次。
+/// 名字取走即清，所以重复取消不会连着开两次自连；没有登记 = 根本没在等连接。
+fn wake_accept(job: &JobHandle) -> bool {
+    let Some(name) = lock(&job.accept_pipe).take() else {
+        return false;
+    };
+    if !pipe::wake_accept(&name) {
+        // 连不上 = 实例已经不在了（worker 早已返回），不是故障，只留一行取证。
+        log::debug!("[plugin-accept] pipe={name} verdict=already-gone");
+    }
+    true
+}
+
+/// 用户取消：置停止位 → 自连顶开可能挂着的 accept 等待 → 杀整组进程。
+/// 返回是否真的取消了任务。
 pub fn cancel(id: &str) -> bool {
     let Some(job) = lock(running()).remove(id) else {
         return false;
     };
     job.cancelled.store(true, Ordering::SeqCst);
-    if let Some(w) = lock(&job.accept_worker).take() {
-        pipe::cancel_synchronous_io(&w);
-    }
+    wake_accept(&job);
     kill_child(&job);
     true
 }
@@ -397,6 +423,7 @@ pub fn start_command(
     image_path: Option<PathBuf>,
     selection: Option<Selection>,
     image: Option<ForPlugin>,
+    origin: usize,
 ) -> Result<(), String> {
     if ext.manifest.kind != Kind::Command {
         return Err("该插件不是命令型".into());
@@ -424,7 +451,7 @@ pub fn start_command(
     std::thread::Builder::new()
         .spawn(move || {
             let result = run_command(&ext, image_path, selection, image, &job);
-            finish(&id, &package_id, name, &job, target, result);
+            finish(&id, &package_id, name, &job, target, origin, result);
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
@@ -439,7 +466,7 @@ pub fn start_command(
 /// 回传必须同尺寸，落地按里面冻结的 `orient` 转回源朝向再套成编辑覆盖（理由见
 /// [`JobOutput::Edited`]）。命令型走的是**同一个类型、同一根闸**（[`pixels_within_limit`]），
 /// 两型不该各有一套"什么算能送"的判据。
-pub fn start_editor(ext: Extension, image: ForPlugin) -> Result<(), String> {
+pub fn start_editor(ext: Extension, image: ForPlugin, origin: usize) -> Result<(), String> {
     if ext.manifest.kind != Kind::Editor {
         return Err("该插件不是编辑型".into());
     }
@@ -467,7 +494,7 @@ pub fn start_editor(ext: Extension, image: ForPlugin) -> Result<(), String> {
             // `finish` 要报的是"哪张图的编辑落地了"，路径先摘出来（`image` 整个进 `run_editor`）。
             let target = image.path.clone();
             let result = run_editor(&ext, image, &job);
-            finish(&id, &package_id, name, &job, Some(target), result);
+            finish(&id, &package_id, name, &job, Some(target), origin, result);
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
@@ -495,7 +522,8 @@ pub fn start_settings(ext: Extension) -> Result<(), String> {
     std::thread::Builder::new()
         .spawn(move || {
             let result = run_settings(&ext, &job);
-            finish(&id, &package_id, name, &job, None, result);
+            // 设置窗不属于任何看图窗：`origin = 0` 走「当拍第一扇接手」的广播口径。
+            finish(&id, &package_id, name, &job, None, 0, result);
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
@@ -512,6 +540,7 @@ fn finish(
     name: String,
     job: &Arc<JobHandle>,
     target: Option<PathBuf>,
+    origin: usize,
     result: Result<JobOutput, Failure>,
 ) {
     deregister(id, job);
@@ -535,10 +564,20 @@ fn finish(
             f.text
         );
     }
-    lock(JOBS.get_or_init(|| Mutex::new(Vec::new()))).push(JobOutcome {
+    let mut q = lock(JOBS.get_or_init(|| Mutex::new(Vec::new())));
+    // 上限兜底：结果只由发起窗取走，窗关了它就没人领——不放上限会一直攒。
+    // 64 条远超任何真实并发量（每窗同时在跑的插件调用是个位数）。
+    const MAX_PENDING: usize = 64;
+    if q.len() >= MAX_PENDING {
+        let drop_n = q.len() + 1 - MAX_PENDING;
+        log::warn!("插件结果队列堆积，丢弃最旧 {drop_n} 条");
+        q.drain(..drop_n);
+    }
+    q.push(JobOutcome {
         plugin: name,
         id: id.to_string(),
         target,
+        origin,
         result: result.map_err(|f| f.text),
         // 与三振同一个取消位口径：用户取消过的调用如实记账，
         // runtime 对它静默（不 toast、不移卡）。
@@ -555,6 +594,46 @@ pub fn poll() -> Vec<JobOutcome> {
         return Vec::new();
     };
     std::mem::take(&mut *q)
+}
+
+/// **按窗取结果**：只取走属于 `origin` 的，以及 `origin == 0` 的广播项。
+///
+/// 为什么必须按窗：插件回执只在**活动窗**的 `global_tick` 里收（见
+/// `runtime::WinRt::global_tick` 的调用点），而 `poll` 是 `mem::take` 全局队列。
+/// 于是「A 窗发起的插件、用户切到 B 窗」时，B 会把 A 的结果一并取走，再拿去和
+/// **B 自己的** `current_plugin_path` 比——判成"图片已切换"弹一条错 toast，
+/// 而 A 永远看不到自己的结果。按发起窗过滤后，A 的条目留在队列里，
+/// 等 A 重新成为活动窗那一拍才被取走（语义正确：结果回到它该出现的窗）。
+///
+/// 广播项（`origin == 0`，来自设置窗）谁先扫到谁接手：条目被移出队列后
+/// 别的窗不会重复处理，因此不会双弹。
+///
+/// 代价：非活动窗的结果会在队列里滞留到它被激活为止（窗已关则永不取走），
+/// 由 `finish` 的 64 条上限兜底。
+pub fn poll_for(origin: usize) -> Vec<JobOutcome> {
+    let Some(q) = JOBS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut q) = q.lock() else {
+        return Vec::new();
+    };
+    let (mine, rest) = split_for(std::mem::take(&mut *q), origin);
+    *q = rest;
+    mine
+}
+
+/// 路由判据（纯函数，便于单测）：返回 `(本窗该拿的, 留给别的窗的)`。
+fn split_for(jobs: Vec<JobOutcome>, origin: usize) -> (Vec<JobOutcome>, Vec<JobOutcome>) {
+    let mut mine = Vec::new();
+    let mut rest = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if job.origin == origin || job.origin == 0 {
+            mine.push(job);
+        } else {
+            rest.push(job);
+        }
+    }
+    (mine, rest)
 }
 
 /// 起插件进程并纳入 Job Object。返回 pid（accept 的 PID 校验用）。
@@ -579,9 +658,11 @@ fn spawn_plugin(ext: &Extension, pipe_name: &str, job: &JobHandle) -> Result<u32
     Ok(pid)
 }
 
-/// 建管道等插件连上（10s 超时；超时/取消打断 accept + 杀进程）+ PID 校验。
+/// 建管道等插件连上（10s 超时；超时/取消自连顶开等待）+ PID 校验。
 ///
 /// 请求体还没发出去就做校验：陌生进程抢连（管道名可预测）拿不到 image_path/选区。
+/// ★ 这里一条 `kill_child` 都没有：收尸只在 [`spawn_then_accept`]，于是"进程起过、
+///   管道没连上"的每一条出口都只有一处收尾，不会像早先那样漏掉建管道失败那一支。
 fn accept_plugin(
     pipe_name: &str,
     expected_pid: u32,
@@ -589,32 +670,24 @@ fn accept_plugin(
 ) -> Result<pipe::Connection, String> {
     let server =
         pipe::PipeServer::create(pipe_name).map_err(|e| format!("创建插件管道失败：{e}"))?;
+    // 唤醒凭据先登记，再起会阻塞的线程（M25）：反过来写就留出一段"取消无处落地"的空窗，
+    // 那一拍里的取消既叫不醒线程（它还没进 `ConnectNamedPipe`）、也没名字可自连。
+    *lock(&job.accept_pipe) = Some(pipe_name.to_string());
     if cancelled(job) {
+        *lock(&job.accept_pipe) = None;
         return Err("已取消".into());
     }
     let (tx, rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let _ = tx.send(server.accept());
     });
-    *lock(&job.accept_worker) = Some(worker);
-    let conn = match rx.recv_timeout(ACCEPT_TIMEOUT) {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            kill_child(job);
-            return Err(if cancelled(job) {
-                "已取消".into()
-            } else {
-                format!("插件未连接管道：{e}")
-            });
-        }
+    let waited = match rx.recv_timeout(ACCEPT_TIMEOUT) {
+        Ok(r) => r,
         Err(_) => {
-            // 超时/取消：打断 worker 的阻塞 ConnectNamedPipe——它的 Drop 会关
-            // 句柄，线程随后退出。不打断 = 每失败一次泄漏一个阻塞线程 +
-            // 一枚打开的管道句柄（§七 退出路径阻塞的同族问题）。
-            if let Some(w) = lock(&job.accept_worker).take() {
-                pipe::cancel_synchronous_io(&w);
-            }
-            kill_child(job);
+            // 超时/取消：自连把那次等待顶开——worker 随后返回，它的 `Drop` 关句柄、
+            // 线程自己走掉。不顶开 = 每失败一次泄漏一个阻塞线程 + 一枚打开的管道句柄
+            // （§七 退出路径阻塞的同族问题）。
+            wake_accept(job);
             return Err(if cancelled(job) {
                 "已取消".into()
             } else {
@@ -622,11 +695,33 @@ fn accept_plugin(
             });
         }
     };
+    // 到这儿这次等待已经结束了（连接成功，或 worker 自己带着错误返回）：凭据作废。
+    *lock(&job.accept_pipe) = None;
+    let conn = waited.map_err(|e| {
+        if cancelled(job) {
+            "已取消".to_string()
+        } else {
+            format!("插件未连接管道：{e}")
+        }
+    })?;
     if conn.client_pid() != expected_pid {
-        kill_child(job);
         return Err("插件管道被陌生进程连接，已拒绝".into());
     }
     Ok(conn)
+}
+
+/// 「起插件进程 → 等它连上」这一段的**唯一出口**：进程一旦起过，连接失败就必须把它带走。
+///
+/// M25 的第二半：早先建管道失败与"等待开始前就被取消"两条路直接 `?` 上抛，
+/// 子进程留在后台——它握着管道名与图片路径，而 `Job` 的进程组兜底随 `job` 一起释放，
+/// 谁也不再去收它。
+fn spawn_then_accept(
+    ext: &Extension,
+    pipe_name: &str,
+    job: &JobHandle,
+) -> Result<pipe::Connection, String> {
+    let pid = spawn_plugin(ext, pipe_name, job)?;
+    accept_plugin(pipe_name, pid, job).inspect_err(|_| kill_child(job))
 }
 
 /// 把插件自己的设置**发**给它（能力最小化：只有声明 `settings.read` 的插件拿得到）。
@@ -741,9 +836,15 @@ fn run_command(
     } else {
         None
     };
+    // M57：结构化输出在**这条线程**上解码成成品像素，UI 那一拍只挂卡。
+    let (outputs, output_error) = match crate::core::ext_protocol::decode_outputs(resp.outputs) {
+        Ok(b) => (b, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     Ok(JobOutput::Text {
         text,
-        outputs: resp.outputs,
+        outputs,
+        output_error,
         copied,
         open_url,
         open_image,
@@ -775,8 +876,7 @@ fn run_action(
     job: &JobHandle,
 ) -> Result<Response, Failure> {
     let pname = pipe_name(&ext.run_key);
-    let pid = spawn_plugin(ext, &pname, job)?;
-    let mut conn = accept_plugin(&pname, pid, job)?;
+    let mut conn = spawn_then_accept(ext, &pname, job)?;
     if cancelled(job) {
         kill_child(job);
         return Err("已取消".into());
@@ -895,8 +995,7 @@ fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobO
     }
 
     let pname = pipe_name(&ext.run_key);
-    let pid = spawn_plugin(ext, &pname, job)?;
-    let mut conn = accept_plugin(&pname, pid, job)?;
+    let mut conn = spawn_then_accept(ext, &pname, job)?;
     if cancelled(job) {
         kill_child(job);
         return Err("已取消".into());
@@ -1093,10 +1192,11 @@ mod tests {
                 run_key: String::new(),
             }
         };
-        let err = start_command(mk("editor"), None, None, None).expect_err("编辑型不能走命令入口");
+        let err =
+            start_command(mk("editor"), None, None, None, 0).expect_err("编辑型不能走命令入口");
         assert!(err.contains("不是命令型"), "错误应说清类型：{err}");
         let err =
-            start_editor(mk("command"), fixture_pixels(1, 1)).expect_err("命令型不能走编辑入口");
+            start_editor(mk("command"), fixture_pixels(1, 1), 0).expect_err("命令型不能走编辑入口");
         assert!(err.contains("不是编辑型"), "错误应说清类型：{err}");
     }
 
@@ -1196,6 +1296,64 @@ mod tests {
         assert!(!cancel(id), "重复取消是无害 no-op");
     }
 
+    /// M25：叫醒那次等待**只需要登记过的管道名**，而且取走即清。
+    /// 取消既可能落在建管道之前（还没登记），也可能落在连接结束之后（实例已不在）——
+    /// 两拍都必须是无害 no-op，否则一次取消会凭空连上一个真管道、把后来的任务顶掉。
+    #[test]
+    fn a_registered_pipe_is_the_only_wake_target() {
+        let id = "test.accept.wake-target";
+        let job = register(id).expect("register");
+        assert!(!wake_accept(&job), "还没登记管道时无处可唤醒");
+
+        // 按生产次序来一遍：建管道 → 登记 → 起跑 accept → 取消。
+        let name = pipe_name(id);
+        let server = pipe::PipeServer::create(&name).expect("create pipe");
+        *lock(&job.accept_pipe) = Some(name);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(());
+            let _ = server.accept();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("accept worker 没能起跑");
+        assert!(wake_accept(&job), "登记过就必须有一次唤醒落地");
+        // 只断"它返回了"（成功还是错误都算）：M25 的病是这一句永远不来。
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("自连之后 accept 仍在等：取消漏掉了这一拍");
+        assert!(!wake_accept(&job), "唤醒一次即作废，不许重复连一个真管道");
+        assert!(cancel(id), "收尾：摘掉登记");
+    }
+
+    /// M25 的第二半是**结构**保证：收尸点只有一个。`accept_plugin` 只许被
+    /// [`spawn_then_accept`] 调用——再开一个直接调用点，那条路的失败就不会杀子进程，
+    /// "插件进程留在后台"这个形状就又长回来了。
+    #[test]
+    fn accept_plugin_has_exactly_one_call_site_and_it_collects_the_child() {
+        let src = include_str!("run.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        assert_eq!(
+            prod.matches("accept_plugin(").count(),
+            2,
+            "accept_plugin 的出现次数应为「定义 + 唯一调用点」，多一处就是多一条没人收尸的路"
+        );
+        let s = prod.find("fn spawn_then_accept").expect("收尸函数不在了");
+        let e = prod
+            .find("fn attach_settings")
+            .expect("找不到收尸函数的终点锚");
+        let body = &prod[s..e];
+        assert!(
+            body.contains("kill_child(job)") && body.contains("accept_plugin("),
+            "收尸必须包住的正是那次等待"
+        );
+        // 两个入口都走这一处，不许再各自抄一遍起进程 + 等连接。
+        assert_eq!(
+            prod.matches("spawn_then_accept(ext, &pname, job)").count(),
+            2,
+            "命令型与编辑型必须共用同一条「起进程 → 等连接」"
+        );
+    }
+
     #[test]
     fn audit_old_finish_keeps_restarted_job_registered() {
         let id = "test.audit.restart";
@@ -1208,6 +1366,7 @@ mod tests {
             "old".into(),
             &old,
             None,
+            0,
             Err("cancelled".into()),
         );
         let remains = lock(running())
@@ -1257,6 +1416,7 @@ mod tests {
             "quiet".into(),
             &quiet,
             None,
+            0,
             Err("boom".into()),
         );
         assert!(
@@ -1273,6 +1433,7 @@ mod tests {
             "stopped".into(),
             &stopped,
             None,
+            0,
             Err("cancelled".into()),
         );
         assert!(
@@ -1331,5 +1492,57 @@ mod tests {
         assert!(!record_outcome(id, false, false, true));
         assert!(record_outcome(id, false, false, true), "真崩三次照样隔离");
         let _ = take_isolations();
+    }
+
+    /// M05 回归：多窗时结果必须按发起窗路由，广播项只被一扇接走。
+    #[test]
+    fn outcomes_route_to_originating_window_only() {
+        let mk = |id: &str, origin: usize| JobOutcome {
+            plugin: "p".into(),
+            id: id.into(),
+            target: None,
+            origin,
+            result: Err("x".into()),
+            cancelled: false,
+        };
+        let jobs = vec![mk("a1", 11), mk("a2", 11), mk("b1", 22), mk("s0", 0)];
+
+        // A 窗：拿到自己的两条 + 广播一条；B 窗的留在队列里。
+        let (mine, rest) = split_for(jobs, 11);
+        assert_eq!(
+            mine.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            ["a1", "a2", "s0"]
+        );
+        assert_eq!(
+            rest.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            ["b1"]
+        );
+
+        // B 窗接着扫：拿到自己的一条，A 窗的东西不会再出现。
+        let (mine_b, rest_b) = split_for(rest, 22);
+        assert_eq!(
+            mine_b.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            ["b1"]
+        );
+        assert!(rest_b.is_empty());
+
+        // 广播项不会同时被两扇拿到：A 已取走，B 那次扫不到它。
+        assert!(!mine_b.iter().any(|j| j.id == "s0"));
+    }
+
+    /// M57 的另一半：解码点必须接在**这条**线程上（`run_command` 跑在 `start_*` 起的
+    /// 后台线程里）。UI 那一侧的对偶断言在 `ui::info_panel::plugin_output`。
+    #[test]
+    fn outputs_are_decoded_before_the_result_leaves_this_thread() {
+        let src = include_str!("run.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            prod.contains("decode_outputs(resp.outputs)"),
+            "结构化输出的解码没接在回包线程上——结果又会带着 base64 进 UI"
+        );
+        assert!(
+            prod.contains("Err(e) => (Vec::new(), Some(e))"),
+            "解码失败的原因必须随结果带回去，而不是在这一层吞掉"
+        );
     }
 }

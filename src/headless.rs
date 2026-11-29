@@ -52,11 +52,118 @@ pub const MAX_PIXELS: u64 = 32_000_000;
 /// 纯函数是刻意的：`stdout 恰好一行` 这条契约要能被单测直接盯住，而不是靠
 /// 「跑一遍 exe 看输出」；打印只发生在 bin 真入口，lib 里零个打印宏。
 pub fn run(req: &Headless) -> (i32, String) {
+    // ui-state / ui-input 不走本地解码：连常驻宿主的命名管道。
+    match req.cmd {
+        HeadlessCmd::UiState => return cmd_ui_state(),
+        HeadlessCmd::UiInput => return cmd_ui_input(req),
+        _ => {}
+    }
     match execute(req) {
         Ok(fields) => (EXIT_OK, format_response(Some(req.cmd), EXIT_OK, &fields)),
         Err((code, msg)) => (
             code,
             format_response(Some(req.cmd), code, &format!(",\"error\":{}", quote(&msg))),
+        ),
+    }
+}
+
+/// `--ui-state`：连到常驻宿主的 UI 自测管道，取当前画面状态的一行 JSON。
+fn cmd_ui_state() -> (i32, String) {
+    probe_roundtrip(HeadlessCmd::UiState, br#"{"cmd":"ui-state"}"#)
+}
+
+/// `--ui-input <json>`：把白名单事件送进活动看图窗。
+///
+/// 事件 JSON 由调用方给出（如 `{"kind":"wheel","dx":0,"dy":120}`），包进
+/// `{"cmd":"ui-input","event":<json>}` 发管道；白名单校验在宿主侧
+/// `core::ui_probe::parse_event`——CLI 不预先判定，错误由服务端回包统一表达。
+fn cmd_ui_input(req: &Headless) -> (i32, String) {
+    let Some(event_json) = req.input_json.as_deref() else {
+        return (
+            EXIT_ARG,
+            format_response(
+                Some(HeadlessCmd::UiInput),
+                EXIT_ARG,
+                ",\"error\":\"用法：rupix.exe --ui-input <事件 JSON>\"",
+            ),
+        );
+    };
+    // 用自家 JSON 解析器验证输入是合法对象，再把原文嵌进请求——避免拼接出非法 JSON。
+    if crate::core::json::parse(event_json).map(|v| matches!(v, crate::core::json::Value::Obj(_)))
+        != Ok(true)
+    {
+        return (
+            EXIT_ARG,
+            format_response(
+                Some(HeadlessCmd::UiInput),
+                EXIT_ARG,
+                ",\"error\":\"事件必须是 JSON 对象\"",
+            ),
+        );
+    }
+    let request = format!("{{\"cmd\":\"ui-input\",\"event\":{event_json}}}");
+    probe_roundtrip(HeadlessCmd::UiInput, request.as_bytes())
+}
+
+/// UI 自测通道的一次请求-响应往返。
+///
+/// 服务端回的**已经是**完整包络（`ok/cmd/code` + 状态字段），这里原样透传，不再包一层。
+/// 宿主没开 `ui_probe=1` ⇒ 管道不存在 ⇒ `code=3` + 人读原因，与「读文件失败」同档。
+fn probe_roundtrip(cmd: HeadlessCmd, request: &[u8]) -> (i32, String) {
+    use crate::platform::pipe::Connection;
+    let name = r"\\.\pipe\rupix-ext-ui-probe";
+    let mut conn = match Connection::connect(name, 500) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                EXIT_FAIL,
+                format_response(
+                    Some(cmd),
+                    EXIT_FAIL,
+                    &format!(
+                        ",\"error\":{}",
+                        quote(&format!("连不上 UI 自测管道（宿主未开 ui_probe=1）: {e}"))
+                    ),
+                ),
+            )
+        }
+    };
+    if let Err(e) = conn.write_frame(request) {
+        return (
+            EXIT_FAIL,
+            format_response(
+                Some(cmd),
+                EXIT_FAIL,
+                &format!(",\"error\":{}", quote(&format!("写请求失败: {e}"))),
+            ),
+        );
+    }
+    match conn.read_frame() {
+        Ok(resp) => match String::from_utf8(resp) {
+            Ok(line) => {
+                // 服务端回的是完整包络；用退出码字段决定本进程的退出码，保持 code 同值。
+                let code = crate::core::json::parse(&line)
+                    .ok()
+                    .and_then(|v| v.get("code").cloned())
+                    .and_then(|v| match v {
+                        crate::core::json::Value::Num(n) => Some(n as i32),
+                        _ => None,
+                    })
+                    .unwrap_or(EXIT_FAIL);
+                (code, line)
+            }
+            Err(_) => (
+                EXIT_FAIL,
+                format_response(Some(cmd), EXIT_FAIL, ",\"error\":\"响应不是 UTF-8\""),
+            ),
+        },
+        Err(e) => (
+            EXIT_FAIL,
+            format_response(
+                Some(cmd),
+                EXIT_FAIL,
+                &format!(",\"error\":{}", quote(&format!("读响应失败: {e}"))),
+            ),
         ),
     }
 }
@@ -74,8 +181,15 @@ pub fn arg_error(msg: &str) -> (i32, String) {
 /// `code` 恒在：成功 0，失败与退出码同值。把成败判据也放进机器可读的那一行，
 /// 而不是让适配器去猜 stderr 里有没有 warn。
 pub fn format_response(cmd: Option<HeadlessCmd>, code: i32, fields: &str) -> String {
+    format_response_named(cmd.map(HeadlessCmd::name), code, fields)
+}
+
+/// 与 [`format_response`] 同款包络，但 `cmd` 是任意稳定字符串（不是 CLI 动词枚举）。
+/// 供 UI 自测通道（m353）用：`ui-state` / `ui-input` 走命名管道，不是短命 CLI 动词，
+/// 不能塞进 `HeadlessCmd` 枚举——塞进去会让 `rupix.exe --ui-state` 变成一条假动词。
+pub fn format_response_named(cmd: Option<&str>, code: i32, fields: &str) -> String {
     let cmd_json = match cmd {
-        Some(c) => quote(c.name()),
+        Some(c) => quote(c),
         None => "null".to_string(),
     };
     format!(
@@ -144,6 +258,11 @@ fn execute(req: &Headless) -> Result<String, (i32, String)> {
         HeadlessCmd::Thumbnail => cmd_pixels(&req.path, None, true),
         HeadlessCmd::Render => cmd_pixels(&req.path, req.target, false),
         HeadlessCmd::ListFormats => cmd_list_formats(),
+        // ui-state / ui-input 在 run() 里已走管道客户端；execute() 是纯本地解码路径，
+        // 到这里只可能是内部误用——明确报错，绝不静默回空。
+        HeadlessCmd::UiState | HeadlessCmd::UiInput => {
+            Err((EXIT_FAIL, "UI 自测动词必须走管道客户端".to_string()))
+        }
     }
 }
 
@@ -405,6 +524,7 @@ mod tests {
             cmd: HeadlessCmd::ListFormats,
             path: std::path::PathBuf::new(),
             target: None,
+            input_json: None,
         };
         let (code, line) = run(&req);
         assert_eq!(code, EXIT_OK, "没有解码器目录不是错误：{line}");
@@ -479,6 +599,7 @@ mod tests {
             cmd: HeadlessCmd::List,
             path: dir,
             target: None,
+            input_json: None,
         };
         let fields = cmd_list(&req.path).expect("空目录不该报错");
         let line = format_response(Some(HeadlessCmd::List), EXIT_OK, &fields);
@@ -493,6 +614,7 @@ mod tests {
             cmd: HeadlessCmd::Metadata,
             path: std::path::PathBuf::from("definitely-not-here-9f3a.png"),
             target: None,
+            input_json: None,
         };
         let (code, msg) = execute(&req).unwrap_err();
         assert_eq!(code, EXIT_FAIL);

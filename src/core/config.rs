@@ -940,6 +940,14 @@ pub struct Config {
     /// **缩略图车道**的 worker 数（m349 T1）。语义与 [`Config::decode_prefetch_workers`]
     /// 相同；默认 1 = 缩略图仍与主图共线程（先保守，T6 复测后再调）。
     pub decode_thumb_workers: u32,
+    /// UI 自测通道开关（m353 / E01）：`1` = 宿主起本地命名管道，允许 AI 助手读当前
+    /// 画面状态 / 注入白名单事件；`0` = 默认关闭，管道根本不建。
+    ///
+    /// 这是**本地自测面**，与通用 MCP 只读面（五个短命动词）分开；默认关是为了
+    /// 不让每台装了 RuPix 的机器都平白多一个可注入的本地端点。登记在
+    /// [`CONFIG_ONLY_KEYS`]——只给做自动化自测的人手改 ini，界面刻意不出现；
+    /// 行为读者 = `runtime` 建管道前的判断。
+    pub ui_probe: bool,
     /// 设置页各张卡的**收起**列表（卡 id，`;` 分隔存盘，ini 键 `ui_cards`）。
     ///
     /// 空 = 全部展开（出厂默认）。存"收起的"而不是"展开的"：卡片会随版本增删，存展开集就得
@@ -1038,6 +1046,7 @@ impl Default for Config {
             decode_timeout_s: 20,
             decode_prefetch_workers: 4,
             decode_thumb_workers: 1,
+            ui_probe: false,
             ui_cards_collapsed: Vec::new(),
             info_panel: false,
             info_panel_width: INFO_PANEL_W_DEFAULT,
@@ -1312,6 +1321,11 @@ impl Config {
                 "decode_thumb_workers" => {
                     cfg.decode_thumb_workers = v.parse().unwrap_or(1).min(16);
                 }
+                // UI 自测通道（m353）：只有显式写 1 才开；缺省 / 坏值一律关，
+                // 不让手滑的 ini 值把一个注入端点悄悄打开。
+                "ui_probe" => {
+                    cfg.ui_probe = v.trim() == "1";
+                }
                 // 设置页各张卡的展开集（分号分隔的卡 id）。不认识的 id 照样记着——
                 // 界面层回填时按自己的卡表匹配，匹配不上就是"没有那张卡"，
                 // 下一次 `Handles::sync` 按现有卡重收集时会把它清掉。
@@ -1438,7 +1452,7 @@ impl Config {
              checker={}\nfilmstrip={}\nfilmstrip_left={}\nlocked={}\n\
              long_image_fit={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
-             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
+             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
             self.stay_on_top as i32,
             self.dbl_click.index(),
             self.slide_interval,
@@ -1488,6 +1502,7 @@ impl Config {
             self.decode_timeout_s,
             self.decode_prefetch_workers,
             self.decode_thumb_workers,
+            self.ui_probe as i32,
             // 分号分隔的卡 id；空串 = 全部展开。
             self.ui_cards_collapsed.join(";"),
             self.info_panel as i32,
@@ -1780,6 +1795,11 @@ decode_timeout_s=20
 decode_prefetch_workers=4
 decode_thumb_workers=1
 
+# UI 自测通道（m353）：1 = 宿主起一个本地命名管道，供 AI 助手读当前画面状态 /
+# 注入白名单的指针与滚轮事件，驱动 UI 自测。默认 0 = 管道根本不建。
+# 这是**本地注入端点**，只放行当前用户、只接受白名单事件；做自动化自测时才打开。
+ui_probe=0
+
 # 设置页各张卡的**收起**状态（卡 id 分号分隔；留空 = 全部展开）。
 # 只有点过卡片标题把它收起，这里才会出现内容，例如 options.appearance;keys.plugins。
 # 收起的卡下次开设置页仍是收起的；卡 id 改过就等于让老状态失效（认不出的忽略）。
@@ -1843,7 +1863,7 @@ info_cards_collapsed=
 ///   ★ 写在 UI 写点处的 `ini 键：<名>` 注释是**给人导航的约定，没有测试读它**（2026-10-24 实测：
 ///   20 个键里 13 个标了，没标的是 `double_click`、`filmstrip`、`locked`、`long_image_fit`、
 ///   `decoders_disabled`、`window_w`、`window_h`）——别把它当成门禁。
-pub const ALL_KEYS: [&str; 54] = [
+pub const ALL_KEYS: [&str; 55] = [
     "stay_on_top",
     "double_click",
     "slide_interval",
@@ -1893,6 +1913,7 @@ pub const ALL_KEYS: [&str; 54] = [
     "decode_timeout_s",
     "decode_prefetch_workers",
     "decode_thumb_workers",
+    "ui_probe",
     "ui_cards",
     "info_panel",
     "info_panel_width",
@@ -1905,7 +1926,7 @@ pub const ALL_KEYS: [&str; 54] = [
 /// 两个门禁都读这张表，别在别处再抄第二份：
 /// - `hygiene_scan.py` 第 6 查：这类键只豁免"用户入口"，**行为读者照旧必须有**；
 /// - `ui_touchpoints_cover_all_keys`（本文件测试）：跳过"UI 源码里必须出现这个键名"。
-pub const CONFIG_ONLY_KEYS: [&str; 10] = [
+pub const CONFIG_ONLY_KEYS: [&str; 11] = [
     "decoder_index_gitee",
     "decoder_index_github",
     "plugin_index_gitee",
@@ -1921,6 +1942,9 @@ pub const CONFIG_ONLY_KEYS: [&str; 10] = [
     // hygiene 第 6 查仍要求它有行为读者 → `core::decode::set_lane_workers`（runtime 灌入）。
     "decode_prefetch_workers",
     "decode_thumb_workers",
+    // UI 自测通道（m353）：本地注入端点，默认关，只给做自动化的人手改。
+    // hygiene 第 6 查要求行为读者 → `runtime` 建管道前的判断。
+    "ui_probe",
 ];
 
 /// **纯界面状态**的键：它的"行为读者"只能是设置页自己（m243）。
@@ -2765,6 +2789,8 @@ plugin_source=github
             include_str!("../ui/settings/extensions_tab.rs"),
             include_str!("../ui/settings/rows.rs"),
             include_str!("../ui/settings/shortcuts.rs"),
+            include_str!("../ui/settings/search_index.rs"),
+            include_str!("../ui/settings/search_ui.rs"),
             include_str!("../ui/info_panel/mod.rs"),
             include_str!("../ui/info_panel/properties.rs"),
             include_str!("../ui/canvas.rs"),

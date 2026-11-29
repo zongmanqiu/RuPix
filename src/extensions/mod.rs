@@ -23,7 +23,8 @@ pub mod run;
 /// 插件私有设置区（`plugins/<id>/settings.json`）。
 pub mod settings;
 pub use run::{
-    poll, start_command, start_editor, start_settings, take_isolations, JobOutcome, JobOutput,
+    poll, poll_for, start_command, start_editor, start_settings, take_isolations, JobOutcome,
+    JobOutput,
 };
 
 /// 一枚已发现的扩展。
@@ -543,6 +544,7 @@ pub fn run_by_hotkey(
     ev: &KeyInput,
     image_path: Option<PathBuf>,
     pixels: Option<crate::core::viewer::ForPlugin>,
+    origin: usize,
 ) -> Result<String, String> {
     let table = hotkey_table(config);
     let Some(entry) = table.match_plugin(ev) else {
@@ -562,7 +564,7 @@ pub fn run_by_hotkey(
         ));
     }
     let name = entry.plugin_name.clone();
-    start_command(ext.clone(), img, None, pixels)?;
+    start_command(ext.clone(), img, None, pixels, origin)?;
     Ok(format!("已启动插件：{name}"))
 }
 

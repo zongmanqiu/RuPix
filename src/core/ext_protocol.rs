@@ -45,6 +45,113 @@ pub enum OutputBlock {
     },
 }
 
+/// 输出块的**已解码**形态（M57）。
+///
+/// 图片块的 base64 与 PNG 在插件回包线程就解成 RGBA8，UI 那一拍只挂卡：最坏
+/// 1600 万像素的解码放在 16 ms 的 `global_tick` 里，界面会实打实卡 100–300 ms。
+/// 与 [`OutputBlock`] 的分工：那一个是在线上的形状，这一个才是交给界面用的形状。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadyBlock {
+    Text {
+        title: Option<String>,
+        text: String,
+    },
+    Table {
+        title: Option<String>,
+        rows: Vec<(String, String)>,
+    },
+    Image {
+        title: Option<String>,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+/// 协议输出 → 可直接上屏的输出块；任何一块图片解不开就让整批失败并带上原因
+/// （调用方据此走"输出无法显示"那条老路，行为与解码装在 UI 里时一致）。
+pub fn decode_outputs(outputs: Vec<OutputBlock>) -> Result<Vec<ReadyBlock>, String> {
+    let mut out = Vec::with_capacity(outputs.len());
+    for block in outputs {
+        out.push(match block {
+            OutputBlock::Text { title, text } => ReadyBlock::Text { title, text },
+            OutputBlock::Table { title, rows } => ReadyBlock::Table { title, rows },
+            OutputBlock::Image {
+                title,
+                format: _,
+                base64,
+            } => {
+                let png = crate::core::b64::decode(&base64)
+                    .map_err(|e| format!("插件输出图片 base64 解不开：{e}"))?;
+                let (width, height, rgba) = decode_png_rgba(&png)?;
+                ReadyBlock::Image {
+                    title,
+                    width,
+                    height,
+                    rgba,
+                }
+            }
+        });
+    }
+    Ok(out)
+}
+
+/// PNG → 非预乘 RGBA8。插件输出图只接受 8 bit；16 bit 图让插件先降位。
+pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG 解头失败：{e}"))?;
+    let (w, h) = {
+        let info = reader.info();
+        if info.bit_depth != png::BitDepth::Eight {
+            return Err(format!(
+                "插件输出图只接受 8 bit PNG（收到 {:?}）",
+                info.bit_depth
+            ));
+        }
+        (info.width, info.height)
+    };
+    if w == 0 || h == 0 || w as u64 * h as u64 > 16_000_000 {
+        return Err(format!("插件输出图尺寸不合法：{w}×{h}"));
+    }
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG 输出缓冲大小未知".to_string())?;
+    let mut buf = vec![0u8; buf_len];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("PNG 解码失败：{e}"))?;
+    let src = &buf[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => src.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            for px in src.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            for g in src {
+                out.extend_from_slice(&[*g, *g, *g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            for px in src.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        other => return Err(format!("PNG 颜色类型不支持：{other:?}")),
+    };
+    Ok((w, h, rgba))
+}
+
 /// 共享内存图像描述。`name` 由宿主生成，扩展只读打开。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
@@ -757,5 +864,130 @@ mod tests {
         assert_eq!(st.len(), 2);
         assert!(st.iter().any(|(k, v)| k == "n" && v == "3"));
         assert!(st.iter().any(|(k, v)| k == "b" && v == "true"));
+    }
+
+    /// 测试夹具：宿主「只解不编」（`core::b64` 的模块口径），所以要往协议里塞一张真
+    /// PNG 就只能自带一枚最小编码器——只为把 `decode_outputs` 的图片那条路跑到。
+    fn b64_for_test(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            s.push(T[(n >> 18) as usize & 63] as char);
+            s.push(T[(n >> 12) as usize & 63] as char);
+            s.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            s.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        s
+    }
+
+    /// 一枚 1×1 全透明 RGBA8 PNG（`png` 自己编的，不靠仓外二进制夹具）。
+    fn one_pixel_png() -> Vec<u8> {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer.write_image_data(&[0, 0, 0, 0]).expect("pixels");
+        }
+        png
+    }
+
+    #[test]
+    fn a_one_pixel_png_decodes_to_rgba() {
+        let (w, h, rgba) = decode_png_rgba(&one_pixel_png()).expect("decode");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn decode_outputs_carries_text_and_tables_untouched() {
+        let got = decode_outputs(vec![
+            OutputBlock::Text {
+                title: Some("报告".into()),
+                text: "hello".into(),
+            },
+            OutputBlock::Table {
+                title: None,
+                rows: vec![("均值".into(), "128".into())],
+            },
+        ])
+        .expect("text/table 不该失败");
+        assert_eq!(
+            got,
+            vec![
+                ReadyBlock::Text {
+                    title: Some("报告".into()),
+                    text: "hello".into(),
+                },
+                ReadyBlock::Table {
+                    title: None,
+                    rows: vec![("均值".into(), "128".into())],
+                },
+            ]
+        );
+    }
+
+    /// 图片块必须在**这一步**就变成 RGBA8——UI 那一拍拿到的是成品像素（M57）。
+    #[test]
+    fn decode_outputs_turns_a_png_block_into_pixels() {
+        let blocks = decode_outputs(vec![OutputBlock::Image {
+            title: Some("结果图".into()),
+            format: "png".into(),
+            base64: b64_for_test(&one_pixel_png()),
+        }])
+        .expect("decode");
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            ReadyBlock::Image {
+                title,
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!(title.as_deref(), Some("结果图"));
+                assert_eq!((*width, *height), (1, 1));
+                assert_eq!(rgba, &vec![0u8, 0, 0, 0]);
+            }
+            other => panic!("图片块必须解成 RGBA，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_outputs_fails_the_batch_with_a_human_reason() {
+        let e = decode_outputs(vec![OutputBlock::Image {
+            title: None,
+            format: "png".into(),
+            base64: "not base64 !!!".into(),
+        }])
+        .expect_err("坏载荷必须报错");
+        assert!(e.contains("base64 解不开"), "{e}");
+        // 整批失败＝既有行为（旧写法在 UI 里也是整批 Err）；不许悄悄丢一块留下半张卡。
+        let mixed = decode_outputs(vec![
+            OutputBlock::Text {
+                title: None,
+                text: "报告".into(),
+            },
+            OutputBlock::Image {
+                title: None,
+                format: "png".into(),
+                base64: "!!!".into(),
+            },
+        ]);
+        assert!(mixed.is_err(), "坏的一块会把整批判废，而不是静默丢弃");
     }
 }

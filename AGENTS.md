@@ -246,7 +246,8 @@ cost=…ms bitmap=…`、`[decode-req] kind=… tier=… verdict=…`、`[close]
   （按钮灰掉），避免旧清单把用户送到 404。线上旧清单的 `github.com/qiuzongman/...` 在
   解析期由 `normalize_github_url` 归一成 `zongmanqiu`（只认本仓前缀，幂等；推送更新后是兜底）。
   切来源**不联网**：两列地址都在同一份清单里，只换列 + 换下一次刷新的 URL。
-- 实现：`platform::http` 的最小 WinHTTP GET（四阶段超时 + 响应体上限 + 非 200 报错）；
+- 实现：`platform::http` 的最小 WinHTTP GET（四阶段超时 + 总时限（随已收字节续期，挡慢速滴流，
+  M47）+ 响应体上限 + 非 200 报错）；
   刷新走后台线程（`decoders::remote::start_refresh` / `poll_refresh`，设置窗 250 ms 取结果），
   **成功解析后才原子覆盖**本地 `docs/decoders.json`；失败保留旧清单并如实报原因。
   ★ 四阶段超时 **30 秒**（用户 2026-10-26 拍板；刷新在后台，等得起）。失败文案只给人话：
@@ -370,6 +371,7 @@ cost=…ms bitmap=…`、`[decode-req] kind=… tier=… verdict=…`、`[close]
 | ★ **`build.rs` 必须 `println!("cargo:rerun-if-changed=seh_shim.c")`** | 否则改 `.c` 后 cc 缓存不重编；仍 LNK2019 就手动清 `.temp/target/debug/build/rupix-*/out/*` |
 | target 由 `.cargo/config.toml` 指定：宿主 `../.temp/target`，解码器仓库 `../../.temp/decoder-target`（相对 `workspace/`） | 两边产物都不在源码目录里，别去找 `main/target` 或 `解码器仓库 target` |
 | cargo 偶发 `os error 5 拒绝访问`（杀软 / 索引持锁） | 重跑；设 `CARGO_INCREMENTAL=0` 可少一类噪声 |
+| ★ **裸跑一次 cargo（不设 `RUSTFLAGS`）会把依赖 rlib 缓存洗成无 `--remap-path-prefix` 形态**：之后用正规 bat 增量构建也洗不回来，exe 里留着本机绝对路径 | 一律经 `build\*.bat` 或 `build\gate.py`（它自己注入，见 K216）跑；已经脏了就 `cargo clean` 全量重建。事后判据 = `deploy.py` 的本机路径门禁，所以**不另立新门禁** |
 | ★ **`cargo test` 多线程 runner 会被杀软锁二进制假死** | 一律 `cargo test --lib -- --test-threads=1`（或 `--release` 同参）；`5_test.bat` 两层测试都带此参。症状是「像挂了」，单线程几秒跑完 |
 | 静态链接 CRT（`+crt-static`）：宿主与解码器 DLL 都必须开 | 混用动态 / 静态 CRT 会链接冲突；`seh_shim.c` 用 `cc` 的 `static_crt(true)` 对齐 |
 | 解码库 / 光栅内核必须 `opt-level = 3`（`z` 让 JPEG 3MP 慢 4.6 倍、软光栅一帧慢 26%） | `[profile.release.package.*]` 对 tiny-skia / windui 提 3，**但这条例外只在 `lto = false` 时成立**：fat LTO 在链接期按宿主档位重编依赖位码，把例外冲掉（见 K53，宿主 profile 因此是 `lto = false`，exe +0.55 MB）；解码器侧同理 |

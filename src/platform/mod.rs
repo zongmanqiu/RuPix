@@ -31,6 +31,8 @@ pub mod shared_mem;
 pub mod shell;
 pub mod shell_selection;
 pub mod spacehook;
+/// UI 自测通道的本地命名管道服务端（m353）：仅在 ui_probe=1 时建。
+pub mod ui_probe;
 pub mod userchoice_hash;
 pub mod window_frame;
 /// 跨线程按窗唤醒（补投一条 `WM_TIMER`，让目标窗的 `on_interval` 立刻跑一拍）。

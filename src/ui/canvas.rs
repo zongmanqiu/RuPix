@@ -1065,6 +1065,14 @@ impl ImageCanvas {
         self
     }
 
+    /// 本窗的身份（插件结果按窗路由用，见 `extensions::poll_for`）。
+    ///
+    /// 取 `viewer` 的 `Rc` 地址：一窗一份、窗活着就不变，跨窗必不同。
+    /// 只作身份比较，不解引用。
+    fn origin_id(&self) -> usize {
+        Rc::as_ptr(&self.viewer) as usize
+    }
+
     pub fn new(
         viewer: Rc<RefCell<Viewer>>,
         chrome: Rc<Chrome>,
@@ -2496,6 +2504,7 @@ impl ImageCanvas {
                         out.push(it);
                         continue;
                     }
+                    let origin = self.origin_id();
                     let ext_ui = ext.clone();
                     let ext_launch = ext.clone();
                     let edit_launch = edit.clone();
@@ -2506,7 +2515,7 @@ impl ImageCanvas {
                             ctx.toast_err("这张图超过 8 MP，整图编辑不可用");
                             return false;
                         };
-                        match crate::extensions::start_editor(ext_launch.clone(), edit) {
+                        match crate::extensions::start_editor(ext_launch.clone(), edit, origin) {
                             // 成功不弹 toast：提示与关窗抢同一帧是「秒退」最可疑的一环，
                             // 而且图变了本身就是最好的回执。失败留在窗里可重试。
                             Ok(()) => true,
@@ -2569,6 +2578,7 @@ impl ImageCanvas {
                     // 闭包会把 `ext` 搬走，所以这行要在搬之前取好。
                     let hotkey_label = ext.manifest.hotkey.map(|h| h.pretty());
                     let run_ui = ext.manifest.run_ui && !ext.manifest.settings.is_empty();
+                    let origin = self.origin_id();
                     let ext_ui = ext.clone();
                     let launch: Rc<dyn Fn(&mut EventCtx) -> bool> = Rc::new(move |ctx| {
                         match crate::extensions::start_command(
@@ -2576,6 +2586,7 @@ impl ImageCanvas {
                             img.clone(),
                             None,
                             pixels.clone(),
+                            origin,
                         ) {
                             Ok(()) => true,
                             Err(e) => {
@@ -5480,7 +5491,9 @@ pub fn handle_key(
             let pixels = viewer.borrow().whole_image_for_plugin();
             let outcome = {
                 let c = cfg.borrow();
-                crate::extensions::run_by_hotkey(&c, &ki, path, pixels)
+                // 热键这条也是「本窗发起」：结果按发起窗路由（M05）。
+                let origin = Rc::as_ptr(viewer) as usize;
+                crate::extensions::run_by_hotkey(&c, &ki, path, pixels, origin)
             };
             match outcome {
                 Ok(msg) => {

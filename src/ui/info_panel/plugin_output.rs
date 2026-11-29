@@ -3,7 +3,6 @@
 //! 一张卡 = 一次插件运行；卡内按插件给的顺序堆叠文本 / 表格 / 图片。
 //! 卡是**会话级**的：换图清空，不写 `info_cards`——上一张图的报告不能冒充当前图。
 
-use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,7 +15,7 @@ use windui::text::TextEngine;
 use windui::ui::ImageContent;
 
 use super::{chrome, tokens::PanelColors};
-use crate::core::ext_protocol::OutputBlock;
+use crate::core::ext_protocol::ReadyBlock;
 
 /// 面板里的一张插件输出卡。
 #[derive(Clone)]
@@ -48,43 +47,40 @@ pub enum PluginBlock {
     },
 }
 
-/// 协议输出 → 面板卡；图片在这里解码成 RGBA，后续重建卡不再重复解 PNG。
+/// 已解码的输出块 → 面板卡。
+///
+/// ★ 这里**不解码任何东西**（M57）：图片块的 RGBA 由 `extensions::run` 在插件回包线程
+///   备好，这一层只做形状搬运——所以它也不再可能失败。`Arc<Vec<u8>>` 让重建卡时
+///   不重传像素（`canvas::ImageCache` 按 gen 判脏）。
 pub fn card_from_outputs(
     plugin_id: &str,
     plugin_name: &str,
-    outputs: Vec<OutputBlock>,
-) -> Result<PluginCard, String> {
-    let mut blocks = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        match output {
-            OutputBlock::Text { title, text } => blocks.push(PluginBlock::Text { title, text }),
-            OutputBlock::Table { title, rows } => blocks.push(PluginBlock::Table { title, rows }),
-            OutputBlock::Image {
+    outputs: Vec<ReadyBlock>,
+) -> PluginCard {
+    let blocks = outputs
+        .into_iter()
+        .map(|output| match output {
+            ReadyBlock::Text { title, text } => PluginBlock::Text { title, text },
+            ReadyBlock::Table { title, rows } => PluginBlock::Table { title, rows },
+            ReadyBlock::Image {
                 title,
-                format: _,
-                base64,
-            } => {
-                let png = crate::core::b64::decode(&base64)
-                    .map_err(|e| format!("插件输出图片 base64 解不开：{e}"))?;
-                let (width, height, rgba) = decode_png_rgba(&png)?;
-                blocks.push(PluginBlock::Image {
-                    title,
-                    width,
-                    height,
-                    rgba: Arc::new(rgba),
-                });
-            }
-        }
-    }
-    if blocks.is_empty() {
-        return Err("插件没有返回可显示的输出".into());
-    }
-    Ok(PluginCard {
+                width,
+                height,
+                rgba,
+            } => PluginBlock::Image {
+                title,
+                width,
+                height,
+                rgba: Arc::new(rgba),
+            },
+        })
+        .collect();
+    PluginCard {
         key: plugin_id.to_string(),
         title: plugin_name.to_string(),
         expanded: true,
         blocks,
-    })
+    }
 }
 
 /// 面板里的动态插件卡列。放在内置卡上方；数据信号变化时由 `host_signal` 重建。
@@ -421,65 +417,27 @@ impl Widget for PluginImageBlock {
     }
 }
 
-/// PNG → 非预乘 RGBA8。面板输出图只接受 8 bit；16 bit 图让插件先降位。
-fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("PNG 解头失败：{e}"))?;
-    let (w, h) = {
-        let info = reader.info();
-        if info.bit_depth != png::BitDepth::Eight {
-            return Err(format!(
-                "面板输出图只接受 8 bit PNG（收到 {:?}）",
-                info.bit_depth
-            ));
-        }
-        (info.width, info.height)
-    };
-    if w == 0 || h == 0 || w as u64 * h as u64 > 16_000_000 {
-        return Err(format!("面板输出图尺寸不合法：{w}×{h}"));
-    }
-    let buf_len = reader
-        .output_buffer_size()
-        .ok_or_else(|| "PNG 输出缓冲大小未知".to_string())?;
-    let mut buf = vec![0u8; buf_len];
-    let frame = reader
-        .next_frame(&mut buf)
-        .map_err(|e| format!("PNG 解码失败：{e}"))?;
-    let src = &buf[..frame.buffer_size()];
-    let rgba = match frame.color_type {
-        png::ColorType::Rgba => src.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-            for px in src.as_chunks::<3>().0 {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-            for g in src {
-                out.extend_from_slice(&[*g, *g, *g, 255]);
-            }
-            out
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-            for px in src.as_chunks::<2>().0 {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-            out
-        }
-        other => return Err(format!("PNG 颜色类型不支持：{other:?}")),
-    };
-    Ok((w, h, rgba))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M57 的落点钉子：这一层**不做任何解码**。一旦有人把 base64 / PNG 解回来，
+    /// 16 ms 那一拍就又背上 100–300 ms（最坏 1600 万像素），而这正是 E08 拆掉的东西。
+    #[test]
+    fn the_card_builder_does_no_decoding() {
+        let src = include_str!("plugin_output.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        for banned in ["decode_png_rgba", "b64::decode", "png::"] {
+            assert!(
+                !prod.contains(banned),
+                "UI 层又自己解起图来了：{banned} 必须留在插件回包线程那侧"
+            );
+        }
+        assert!(
+            prod.contains("Vec<ReadyBlock>"),
+            "入口必须是已解码的输出块，否则协议原始形状又漏到界面里"
+        );
+    }
 
     #[test]
     fn text_and_table_cards_do_not_need_an_image() {
@@ -487,17 +445,16 @@ mod tests {
             "levels",
             "色阶分析",
             vec![
-                OutputBlock::Text {
+                ReadyBlock::Text {
                     title: Some("报告".into()),
                     text: "hello".into(),
                 },
-                OutputBlock::Table {
+                ReadyBlock::Table {
                     title: Some("摘要".into()),
                     rows: vec![("均值".into(), "128".into())],
                 },
             ],
-        )
-        .expect("card");
+        );
         assert_eq!(card.key, "levels");
         assert_eq!(card.blocks.len(), 2);
         assert!(summary_text(&card).contains("均值: 128"));
@@ -536,20 +493,5 @@ mod tests {
             "同一张卡里两张表取最长行头，值列才对得齐"
         );
         assert_eq!(card_table_label_width(&[]), 70, "无表时回退到旧列宽");
-    }
-
-    #[test]
-    fn a_one_pixel_png_decodes_to_rgba() {
-        let mut png = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png, 1, 1);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().expect("header");
-            writer.write_image_data(&[0, 0, 0, 0]).expect("pixels");
-        }
-        let (w, h, rgba) = decode_png_rgba(&png).expect("decode");
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(rgba, vec![0, 0, 0, 0]);
     }
 }

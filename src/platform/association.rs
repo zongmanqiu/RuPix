@@ -1001,6 +1001,19 @@ use cleaner::delete_tree;
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 注册表用例的串行化（E28）。这九个用例共用同一片自留地（`Software\RuPixAssocTest*`
+    /// 五枚根键），而每个用例开头与结尾都 `cleanup()` 整棵树——默认并行 `cargo test` 下
+    /// A 的 cleanup 会把 B 刚写进去的键删掉（实测随机翻红，症状是断到空表）。
+    /// 按用例分根要改 82 处引用（`format!("{T_CLASSES}..")` 的内联参数改不成字段访问），
+    /// 所以先与 `decoders::tests::GLOBAL_STATE_LOCK` 同形收住：一把进程内互斥锁。
+    /// 锁中毒时 `into_inner` 继续，别让一个失败连带把后面全打成失败。
+    static ASSOC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_assoc() -> std::sync::MutexGuard<'static, ()> {
+        ASSOC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     // 测试根：真实的 HKCU，但全在自留地 `Software\RuPixAssocTest*` 下，前后各清一次。
     const T_CLASSES: &str = r"Software\RuPixAssocTest";
@@ -1019,6 +1032,7 @@ mod tests {
 
     #[test]
     fn capabilities_registration_lists_every_ext_and_open_command() {
+        let _serial = lock_assoc();
         cleanup();
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_str().unwrap();
@@ -1074,6 +1088,7 @@ mod tests {
 
     #[test]
     fn apply_writes_progid_command_and_default() {
+        let _serial = lock_assoc();
         cleanup();
         let out = apply_with(
             T_CLASSES,
@@ -1124,6 +1139,7 @@ mod tests {
 
     #[test]
     fn hash_protected_userchoice_recomputed_and_written() {
+        let _serial = lock_assoc();
         cleanup();
         // 造一个带哈希的受保护 UserChoice 指向别人：2026-11-10 翻案后，
         // 这次应被 §四 时序直写——删旧键、建新键、取新 filetime、算哈希、写回。
@@ -1186,6 +1202,7 @@ mod tests {
     /// 「现键 ft 重算哈希」这条自洽性。
     #[test]
     fn selfhashed_userchoice_is_self_consistent_with_given_sid() {
+        let _serial = lock_assoc();
         cleanup();
         set_string(
             &format!("{T_FILEEXTS}\\.svg\\UserChoice"),
@@ -1234,6 +1251,7 @@ mod tests {
 
     #[test]
     fn hash_protected_but_already_ours_is_not_a_failure() {
+        let _serial = lock_assoc();
         cleanup();
         // 带哈希 + ProgId 是 `Applications\<本 exe>`（用户此前已把默认设成我们）：
         // 不写入任何键、计入 already、不算失败——2026-11-07 实测 90 个"被占"里 49 个是这种。
@@ -1293,6 +1311,7 @@ mod tests {
 
     #[test]
     fn unprotected_userchoice_is_overwritten() {
+        let _serial = lock_assoc();
         cleanup();
         // 无 Hash、别人占着：直改 ProgId（JPEGView 同款）。
         set_string(
@@ -1377,6 +1396,7 @@ mod tests {
 
     #[test]
     fn protected_extension_keeps_userchoice_untouched() {
+        let _serial = lock_assoc();
         cleanup();
         // `.pdf` 有哈希、指向别人：UCPD 会拦删/写，所以绝不动它的 UserChoice。
         set_string(
@@ -1419,6 +1439,7 @@ mod tests {
     /// 前四项是纯 legacy（与哈希无关），恰恰是最常被清理工具抹掉的那批。
     #[test]
     fn audit_flags_each_broken_link_and_a_rewrite_clears_it() {
+        let _serial = lock_assoc();
         cleanup();
         let exe = std::env::current_exe().unwrap();
         let exts = vec!["jpg".to_string()];
@@ -1484,6 +1505,7 @@ mod tests {
     /// ⇒ 日志刷屏 + 每小时给资源管理器发一次关联刷新。
     #[test]
     fn audit_stops_at_legacy_for_ucpd_protected_exts() {
+        let _serial = lock_assoc();
         cleanup();
         let exe = std::env::current_exe().unwrap();
         let exts = vec!["pdf".to_string()];
@@ -1516,6 +1538,7 @@ mod tests {
     /// 但被抹掉后不会自己回来，所以自愈要能发现。
     #[test]
     fn caps_intact_detects_a_wiped_registration() {
+        let _serial = lock_assoc();
         cleanup();
         let exe = std::env::current_exe().unwrap();
         let exts = vec!["jpg".to_string()];

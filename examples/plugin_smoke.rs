@@ -125,7 +125,7 @@ fn editor_pixels(
 }
 
 fn one_edit(ext: Extension, px: rupix_lib::core::viewer::ForPlugin) -> Result<EditedInfo, String> {
-    extensions::start_editor(ext, px)?;
+    extensions::start_editor(ext, px, 0)?;
     let job = wait_job()?;
     match job.result {
         Ok(extensions::JobOutput::Edited {
@@ -274,6 +274,7 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     let a6 = extensions::start_editor(
         with_mode(&base, "invert"),
         editor_pixels(2829, 2829, (0, false), Vec::new()),
+        0,
     );
     let a6_ok = matches!(&a6, Err(e) if e.contains("8 MP"));
     record(
@@ -331,7 +332,7 @@ fn start_settings_wait(ext: Extension) -> Result<extensions::JobOutcome, String>
 }
 
 fn start_command_wait(ext: Extension) -> Result<extensions::JobOutcome, String> {
-    extensions::start_command(ext, None, None, None)?;
+    extensions::start_command(ext, None, None, None, 0)?;
     wait_job()
 }
 
@@ -580,7 +581,7 @@ fn run_sampled_probe(dir: &Path, image: &Path) -> Result<(), String> {
             natural: d.natural,
             orient: (0, false),
         };
-        extensions::start_command(ext.clone(), Some(image.to_path_buf()), None, Some(px))?;
+        extensions::start_command(ext.clone(), Some(image.to_path_buf()), None, Some(px), 0)?;
         let text = wait_result()?;
         let sampled = text.contains("抽样统计");
         let full = text.contains("全量，未抽稀");
@@ -846,7 +847,7 @@ fn main() -> Result<(), String> {
     // 不是"解得对不对"（那是解码侧的门禁）。声明了 `image.read` 的插件会看到请求里
     // 多出 `image{...}`；没声明的（如 echo）由 `pixels_to_send` 挡掉，行为与以前一致。
     let pixels = image.as_ref().map(|p| probe_pixels(p.clone()));
-    extensions::start_command(ext.clone(), image.clone(), None, pixels.clone())?;
+    extensions::start_command(ext.clone(), image.clone(), None, pixels.clone(), 0)?;
     println!("started: {name}");
     println!("result: {}", wait_result()?);
 
@@ -867,7 +868,7 @@ fn main() -> Result<(), String> {
             natural: d.natural,
             orient: (0, false),
         };
-        extensions::start_command(ext.clone(), Some(p.clone()), None, Some(real))?;
+        extensions::start_command(ext.clone(), Some(p.clone()), None, Some(real), 0)?;
         println!("[real-pixels] natural={:?} sent={w}x{h}", d.natural);
         println!("[real-report] {}", wait_result()?);
     }
@@ -903,7 +904,7 @@ fn main() -> Result<(), String> {
         shift,
         win,
     };
-    let msg = extensions::run_by_hotkey(&cfg, &ev, image.clone(), pixels)?;
+    let msg = extensions::run_by_hotkey(&cfg, &ev, image.clone(), pixels, 0)?;
     println!("hotkey: {msg}");
     println!("hotkey result: {}", wait_result()?);
     Ok(())

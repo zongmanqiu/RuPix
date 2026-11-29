@@ -1,7 +1,10 @@
 //! 宿主本体自更新的**编排层**：后台线程、下载、解压、进程外覆盖。
 //!
-//! 纯判据在 [`crate::core::update`]（离屏可测），这里只负责把活挪出 UI 线程并把结果
-//! 送回 `global_tick`。一次只允许一条任务在跑（`Slot::phase` 的任务位），不会叠线程。
+//! 纯判据在 [`crate::core::update`]（离屏可测），这里只负责把活挪出 UI 线程、并把结果
+//! 送回**应用级**轮询那一拍（`run()` 的 `App::on_interval`，零看图窗也照跑）。
+//! ★ 消费点不许挪回只跑活动窗的 `global_tick`：用户关到托盘时那一拍不跑，下载完成的
+//! 终态就没人接，直到下次开窗才突然重启（M08）。
+//! 一次只允许一条任务在跑（`Slot::phase` 的任务位），不会叠线程。
 //!
 //! ## 流程
 //!
@@ -9,7 +12,8 @@
 //! `Event::Available` 弹说明窗（`ui::update_window`）→ 用户点「更新」→
 //! `start_download` 后台下 ZIP → 按「文件名 + 版本号」两条判据验收 →
 //! 解压到 `<exe>/temp/update-stage/` → 写 `BAT_NAME` → `Event::Ready` →
-//! `launch` 起脚本、`ctx.quit_app()` 退出 → 脚本等进程消失后覆盖 4 个白名单文件并重启。
+//! `launch` 起脚本、投一条应用级退出（`windui::platform::post_quit`）→
+//! 脚本等进程消失后覆盖 4 个白名单文件并重启。
 //!
 //! ## 界面反馈（2026-11-08 对齐 CurSeen，别再改回 toast）
 //!
@@ -194,10 +198,12 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
         .map_err(|e| format!("起不来后台更新线程：{e}"))
 }
 
-/// 取走全部待处理事件（由 `global_tick` 每帧调）。
+/// 取走全部待处理事件（由应用级 interval 每帧调，见 [`crate::runtime::run`]）。
 ///
 /// ★ 这里**一个主窗口 toast 都不弹**：更新的一切反馈都写进关于页那 4 枚信号
 /// （状态行 / 进度 / 忙 / 下载中），与 CurSeen 同一条通道（用户 2026-11-08 点名）。
+/// ★ 调用方不必是看图窗：`ctx` 只用来开「更新说明」窗，退出走 `windui::platform::post_quit()`
+/// 这条应用级通道——用户关到托盘时那一扇窗已经不在了，事件仍要落地。
 pub fn poll(ctx: &mut EventCtx, config: &Rc<RefCell<Config>>, hub: &Hub) {
     // UI 只往 core 投一个空请求；地址一律从 Config（ini 的唯一正本）读，
     // 两个 update_index_* 键因此有真实的行为读者，不会变成第二份正本。
@@ -317,7 +323,9 @@ fn apply(ctx: &mut EventCtx, hub: &Hub, ev: Event) {
                     if let Some(up) = up {
                         up.status.set("更新脚本已启动，程序即将退出…".to_string());
                     }
-                    ctx.quit_app();
+                    // 退出是**进程级**动作，不借某一扇看图窗的 ctx（M08）：`EventCtx::quit_app`
+                    // 本就是这条自由函数的一层壳，直说它，收事件的那一拍换成谁都能用。
+                    windui::platform::post_quit();
                 }
                 Err(e) => {
                     log::warn!("启动更新脚本失败：{e}");
@@ -567,7 +575,7 @@ exit /b 1
     raw.replace('\n', "\r\n")
 }
 
-/// 起脚本。调用方随后立刻 `ctx.quit_app()`；脚本第一步就是等我们消失。
+/// 起脚本。调用方随后立刻投应用级退出（`windui::platform::post_quit`）；脚本第一步就是等我们消失。
 pub fn launch() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -656,5 +664,22 @@ mod tests {
         }
         assert!(!s.contains("robocopy"), "不许整目录同步");
         assert!(!s.contains("/e"), "不许 robocopy 的 /e 语义");
+    }
+
+    /// M08 的另一半：终态的「起脚本 + 退出」不许借某一扇看图窗的 `EventCtx`。
+    /// 收事件的那一拍现在归应用级消息宿主，退出是**进程**的事——写成自由函数，
+    /// 将来谁换调用点（托盘 / 别处的 interval）也不会把退出重新拴回某扇窗上。
+    #[test]
+    fn ready_terminal_exits_through_the_app_level_channel() {
+        let src = include_str!("update.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("ctx.quit_app()"),
+            "退出仍挂在窗口 ctx 上：零看图窗时这条路不存在"
+        );
+        assert!(
+            prod.contains("windui::platform::post_quit()"),
+            "Ready 终态没走应用级退出通道"
+        );
     }
 }

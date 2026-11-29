@@ -14,7 +14,8 @@ docstring 里的关键认知（CurSeen 原文，值得每次重读）：
 组名 → 明确的模块命名空间（libtest 仍按大小写敏感子串过滤）。
 每个过滤串在执行前用相同目标/过滤条件 --list，零测试或列举失败即失败。
 all 不组合分组，而是不带 --lib/过滤串完整运行一次，避免漏集成与重复测试。
-TEMP/TMP 使用工作区 .temp；RUSTUP_TOOLCHAIN 保留调用方设置，无设置时兜底。
+TEMP/TMP 使用工作区 .temp；RUSTUP_TOOLCHAIN 与 RUSTFLAGS 保留调用方设置，无设置时兜底
+（RUSTFLAGS 这条是 K216：漏了它会把依赖 rlib 缓存洗成无 remap 形态，增量构建救不回来）。
 """
 import os
 import subprocess
@@ -56,6 +57,17 @@ def run_one(name: str, pat) -> bool:
     # 积过 369 个目录）。这里继续把 TEMP/TMP 指过来是给 link.exe 一类的中间文件用的——
     # 它必须是**不带 `..` 的绝对路径**，否则 `link.exe` 按自己的 CWD 再解一次会 LNK1104。
     env["TEMP"] = env["TMP"] = str(MAIN.parent / ".temp")
+    # K216：本脚本自己起 cargo，就必须注入与 `build\_common.bat` 同一串 RUSTFLAGS。
+    # 裸跑时 cargo 回落到 `.cargo/config.toml`（只有 `+crt-static`、没有两条 remap），
+    # 于是依赖 crate 的 rlib 被重编成无 remap 形态；事后改用正规 bat 增量构建也洗不干净，
+    # 唯一可靠修法是 `cargo clean` 全量重建。三个 flag 一个都不能少（见 K177：RUSTFLAGS
+    # 一旦定义就整条覆盖 config.toml，只写 remap 会把 +crt-static 静默丢掉）。
+    env.setdefault(
+        "RUSTFLAGS",
+        "-C target-feature=+crt-static"
+        f" --remap-path-prefix={MAIN.parent}=."
+        f" --remap-path-prefix={os.environ.get('USERPROFILE', '')}=~",
+    )
     command = ["cargo", "test", "--release"]
     if pat is not None:
         command += ["--lib", pat]
@@ -121,6 +133,19 @@ def selftest() -> int:
                                "--", "--test-threads=1"]
                         commands.extend([cmd + ["--list"], cmd])
                     self.assertEqual([c.args[0] for c in calls], commands)
+
+        def test_rustflags_are_injected(self):
+            """K216：本脚本起的每条 cargo 都要带齐三个 flag（少一条就把 rlib 缓存洗脏）。"""
+            code, calls = self.invoke("ui", [
+                subprocess.CompletedProcess([], 0, "case: test\n"),
+                subprocess.CompletedProcess([], 0),
+            ])
+            self.assertEqual(code, 0)
+            self.assertTrue(calls, "没有捕获到 cargo 调用")
+            for c in calls:
+                rf = c.kwargs["env"]["RUSTFLAGS"]
+                self.assertIn("-C target-feature=+crt-static", rf)
+                self.assertEqual(rf.count("--remap-path-prefix="), 2, rf)
 
         def test_empty_list_fails_without_execution(self):
             for listing in ["", "0 tests, 0 benchmarks\n", "case: benchmark\n"]:

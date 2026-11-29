@@ -161,6 +161,49 @@ impl Viewer {
         self.gallery.as_ref().and_then(|g| g.current()).cloned()
     }
 
+    /// UI 自测通道的**状态快照**（m353 / E01 阶段②）。
+    ///
+    /// 契约在 `core::ui_probe::UiState`，这里只做「从 Viewer 的真实字段拷值」——
+    /// 契约与实现分家：内部字段改名不影响 JSON 形状，改的是这一处采集。
+    /// 单页取 `fit/zoom/pan`；带模式取 `Band` 的 axis/zoom/scroll/cross_off/cur/count。
+    pub fn ui_state_snapshot(&self) -> crate::core::ui_probe::UiState {
+        use crate::core::ui_probe::{Axis, BandState, Mode, UiState, ViewState};
+        let path = self
+            .current_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let view = ViewState {
+            fit: self.is_fit(),
+            zoom: self.zoom,
+            pan_x: self.pan.0,
+            pan_y: self.pan.1,
+        };
+        let (mode, band) = match self.band.as_ref() {
+            None => (Mode::Single, None),
+            Some(b) => (
+                Mode::Band,
+                Some(BandState {
+                    axis: match b.axis {
+                        crate::core::reading::continuous::Axis::Vertical => Axis::Vertical,
+                        crate::core::reading::continuous::Axis::Horizontal => Axis::Horizontal,
+                    },
+                    zoom: b.zoom,
+                    scroll: b.scroll,
+                    cross_off: b.cross_off,
+                    cur: b.cur,
+                    count: b.items.len(),
+                }),
+            ),
+        };
+        UiState {
+            mode,
+            path,
+            frame: self.loaded.as_ref().map_or(0, |l| l.anim.index),
+            view,
+            band,
+        }
+    }
+
     /// 取相对当前位置 `delta` 的清单路径（循环，0 起算内部下标）。
     /// 单张返回 `None`——主辅视图没有"下一张"可配。
     pub fn peek_path(&self, delta: isize) -> Option<PathBuf> {

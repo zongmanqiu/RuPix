@@ -34,7 +34,7 @@ fn main() {
     // 打印只发生在 bin 真入口：lib 里的 `headless` 是纯函数，卫生门禁不许它带打印宏。
     if args.headless_flag && args.headless.is_none() {
         let (code, line) = rupix_lib::headless::arg_error(
-            "用法：rupix.exe --list|--metadata|--thumbnail|--render <路径>；或 --list-formats（无路径）",
+            "用法：rupix.exe --list|--metadata|--thumbnail|--render <路径>；或 --list-formats / --ui-state（无路径）/ --ui-input <事件 JSON>",
         );
         println!("{line}");
         std::process::exit(code);

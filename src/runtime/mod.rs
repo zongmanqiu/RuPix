@@ -709,6 +709,12 @@ impl WinRt {
         self.shared.active.get() == self.id
     }
 
+    /// 本窗的插件结果路由身份（与 canvas 的 `origin_id` 同一口径：`viewer` 的 `Rc` 地址）。
+    /// 跨窗必不同、窗活着就不变，只作比较不解引用。
+    fn origin_id(&self) -> usize {
+        Rc::as_ptr(&self.viewer) as usize
+    }
+
     /// 16ms 主循环：先全局段（只在活动窗口跑），再窗口段。
     fn tick(self: &Rc<Self>, ctx: &mut EventCtx) {
         // m349 停顿取证：相邻两拍的真实间隔。泵/present/定时器停摆会在这里现形——
@@ -750,12 +756,21 @@ impl WinRt {
         let config = shared.config.clone();
         let hub = shared.hub.clone();
 
-        // 宿主更新：后台线程只投递结果，弹窗 / 退出统一在活动窗口这一拍处理。
-        crate::runtime::update::poll(ctx, &config, &hub);
-        // 安装轮询（下载/卸载进度）：250 ms 一次，提示落在活动窗口上。
-        if shared.last_install_poll.get().elapsed() >= Duration::from_millis(250) {
-            shared.last_install_poll.set(Instant::now());
-            crate::ui::settings::poll_installs(ctx, &config, &hub);
+        // 宿主更新**不在这里**收：`global_tick` 只在活动看图窗跑，关到托盘（零窗口）后
+        // 下载完成的终态就没人接。消费点在 `run()` 的应用级 interval 上，见 M08。
+        // 安装收尾的话（E29）：轮询本身已在应用级那一拍跑（零看图窗也要收尾），提示仍
+        // 落在**用户正看着的这扇窗**上。一扇都没有时这些话由应用级那一拍整批丢掉。
+        let notices = crate::ui::settings::take_notices();
+        let had = !notices.is_empty();
+        for (text, err) in notices {
+            if err {
+                ctx.toast_err(text);
+            } else {
+                ctx.toast(text);
+            }
+        }
+        if had {
+            ctx.mark_dirty();
         }
         // 关联自愈（m314 建、m315 改为 opt-in）：**只有 `assoc_heal` 打开才跑**。
         // 勾后缀 ≠ 授权我们反复动注册表——自愈分不清"别的程序抢走了默认"和"用户自己
@@ -844,9 +859,13 @@ impl WinRt {
                 let path = current_plugin_path.clone();
                 // 与右键菜单同一条路：能力分流 / 8MP 闸 / 抽样判据全在 `start_command`
                 // 内部（`pixels_to_send` 是唯一正本），UI 不另抄。
-                if let Err(e) =
-                    crate::extensions::run::start_command(ext.clone(), path, None, pixels.clone())
-                {
+                if let Err(e) = crate::extensions::run::start_command(
+                    ext.clone(),
+                    path,
+                    None,
+                    pixels.clone(),
+                    self.origin_id(),
+                ) {
                     log::warn!("[plugin-panel] id={key} verdict=restart-failed：{e}");
                     self.chrome.info.remove_plugin_card(&key);
                 } else {
@@ -856,17 +875,20 @@ impl WinRt {
                 }
             }
         }
-        for job in crate::extensions::poll() {
+        for job in crate::extensions::poll_for(self.origin_id()) {
             match job.result {
                 Ok(crate::extensions::run::JobOutput::Text {
                     text,
                     outputs,
+                    output_error,
                     copied,
                     open_url,
                     open_image,
                 }) => {
                     let mut shown_in_panel = false;
-                    let had_outputs = !outputs.is_empty();
+                    // M57：解码已在插件回包线程做完，这里只剩搬运与展示——`output_error`
+                    // 带回来的就是以前那一步会失败的原因，卡片构造本身不再可能失败。
+                    let had_outputs = !outputs.is_empty() || output_error.is_some();
                     if had_outputs {
                         let same_image = job.target.as_deref() == current_plugin_path.as_deref();
                         if !same_image {
@@ -884,60 +906,51 @@ impl WinRt {
                                 );
                                 ctx.toast_err("插件输出对应图片已切换，结果未显示");
                             }
+                        } else if let Some(bad) = output_error {
+                            log::warn!("[plugin-panel] id={} verdict=bad-output：{bad}", job.id);
+                            ctx.toast_err(format!("插件输出无法显示：{bad}"));
+                            crate::ui::plugin_result::show(
+                                ctx,
+                                &job.id,
+                                &job.plugin,
+                                &text,
+                                copied,
+                            );
                         } else {
-                            match crate::ui::info_panel::plugin_output::card_from_outputs(
+                            let card = crate::ui::info_panel::plugin_output::card_from_outputs(
                                 &job.id,
                                 &job.plugin,
                                 outputs,
-                            ) {
-                                Ok(card) => {
-                                    if !crate::ui::chrome::borderless() {
-                                        if !self.chrome.info.open.get() {
-                                            self.chrome.info.set_open(true);
-                                            self.chrome.info.persist(&config);
-                                        }
-                                        if self.chrome.info.panel_visible() {
-                                            self.chrome.info.push_plugin_card(card.clone());
-                                            ctx.mark_layout_dirty();
-                                            ctx.mark_dirty();
-                                            if copied {
-                                                ctx.toast_ok("已复制到剪贴板");
-                                            }
-                                            shown_in_panel = true;
-                                        }
-                                    }
-                                    if !shown_in_panel {
-                                        let fallback =
-                                            crate::ui::info_panel::plugin_output::summary_text(
-                                                &card,
-                                            );
-                                        crate::ui::plugin_result::show(
-                                            ctx,
-                                            &job.id,
-                                            &job.plugin,
-                                            if fallback.is_empty() {
-                                                &text
-                                            } else {
-                                                &fallback
-                                            },
-                                            copied,
-                                        );
-                                    }
+                            );
+                            if !crate::ui::chrome::borderless() {
+                                if !self.chrome.info.open.get() {
+                                    self.chrome.info.set_open(true);
+                                    self.chrome.info.persist(&config);
                                 }
-                                Err(e) => {
-                                    log::warn!(
-                                        "[plugin-panel] id={} verdict=bad-output：{e}",
-                                        job.id
-                                    );
-                                    ctx.toast_err(format!("插件输出无法显示：{e}"));
-                                    crate::ui::plugin_result::show(
-                                        ctx,
-                                        &job.id,
-                                        &job.plugin,
-                                        &text,
-                                        copied,
-                                    );
+                                if self.chrome.info.panel_visible() {
+                                    self.chrome.info.push_plugin_card(card.clone());
+                                    ctx.mark_layout_dirty();
+                                    ctx.mark_dirty();
+                                    if copied {
+                                        ctx.toast_ok("已复制到剪贴板");
+                                    }
+                                    shown_in_panel = true;
                                 }
+                            }
+                            if !shown_in_panel {
+                                let fallback =
+                                    crate::ui::info_panel::plugin_output::summary_text(&card);
+                                crate::ui::plugin_result::show(
+                                    ctx,
+                                    &job.id,
+                                    &job.plugin,
+                                    if fallback.is_empty() {
+                                        &text
+                                    } else {
+                                        &fallback
+                                    },
+                                    copied,
+                                );
                             }
                         }
                     }
@@ -1665,6 +1678,99 @@ impl WinRt {
     }
 }
 
+/// UI 自测通道的一帧请求 → 一帧响应（m353 / E01 阶段②）。
+///
+/// 认 `cmd:"ui-state"`（读状态）与 `cmd:"ui-input"`（白名单事件注入）；零窗口回 `code=3`，未知动词回
+/// `code=2`。状态采集走 [`Viewer::ui_state_snapshot`]，契约在 `core::ui_probe`。
+/// 这个函数在 UI 线程的 POLL tick 里跑，不碰管道 I/O——那些在后台线程。
+fn handle_ui_probe(body: &[u8], shared: &Shared) -> Vec<u8> {
+    use crate::headless;
+    let src = String::from_utf8_lossy(body);
+    let req = match crate::core::json::parse(&src) {
+        Ok(v) => v,
+        Err(_) => {
+            return headless::format_response_named(
+                None,
+                headless::EXIT_ARG,
+                ",\"error\":\"请求不是合法 JSON\"",
+            )
+            .into_bytes();
+        }
+    };
+    let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+    match cmd {
+        "ui-state" => {
+            // 只作用于活动看图窗；零窗口不自建窗，明确回失败。
+            let Some(w) = shared.newest() else {
+                return headless::format_response_named(
+                    Some("ui-state"),
+                    headless::EXIT_FAIL,
+                    ",\"error\":\"没有活动看图窗\"",
+                )
+                .into_bytes();
+            };
+            let state = w.viewer.borrow().ui_state_snapshot();
+            headless::format_response_named(
+                Some("ui-state"),
+                headless::EXIT_OK,
+                &state.fields_json(),
+            )
+            .into_bytes()
+        }
+        "ui-input" => {
+            // 白名单校验在 core::ui_probe——非法事件（键码/文本/多塞字段）一律 code=2，
+            // 绝不把任意输入合成到 UI 线程。
+            let Some(ev) = req
+                .get("event")
+                .and_then(crate::core::ui_probe::parse_event)
+            else {
+                return headless::format_response_named(
+                    Some("ui-input"),
+                    headless::EXIT_ARG,
+                    ",\"error\":\"事件不在白名单或字段非法\"",
+                )
+                .into_bytes();
+            };
+            let Some(w) = shared.newest() else {
+                return headless::format_response_named(
+                    Some("ui-input"),
+                    headless::EXIT_FAIL,
+                    ",\"error\":\"没有活动看图窗\"",
+                )
+                .into_bytes();
+            };
+            let hwnd = w.wake_hwnd.load(Ordering::Relaxed);
+            if let Err(e) = crate::platform::ui_probe::post_event(hwnd, &ev) {
+                return headless::format_response_named(
+                    Some("ui-input"),
+                    headless::EXIT_FAIL,
+                    &format!(",\"error\":{}", headless::quote(&e)),
+                )
+                .into_bytes();
+            }
+            let kind = match ev {
+                crate::core::ui_probe::UiEvent::Wheel { .. } => "wheel",
+                crate::core::ui_probe::UiEvent::PointerDown { .. } => "pointer_down",
+                crate::core::ui_probe::UiEvent::PointerUp { .. } => "pointer_up",
+                crate::core::ui_probe::UiEvent::PointerMove { .. } => "pointer_move",
+            };
+            headless::format_response_named(
+                Some("ui-input"),
+                headless::EXIT_OK,
+                &format!(",\"injected\":{}", headless::quote(kind)),
+            )
+            .into_bytes()
+        }
+        // 未知动词一律回参数错，绝不静默成功。
+        _ => headless::format_response_named(
+            Some(cmd),
+            headless::EXIT_ARG,
+            ",\"error\":\"未知动词\"",
+        )
+        .into_bytes(),
+    }
+}
+
 pub fn run(initial: Option<PathBuf>) {
     // 图标字形：把系统自带的 Segoe MDL2 Assets 注册为私有区（PUA）回退字体。
     // 注册后所有文本里的 PUA 码位（如设置→解码器页搜索框的 E721 放大镜）自动落到
@@ -1734,6 +1840,20 @@ pub fn run(initial: Option<PathBuf>) {
         last_assoc_check: Cell::new(None),
     });
 
+    // UI 自测通道（m353 / E01）：ui_probe=1 才起本地命名管道；默认关 = 一个可注入端点都不建。
+    // 失败只 warn——自测通道起不来不影响看图主业。
+    let ui_probe = if config.borrow().ui_probe {
+        match crate::platform::ui_probe::UiProbe::start() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::warn!("[ui-probe] 自测通道启动失败: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // ★ 常驻模式（`run_resident`）：不建主窗。界面全部由 `Window` 建出，
     //   托盘挂在应用级消息宿主上——这正是"一个进程、一个托盘、N 个窗口"的形状。
     //
@@ -1801,15 +1921,19 @@ pub fn run(initial: Option<PathBuf>) {
         let _ = second_tx.send(argv);
     });
 
-    // 应用级轮询（常驻模式下挂在应用级消息宿主上，零窗口也照跑）：
-    // 这里只做**不需要窗口 `ctx`** 的事——配置落盘、设置同步、托盘显隐、
-    // 零窗口时的退出裁决。要弹提示的那部分在活动窗口的 `global_tick` 里。
+    // 应用级轮询（常驻模式下挂在应用级消息宿主上，零窗口也照跑）：这里做**不属于某一扇
+    // 看图窗**的事——配置落盘、设置同步、托盘显隐、宿主更新的终态、零窗口时的退出裁决。
+    // 这里的 `ctx` 是消息宿主自己的：它能开窗（框架把 `open_window` 落在应用级设施上），
+    // 所以"更新说明窗"不依赖任何看图窗还开着。要往用户正看着的那一扇弹提示的全局任务
+    // （安装进度、插件回执、异常退出提示）仍在活动窗口的 `global_tick` 里。
     app = app.on_interval(POLL, {
         let shared = shared.clone();
         let config = config.clone();
         let hub = hub.clone();
         let tray_handle = tray_handle.clone();
-        move |_ctx| {
+        // UI 自测通道（m353）：服务端句柄随闭包活到 app 结束，Drop 时停后台线程。
+        let ui_probe = ui_probe;
+        move |ctx| {
             let alive = shared.prune();
             if alive == 0 {
                 shared.active.set(0);
@@ -1830,10 +1954,32 @@ pub fn run(initial: Option<PathBuf>) {
             crate::core::config::poll_save(&config.borrow());
             // 主题令牌（零窗口时也要跟上，下一次开窗才是对的配色）。
             let _ = apply_theme(&config.borrow());
+            // 宿主更新（M08）：后台线程只投递结果，收事件与落地（弹说明窗 / 起脚本 /
+            // 退出）都在这一拍。排在配置同步之后——「检查更新」的两个地址是从 ini 读的，
+            // 要用刚同步完的那份；排在空进程兜底之前——Ready 自己会投退出，不必等下一拍。
+            crate::runtime::update::poll(ctx, &config, &hub);
+            // 安装轮询（E29）：解码器/插件下载的**收尾**必须在一扇看图窗都没有时也能做完
+            // （启用、重扫、写配置），所以它属于这一拍；至于"说一句"，排队给活动看图窗，
+            // 零窗时当场丢弃并留一行取证——用户口径：没有看图窗就不弹提示。
+            if shared.last_install_poll.get().elapsed() >= Duration::from_millis(250) {
+                shared.last_install_poll.set(Instant::now());
+                crate::ui::settings::poll_installs(&config, &hub);
+            }
+            if alive == 0 {
+                crate::ui::settings::clear_notices();
+            }
             // 空进程兜底：`close_to_tray` 关着却又一个窗口都没有 —— 没窗口就没入口，
             // 留着就是任务管理器里一枚点不动的进程。直接结束（与托盘「退出」同义）。
             if alive == 0 && !config.borrow().close_to_tray {
                 windui::platform::post_quit();
+            }
+            // UI 自测通道（m353）：drain 后台线程收到的请求，采集状态后回写。
+            // 放在 tick 末尾，且只在打开开关时——默认路径零开销。
+            if let Some(probe) = ui_probe.as_ref() {
+                while let Some(req) = probe.try_recv() {
+                    let resp = handle_ui_probe(&req.body, &shared);
+                    req.reply(resp);
+                }
             }
         }
     });
@@ -2108,6 +2254,63 @@ mod tests {
         assert!(
             !prod.contains("\"goto-companion\""),
             "辅图跳转不归主图 tick 管（辅图可能被钉住）"
+        );
+    }
+
+    /// 形状钉子的公共量具：取生产区（`#[cfg(test)]` 之前）里 `from`→`to` 之间那段。
+    /// 锚点一律用符号名——行号不参与判定（注释挪一行就让行号失效，且没有门禁读行号）。
+    fn prod_span(from: &str, to: &str) -> String {
+        let src = include_str!("mod.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        let s = prod
+            .find(from)
+            .unwrap_or_else(|| panic!("找不到锚点 {from}"));
+        let e = prod.find(to).unwrap_or_else(|| panic!("找不到锚点 {to}"));
+        assert!(s < e, "锚点顺序倒了：{from} → {to}");
+        prod[s..e].to_string()
+    }
+
+    /// M08：更新事件的消费点必须在**应用级** interval 上，不能在只跑活动看图窗的
+    /// `global_tick` 里。挂在 `global_tick` 上的形状是：用户点完「检查更新」把窗关到
+    /// 托盘 → 零窗口 → 那一拍不跑 → 下载完成的终态没人收，直到下次开窗才突然重启；
+    /// 而投请求的设置/关于窗此刻是开着的，缺的只是收事件的人。
+    #[test]
+    fn update_events_are_consumed_by_the_app_level_tick() {
+        assert!(
+            prod_span("app = app.on_interval(POLL", "app = app.start_window(")
+                .contains("update::poll(ctx,"),
+            "更新事件必须在应用级 interval 里收（零窗口时那一拍也照跑）"
+        );
+        // 只查一处会放过"两边都收"：那条会把同一条终态应用两遍（说明窗开两次、
+        // Ready 起两遍脚本），所以另一侧必须断言**没有**。
+        assert!(
+            !prod_span("fn global_tick", "fn nav_step").contains("update::poll("),
+            "global_tick 只在活动看图窗跑，消费点留在里面就是 M08 本体"
+        );
+    }
+
+    /// E29：安装的**收尾**归应用级那一拍（零看图窗也要把启用/重扫/落盘做完），
+    /// **提示**归活动看图窗（框架只在窗口路径落地 toast，宿主 ctx 上弹了等于没弹）。
+    /// 两处放错都是静默故障：前者＝关到托盘后 DLL 下完不启用；后者＝用户什么也看不到。
+    #[test]
+    fn install_finalization_is_app_level_while_toasts_stay_on_the_window() {
+        let app = prod_span("app = app.on_interval(POLL", "app = app.start_window(");
+        assert!(
+            app.contains("settings::poll_installs(&config, &hub)"),
+            "安装收尾没挂在应用级那一拍"
+        );
+        assert!(
+            app.contains("clear_notices()"),
+            "零看图窗时没人丢弃排队的话（用户口径：零窗不弹提示）"
+        );
+        let window = prod_span("fn global_tick", "fn nav_step");
+        assert!(
+            window.contains("take_notices()"),
+            "提示没在活动看图窗里弹出"
+        );
+        assert!(
+            !window.contains("poll_installs("),
+            "收尾又搬回只跑活动窗的那一拍＝M08 同族缺陷回归"
         );
     }
 

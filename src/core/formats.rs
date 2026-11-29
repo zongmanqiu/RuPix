@@ -193,14 +193,27 @@ pub(crate) mod test_override {
     /// (矢量后缀, 可按区域重渲的后缀)
     pub(crate) type Pair = (HashSet<String>, HashSet<String>);
 
+    /// 覆盖值本身。读它不需要独占（`current()` 只做一次 clone）。
     static SLOT: Mutex<Option<Pair>> = Mutex::new(None);
+    /// 独占权：**同一时刻只允许一个用例覆盖清单**（E28）。
+    ///
+    /// 为什么必须有它：`SLOT` 是进程级的，而 save/restore 只在自己的线程里成立——
+    /// 默认并行 `cargo test` 下两个用例各自 `set`，先结束的那个把槽还原成**它自己看到的
+    /// 旧值**，另一个还在跑的断言就忽然读到 `None`（实测 `target_vector_rerender_*` 翻红）。
+    /// 这把锁由 `Guard` 持有到用例结束，于是"覆盖期"互斥；`current()` 走 `SLOT` 不受影响。
+    static EXCLUSIVE: Mutex<()> = Mutex::new(());
 
-    /// 还原守卫：析构时把槽还原成设置前的值（嵌套设置也安全）。
-    pub(crate) struct Guard(Option<Pair>);
+    /// 还原守卫：析构时先把槽还原、再交还独占权。
+    /// ★ 字段顺序就是析构顺序——`prev` 必须先于 `_exclusive` 落地，否则还原会发生在
+    ///   别人已经拿到独占权之后。
+    pub(crate) struct Guard {
+        prev: Option<Pair>,
+        _exclusive: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+            *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = self.prev.take();
         }
     }
 
@@ -208,12 +221,26 @@ pub(crate) mod test_override {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    /// 设置两份清单；返回守卫，**必须**让它活到用例结束（否则还原提前发生）。
+    /// 设置两份清单；返回守卫，**必须**让它活到用例结束（否则还原与交还独占都提前）。
+    ///
+    /// ★ 不支持嵌套：同一个用例里调两次 `set` 会在第二把锁上自我死锁（std Mutex 不可
+    ///   重入）。全仓 10 个调用点目前都是"一用例一次"（本轮逐个核过）——真要嵌套就
+    ///   把 `EXCLUSIVE` 换成计数记录，别只放宽这条注释。
     pub(crate) fn set(vector: &[&str], region: &[&str]) -> Guard {
-        let prev = SLOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let exclusive = EXCLUSIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pair = (set_of(vector), set_of(region));
-        *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
-        Guard(prev)
+        let prev = {
+            let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = slot.clone();
+            *slot = Some(pair);
+            prev
+        };
+        Guard {
+            prev,
+            _exclusive: exclusive,
+        }
     }
 
     /// 当前覆盖值（没设置则 `None`）。

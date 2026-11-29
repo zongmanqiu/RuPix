@@ -7,6 +7,24 @@ use super::output::*;
 use super::select::*;
 use super::*;
 
+/// 进程级全局态的测试串行化（m353 / E02，审计遗留 M18）。
+///
+/// 本模块有几个用例会改**进程级**状态：`RUPIX_DECODERS_DIR` 环境变量
+/// （`AuditCatalogDir`）、`set_safe_mode`、`set_disabled`、`set_preferred`。
+/// 默认 `cargo test` 并行跑时它们会互相污染：A 设好目录，B 覆盖成自己的，
+/// A 的断言读到的却是 B 的值。用一把进程内互斥锁把所有写者串起来，
+/// 目标是不带 `--test-threads=1` 也稳定。
+///
+/// 锁中毒（某用例 panic）时用 `into_inner` 继续——否则一个失败会连带把后面
+/// 所有用例打成失败，掩盖真正的第一现场。
+static GLOBAL_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_global_state() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// m336：残留 `<dll>.loading` 必须在 `LoadLibrary` **之前**丢弃，坏 DLL 不能再碰。
 #[test]
 fn stale_load_marker_skips_before_touching_the_dll() {
@@ -89,6 +107,7 @@ fn panic_code_says_isolated() {
 /// `list_decoders` 也不得加载任何 DLL（DllMain 也不跑）。
 #[test]
 fn safe_mode_disables_decoders() {
+    let _g = lock_global_state();
     assert!(!safe_mode());
     set_safe_mode(true);
     let mut h = Host::new();
@@ -264,6 +283,7 @@ fn render_alloc_follows_the_icc_contract() {
 /// 被用户关闭的 id 不得被 `candidate_for_ext` 选中。
 #[test]
 fn disabled_ids_are_skipped() {
+    let _g = lock_global_state();
     set_disabled(vec!["qoi".to_string()]);
     assert!(is_disabled("qoi"));
     assert!(!is_disabled("jxl"));
@@ -274,6 +294,7 @@ fn disabled_ids_are_skipped() {
 /// 用户显式首选（`decoders_preferred`）的全局表：灌入/查询/清空往返。
 #[test]
 fn set_preferred_round_trips() {
+    let _g = lock_global_state();
     let mut m = BTreeMap::new();
     m.insert("jpg".to_string(), "jpeg".to_string());
     set_preferred(m);
@@ -768,6 +789,7 @@ unsafe extern "C" fn audit_render(
 
 #[test]
 fn audit_refresh_selects_self_reported_newest_even_if_old_file_remains() {
+    let _g = lock_global_state();
     let dir = AuditCatalogDir::new("versions");
     let mut host = Host::new();
     // 文件名刻意撒谎；同 id 的身份与版本以自述为准，0.10 必须大于 0.9。
@@ -787,6 +809,7 @@ fn audit_refresh_selects_self_reported_newest_even_if_old_file_remains() {
 
 #[test]
 fn audit_refresh_legacy_versions_use_filename_and_equal_versions_are_stable() {
+    let _g = lock_global_state();
     let dir = AuditCatalogDir::new("legacy-versions");
     let mut host = Host::new();
     dir.cache(&mut host, "a_0.9.0.dll", "audit-legacy", "");
@@ -806,6 +829,7 @@ fn audit_refresh_legacy_versions_use_filename_and_equal_versions_are_stable() {
 
 #[test]
 fn audit_refresh_deactivates_missing_paths_but_keeps_them_loaded() {
+    let _g = lock_global_state();
     let dir = AuditCatalogDir::new("removed");
     let mut host = Host::new();
     let gone = dir.cache(&mut host, "a.dll", "audit-gone", "1.0");
@@ -839,6 +863,7 @@ fn audit_refresh_deactivates_missing_paths_but_keeps_them_loaded() {
 
 #[test]
 fn audit_refresh_broken_upgrade_keeps_old_and_failure_blacklist_state() {
+    let _g = lock_global_state();
     let dir = AuditCatalogDir::new("broken");
     let mut host = Host::new();
     let old = dir.cache(&mut host, "audit_0.9.0.dll", "audit-fallback", "0.9.0");

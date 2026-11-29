@@ -182,11 +182,23 @@ fn raster(cell: &'static Mutex<Option<(u32, Rgba)>>, svg: &[u8], size: u32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 光标状态的串行化（E28）：本模块的用例都在动同一份进程级状态——
+    /// `GRAB_PX`/`GRABBING_PX` 边长缓存、`LAST` 状态位、`platform::cursor` 的
+    /// 句柄表与 windui 的覆盖位。默认并行下 A 的 `clear_px()` 会把 B 刚装好的
+    /// 开手删掉（实测 `重造后开手应还在` 随机翻红）。与 `decoders::tests` 同形收住。
+    static CURSOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_cursor_state() -> std::sync::MutexGuard<'static, ()> {
+        CURSOR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// 四缘缩放带要走 `release`：只撤覆盖、不设箭头，否则框架那枚缩放光标会被顶掉。
     /// 负向臂：`apply(None)` 仍要主动收成箭头（客户区里不能留着上一帧的手）。
     #[test]
     fn release_only_clears_the_override() {
+        let _serial = lock_cursor_state();
         apply(Some(false));
         assert!(
             windui::platform::cursor_override().is_some(),
@@ -230,6 +242,7 @@ mod tests {
     /// 顺带盖住"两枚用了同一个缓存槽"这种会让抓手永远出不来（或反之）的错。
     #[test]
     fn apply_installs_both_hands() {
+        let _serial = lock_cursor_state();
         apply(Some(false));
         apply(Some(true));
         let grab = crate::platform::cursor::use_hand(false);
@@ -246,6 +259,7 @@ mod tests {
     /// 撤得不干净的后果相反——指针离开图区还赖在手上。
     #[test]
     fn hands_are_registered_as_cursor_override() {
+        let _serial = lock_cursor_state();
         apply(Some(true));
         assert_eq!(
             windui::platform::cursor_override(),
@@ -272,6 +286,7 @@ mod tests {
     /// （屏幕上看不出来，但每次都白建两枚图标）。
     #[test]
     fn dpi_refresh_is_a_noop_when_the_size_matches() {
+        let _serial = lock_cursor_state();
         apply(Some(true));
         let before = crate::platform::cursor::handle_of(true);
         refresh_for_dpi();
@@ -288,6 +303,7 @@ mod tests {
     /// 这条盖住的是"用 `OnceLock` 就再也换不掉"——那时光标跨屏后会一直用旧块头。
     #[test]
     fn dpi_refresh_rebuilds_and_restores_the_hand() {
+        let _serial = lock_cursor_state();
         apply(Some(false));
         let old = crate::platform::cursor::handle_of(false).expect("开手应已装好");
         // 假装 DPI 变了：把缓存里的边长改掉，`refresh_for_dpi` 才会认为需要重造。

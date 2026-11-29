@@ -196,7 +196,6 @@ impl PluginUi {
 }
 
 pub(super) fn plugin_install_done(
-    ctx: &mut EventCtx,
     config: &Rc<RefCell<Config>>,
     ui: Option<PluginUi>,
     out: extensions::install::Outcome,
@@ -218,17 +217,16 @@ pub(super) fn plugin_install_done(
                 ui.reload(config);
             }
             log::info!("已安装插件「{}」", out.name);
-            ctx.toast(format!("已安装插件：{}", out.name));
+            super::push_notice(format!("已安装插件：{}", out.name), false);
         }
         Err(msg) => {
             log::warn!("插件下载失败（{}）：{msg}", out.id);
             if let Some(ui) = ui {
                 ui.set_state("下载失败".to_string());
             }
-            ctx.toast_err("下载失败".to_string());
+            super::push_notice("下载失败".to_string(), true);
         }
     }
-    ctx.mark_dirty();
 }
 
 fn mark_installed(list: &mut [AvailablePlugin], installed: &[Extension]) {
@@ -286,7 +284,16 @@ fn installed_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
     };
     let rows = Element::host_signal(ui.installed_view, {
         let config = config.clone();
-        move |ext: Extension| installed_row(ext, config.clone(), ui)
+        move |ext: Extension| {
+            // m363 / E14：登记动态行到全局搜索索引（已安装插件名）。
+            super::search_index::register_dynamic(
+                ext.manifest.name.clone(),
+                TAB_EXTENSIONS,
+                "plugins.installed",
+                1,
+            );
+            installed_row(ext, config.clone(), ui)
+        }
     });
 
     Element::col()
@@ -368,7 +375,16 @@ fn available_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
         }
     };
     let rows = Element::host_signal(ui.available_view, {
-        move |entry: AvailablePlugin| available_row(entry, ui)
+        move |entry: AvailablePlugin| {
+            // m363 / E14：登记动态行到全局搜索索引（可下载插件名）。
+            super::search_index::register_dynamic(
+                entry.name.clone(),
+                TAB_EXTENSIONS,
+                "plugins.available",
+                1,
+            );
+            available_row(entry, ui)
+        }
     });
 
     Element::col()

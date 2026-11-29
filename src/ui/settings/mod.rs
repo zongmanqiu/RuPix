@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windui::core::EventCtx;
@@ -34,6 +35,10 @@ mod extensions_tab;
 mod exts;
 mod options;
 mod rows;
+/// 设置全局搜索的索引注册表（m363）：静态行一处集中登记 + 动态行登记 API。
+mod search_index;
+/// 设置全局搜索的浮层 UI（m363）：Ctrl+K 打开、↑↓/Enter/Esc、跳转落点。
+mod search_ui;
 pub mod shortcuts;
 
 // 各页与行版式的名字在这里**再发布一次**：子模块之间不许互相引用（那会织出一张网），
@@ -975,6 +980,16 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
     let (capturing, texts) = shortcuts_ui();
     capturing.set(None);
     sync_hotkey_texts(&config.borrow(), None, &texts);
+    // m363：全局搜索浮层的信号单例（必须在窗口外建，content 闭包跑在 SignalScope 里）。
+    let search = search_ui::search_ui();
+    search.close();
+    // m363：静态表齐全性自检（缺登记只记日志）+ 动态行登记——
+    // 快捷键动作名（纯静态可枚举，开窗时一次登记）。
+    // 解码器 / 插件条目随各页构建时按当前视图登记（见 decoders_tab / extensions_tab）。
+    search_index::check_static_coverage();
+    for (i, a) in Action::ALL.iter().enumerate() {
+        search_index::register_dynamic(a.name(), TAB_SHORTCUTS, "keys.keyboard", i + 1);
+    }
     // ★ 插件快捷键的单例必须在这里建好：下面 `open_window` 的内容闭包运行在 windui 的
     //   `SignalScope` 里，在那儿首次创建的信号会归这扇窗所有、关窗即回收 —— 单例里
     //   留下死句柄，下次一读就 panic（2026-10-31 秒退的根因）。
@@ -984,6 +999,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
     let cap_sc = capturing;
     let cfg_sc = config.clone();
     let texts_sc = texts.clone();
+    let sc_search = search;
     // 设置窗只展示下载进度、消费清单刷新；安装结果由主 runtime 唯一消费。
     let hub_tick: Hub = hub.clone();
     Window::new("设置", 640, 480)
@@ -1018,6 +1034,15 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
         // 使本框失焦（见 hotkey_box 的 on_blur），故这里不再把 Esc 当取消——Esc 是一个正常
         // 可绑定主键。纯修饰键等不构成主键的键被忽略（继续等下一键）。撞键由 set_binding 强制唯一。
         .on_shortcut(move |_ctx, ev| {
+            // m363：Ctrl+K 打开设置全局搜索浮层。捕获态（宿主 / 插件的下一键录入）
+            // 优先——用户在捕获框里正想绑 Ctrl+K 时不能被搜索抢走，故先判两处 capturing。
+            let capturing_now = shortcuts::plugin_hk_ui()
+                .and_then(|u| u.capturing.get())
+                .is_some()
+                || cap_sc.get().is_some();
+            if !capturing_now && search_ui::open_shortcut(&sc_search, &ev) {
+                return true;
+            }
             // 插件快捷键：捕获目标记在另一个信号里（按插件 id），与主机快捷键互不干扰。
             // 写的是同一份 `plugins/<id>/settings.json` —— 这就是"两处同步"的实体：
             // 不是两份数据互相同步，而是**只有一个真源**。
@@ -1133,33 +1158,68 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
                     }
                 })
             };
-            Element::row()
+            let base = Element::row()
                 .fill()
                 .child(nav_rail(h.tab, on_switch))
                 .child(stack)
                 .bg(to_color(BG))
-                .cross(Align::Stretch)
+                .cross(Align::Stretch);
+            // m363：Ctrl+K 搜索浮层叠在设置窗最外层节点上；popup 是锚点的实例方法，
+            // 内容挂在最外层不进任何一页的滚动容器（否则浮层被页面裁剪）。
+            base.popup(search.open, search_ui::build_popup_content(search, h))
         })
 }
 
-/// 主 runtime 每 250ms 消费一次；设置窗关闭不能中断安装的启用/重扫收尾。
-pub fn poll_installs(ctx: &mut EventCtx, config: &Rc<RefCell<Config>>, hub: &Hub) {
-    // 回调会写信号/配置，不能把 Hub 的 Ref 带进去。
-    let h = hub.borrow().as_ref().copied();
-    if let Some(out) = install::poll() {
-        decoder_install_done(ctx, config, h, out);
+/// 安装收尾时**该说一句**的话（E29）。
+///
+/// 轮询挪到应用级那一拍之后，手上的 `ctx` 是应用级消息宿主自己的——框架只把窗口路径的
+/// `DispatchResult.toast` 落成浮层，在宿主 ctx 上弹提示等于没弹。于是话先排在这里，由
+/// **活动看图窗**的 `global_tick` 取走弹一次；一扇看图窗都没有时整批丢掉（用户
+/// 2026-11-28 口径：零窗不弹提示，设置页信号与日志照写）。
+const MAX_NOTICES: usize = 8;
+
+fn notices() -> &'static Mutex<Vec<(String, bool)>> {
+    static Q: OnceLock<Mutex<Vec<(String, bool)>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 排一句 `(正文, 是否错误档)`。满了丢最旧——提示是回声，账在日志里。
+pub(crate) fn push_notice(text: String, err: bool) {
+    let mut q = notices().lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_NOTICES {
+        q.remove(0);
     }
-    if let Some(out) = crate::extensions::install::poll() {
-        extensions_tab::plugin_install_done(ctx, config, h.map(|h| h.plugin), out);
+    q.push((text, err));
+}
+
+/// 活动看图窗取走全部待弹的话（取走即空，一次不重复弹）。
+pub fn take_notices() -> Vec<(String, bool)> {
+    let mut q = notices().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
+}
+
+/// 没有看图窗承载提示时丢弃。★ 不静默：这是"用户注定看不到"的那一类，得留一行。
+pub fn clear_notices() {
+    let dropped = take_notices().len();
+    if dropped > 0 {
+        log::info!("[install-notice] dropped={dropped} reason=no-viewer-window");
     }
 }
 
-fn decoder_install_done(
-    ctx: &mut EventCtx,
-    config: &Rc<RefCell<Config>>,
-    h: Option<Handles>,
-    out: install::Outcome,
-) {
+/// 应用级轮询每 250 ms 消费一次；设置窗关着、甚至一扇看图窗都没有时也要收尾（E29）——
+/// 启用、重扫、写配置都在这儿做完，只有"说一句"排进 `push_notice` 交给活动看图窗。
+pub fn poll_installs(config: &Rc<RefCell<Config>>, hub: &Hub) {
+    // 回调会写信号/配置，不能把 Hub 的 Ref 带进去。
+    let h = hub.borrow().as_ref().copied();
+    if let Some(out) = install::poll() {
+        decoder_install_done(config, h, out);
+    }
+    if let Some(out) = crate::extensions::install::poll() {
+        extensions_tab::plugin_install_done(config, h.map(|h| h.plugin), out);
+    }
+}
+
+fn decoder_install_done(config: &Rc<RefCell<Config>>, h: Option<Handles>, out: install::Outcome) {
     if let Some(h) = h {
         h.install_progress.set(None);
     }
@@ -1180,17 +1240,16 @@ fn decoder_install_done(
                 h.remote_recompute();
             }
             log::info!("已安装解码器「{}」（{}）并启用", out.name, path.display());
-            ctx.toast(format!("已安装「{}」并启用", out.name));
+            push_notice(format!("已安装「{}」并启用", out.name), false);
         }
         Err(msg) => {
             log::warn!("解码器下载失败（{}）：{msg}", out.id);
             if let Some(h) = h {
                 h.set_remote_state("下载失败".to_string());
             }
-            ctx.toast_err("下载失败".to_string());
+            push_notice("下载失败".to_string(), true);
         }
     }
-    ctx.mark_dirty();
 }
 
 /// 从主窗（`EventCtx`）打开设置单例窗——真正建窗逻辑在 [`settings_window`]，
@@ -1357,70 +1416,79 @@ pub(crate) mod tests {
         );
     }
 
+    /// 设置窗关着（`ui = None`）时插件安装收尾：启用必须落地，那句"该说一句"的话排队
+    /// 给活动看图窗（E29）。
+    /// ★ 这里**不再借任何窗口 ctx**——旧写法非要有枚 `EventCtx` 才能编译，而那正是
+    ///   "收尾被拴在某一扇窗上"的形状；轮询搬到应用级那一拍之后，收尾与有无看图窗无关。
     #[test]
-    fn host_audit_plugin_install_without_hub_enables_and_reports() {
+    fn host_audit_plugin_install_without_hub_enables_and_queues_the_notice() {
         let cfg = Rc::new(RefCell::new(Config::default()));
         cfg.borrow_mut().extensions_disabled = vec!["test-plugin".into()];
-        let result = windui::testing::run_with_ctx(|ctx| {
-            extensions_tab::plugin_install_done(
-                ctx,
-                &cfg,
-                None,
-                crate::extensions::install::Outcome {
-                    id: "test-plugin".into(),
-                    name: "test".into(),
-                    result: Ok(()),
-                },
-            )
-        });
-        assert!(cfg.borrow().extensions_disabled.is_empty());
-        assert!(result.toast.is_some());
-        let result = windui::testing::run_with_ctx(|ctx| {
-            extensions_tab::plugin_install_done(
-                ctx,
-                &cfg,
-                None,
-                crate::extensions::install::Outcome {
-                    id: "test-plugin".into(),
-                    name: "test".into(),
-                    result: Err("private detail".into()),
-                },
-            )
-        });
-        assert_eq!(result.toast.unwrap().text, "下载失败");
+        clear_notices();
+        extensions_tab::plugin_install_done(
+            &cfg,
+            None,
+            crate::extensions::install::Outcome {
+                id: "test-plugin".into(),
+                name: "test".into(),
+                result: Ok(()),
+            },
+        );
+        assert!(
+            cfg.borrow().extensions_disabled.is_empty(),
+            "启用这一步不许因为没窗而跳过"
+        );
+        let q = take_notices();
+        assert_eq!(q.len(), 1, "成功也要有一句（设置窗关着时它是唯一的证据）");
+        assert_eq!(q[0].0, "已安装插件：test");
+        assert!(!q[0].1, "成功不算错误档");
+
+        extensions_tab::plugin_install_done(
+            &cfg,
+            None,
+            crate::extensions::install::Outcome {
+                id: "test-plugin".into(),
+                name: "test".into(),
+                result: Err("private detail".into()),
+            },
+        );
+        let q = take_notices();
+        assert_eq!(q[0].0, "下载失败", "只给人话，原文进日志");
+        assert!(q[0].1, "失败必须走错误档");
     }
 
+    /// 解码器那一侧同形：启用 + 重扫落地，提示排队；错误原文不外泄。
     #[test]
-    fn host_audit_decoder_install_without_hub_enables_and_reports() {
+    fn host_audit_decoder_install_without_hub_enables_and_queues_the_notice() {
         let cfg = Rc::new(RefCell::new(Config::default()));
         cfg.borrow_mut().decoders_disabled = vec!["test-decoder".into()];
-        let result = windui::testing::run_with_ctx(|ctx| {
-            decoder_install_done(
-                ctx,
-                &cfg,
-                None,
-                install::Outcome {
-                    id: "test-decoder".into(),
-                    name: "test".into(),
-                    result: Ok("test_1.dll".into()),
-                },
-            )
-        });
+        clear_notices();
+        decoder_install_done(
+            &cfg,
+            None,
+            install::Outcome {
+                id: "test-decoder".into(),
+                name: "test".into(),
+                result: Ok("test_1.dll".into()),
+            },
+        );
         assert!(cfg.borrow().decoders_disabled.is_empty());
-        assert!(result.toast.is_some());
-        let result = windui::testing::run_with_ctx(|ctx| {
-            decoder_install_done(
-                ctx,
-                &cfg,
-                None,
-                install::Outcome {
-                    id: "test-decoder".into(),
-                    name: "test".into(),
-                    result: Err("private detail".into()),
-                },
-            )
-        });
-        assert_eq!(result.toast.unwrap().text, "下载失败");
+        let q = take_notices();
+        assert_eq!(q[0].0, "已安装「test」并启用");
+        assert!(!q[0].1);
+
+        decoder_install_done(
+            &cfg,
+            None,
+            install::Outcome {
+                id: "test-decoder".into(),
+                name: "test".into(),
+                result: Err("private detail".into()),
+            },
+        );
+        let q = take_notices();
+        assert_eq!(q[0].0, "下载失败");
+        assert!(q[0].1);
     }
 
     /// 五个标签页的首元素顶距必须统一：每个页的首内容元素（scroll 内层 col 的首子，
@@ -1576,5 +1644,33 @@ pub(crate) mod tests {
             expanded_card_h,
             "再点「窗口」应展开回原高"
         );
+    }
+
+    /// E29 那张话队：一次取空、按上限丢最旧、`clear_notices` 整批丢弃。
+    /// ★ 本用例是队里唯一的写者（`poll_installs` 在测试里不会被调），所以不额外上锁；
+    ///   哪天有第二个写者进来，按 `decoders::tests` 的 `GLOBAL_STATE_LOCK` 那一条做。
+    #[test]
+    fn install_notices_drain_once_and_drop_the_oldest() {
+        clear_notices();
+        assert!(take_notices().is_empty(), "起点必须是空队");
+
+        push_notice("已安装「a」并启用".to_string(), false);
+        push_notice("下载失败".to_string(), true);
+        let got = take_notices();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("已安装「a」并启用".to_string(), false));
+        assert_eq!(got[1], ("下载失败".to_string(), true), "错误档要跟着走");
+        assert!(take_notices().is_empty(), "取走即空，不许同一句话弹两遍");
+
+        for i in 0..(MAX_NOTICES + 3) {
+            push_notice(format!("n{i}"), false);
+        }
+        let got = take_notices();
+        assert_eq!(got.len(), MAX_NOTICES, "队列必须有界（这是进程级静态）");
+        assert_eq!(got.first().unwrap().0, "n3", "满了丢最旧，不是丢最新");
+
+        push_notice("last".to_string(), true);
+        clear_notices();
+        assert!(take_notices().is_empty(), "零看图窗时整批丢弃");
     }
 }

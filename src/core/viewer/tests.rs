@@ -1859,13 +1859,35 @@ fn stale_level_result_is_dropped_after_installing_another_image() {
 
 // ── 后台预读相邻图 ─────────────────────────────────────────
 
+/// 本**用例**专属的目录后缀（E28）。
+///
+/// `std::process::id()` 只挡住「上个进程留下的同名目录」（m106），挡不住**同进程并行**：
+/// libtest 默认多线程，`gallery_dir()` 被十几个用例共用一枚名字，先 `remove_dir_all`
+/// 的那个会把别人刚建的 `.svg` 删掉，另一边就 `Os { code: 3, NotFound }`（实测 2 例）。
+/// ★ 也不能「每次调用换一个」——有测试刻意调两次取同一份清单路径（`anim_viewer()` 建、
+///   断言时再拿），换名会让断言拿到另一个目录。libtest 把线程名设成用例全名，
+///   于是名字散列＝同一用例内稳定、跨用例唯一；几十个输入下 64 位散列撞号可忽略。
+fn uniq() -> u64 {
+    let me = std::thread::current();
+    let name = me.name().unwrap_or("anon");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// 造一个 3 张图的临时目录，返回 (目录, [a, b, c] 路径)。
 ///
 /// 扩展名用 `.svg`：扩展名清单 = 内置 ∪ 解码器自述，单测进程没有解码器，
 /// 只有内置的 svg/svgz 能进清单（本测试不真解码，扩展名只是清单的门票）。
 fn gallery_dir() -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-test-prefetch-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-test-prefetch-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     // 先清掉可能的残留：pid 会被 Windows 回收，同名目录里留着上个进程的文件 ⇒ 用例继承别人的状态（m106）
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1946,8 +1968,11 @@ fn step_uses_prefetched_neighbor_without_new_decode() {
 /// `.dicom`（无人认领）无路由——正好复刻真机"直接打开一个后缀无人认领的文件，
 /// 它被 `ensure_listed` 注入进清单"的场景。
 fn m346_mixed_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-m346-{tag}-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-m346-{tag}-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for n in ["a.svg", "b.dicom", "c.svg"] {
@@ -2005,8 +2030,11 @@ fn step_multi_counts_only_routeable_files() {
 /// 直接打开一个无路由文件、目录里再无其它图：清单只有它自己（n=1），翻页无解。
 #[test]
 fn step_returns_false_when_nothing_routeable_ahead() {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-m346-none-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-m346-none-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let lonely = dir.join("x.dicom");
@@ -2029,8 +2057,11 @@ fn step_returns_false_when_nothing_routeable_ahead() {
 /// m101 的夹具：自己造一个三张图的目录（不与 [`gallery_dir`] 共用，
 /// 因为下面几条要往里面**再塞第四张**，污染共用夹具会让别的用例改的是时序而不是判据）。
 fn reopen_dir(tag: &str) -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-m101-{tag}-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-m101-{tag}-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     // 先清掉可能的残留：pid 会被 Windows 回收，同名目录里留着上个进程的文件 ⇒ 用例继承别人的状态（m106）
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2178,8 +2209,11 @@ fn a_file_the_listing_does_not_know_falls_back_to_a_full_scan() {
 #[test]
 fn opening_an_empty_folder_clears_the_old_view_and_late_reply() {
     let (_, [pa, _pb, _pc]) = reopen_dir("openfail");
-    let empty = crate::core::paths::test_scratch_root()
-        .join(format!("sv-test-openfail-empty-{}", std::process::id()));
+    let empty = crate::core::paths::test_scratch_root().join(format!(
+        "sv-test-openfail-empty-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     let _ = std::fs::remove_dir_all(&empty);
     std::fs::create_dir_all(&empty).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel::<Done>();
@@ -2340,8 +2374,11 @@ fn viewport_tier(tier: u32) -> Decoded {
 
 /// **位图**夹具：`gallery_dir()` 那三枚是 `.svg`，会先撞上矢量分支，量不到升级腿。
 fn bitmap_gallery_dir() -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-test-upgrade-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-test-upgrade-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     // 先清掉可能的残留：pid 会被 Windows 回收，同名目录里留着上个进程的文件 ⇒ 用例继承别人的状态（m106）
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2449,8 +2486,11 @@ fn native_upgrade_not_deferred_when_viewport_tier_is_not_enough() {
 /// **按目标重画**的矢量夹具（m189）：目录里三枚 `.pdf`（空文件足矣——用例手工装
 /// 解码结果；走的是"已上屏后缩放"那一段，不读文件内容）。
 fn target_gallery_dir() -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-test-zvec-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-test-zvec-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let paths: Vec<_> = ["a", "b", "c"]
@@ -3060,8 +3100,11 @@ fn strip_window_anchored_never_pulls_the_current_picture_back() {
 /// 所以这里跑真状态机：窗口起点、格数、当前图三者对齐。
 #[test]
 fn the_strip_window_indices_and_the_borrowed_paths_are_the_same_pictures() {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-m100-pair-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-m100-pair-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     // 先清掉可能的残留：pid 会被 Windows 回收，同名目录里留着上个进程的文件 ⇒ 用例继承别人的状态（m106）
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -4315,8 +4358,11 @@ fn pick_at_inverse_maps_rotation_and_matches_the_pixel_it_shows() {
 
 /// 造一个有 `n` 张图的目录（文件名补零，清单顺序 == 数组顺序）。
 fn gallery_many(tag: &str, n: usize) -> (PathBuf, Vec<PathBuf>) {
-    let dir = crate::core::paths::test_scratch_root()
-        .join(format!("sv-m265-{tag}-{}", std::process::id()));
+    let dir = crate::core::paths::test_scratch_root().join(format!(
+        "sv-m265-{tag}-{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let paths: Vec<_> = (0..n)
@@ -4521,7 +4567,11 @@ fn empty_layer_hint_points_at_the_tree_not_the_removed_menu() {
     // ★ m312：旧文案写「右键「本包」进入子层」，可那个二级菜单 m300 就撤了、换成
     //   左侧文件树——用户看到的是一句**根本走不通的指令**（实报「居然还存在…这种
     //   旧提示」）。这里既钉文案，也钉"只有真有子层时才指路"。
-    let dir = std::env::temp_dir().join(format!("rupix_m312_empty_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "rupix_m312_empty_{}-{}",
+        std::process::id(),
+        uniq()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut v = viewer_with_image();
 

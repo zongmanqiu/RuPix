@@ -67,6 +67,13 @@ pub fn installed_body(h: &Handles, config: Rc<RefCell<Config>>) -> Element {
         let config = config.clone();
         let h = *h;
         move |e: DecoderEntry| {
+            // m363 / E14：登记动态行到全局搜索索引（解码器名 + 后缀，可搜可跳回本页）。
+            super::search_index::register_dynamic(
+                e.display_name.clone(),
+                TAB_DECODERS,
+                "decoders.installed",
+                2,
+            );
             // 搜着的时候行尾补一行灰的后缀（**只在搜索时**出现）：命中可能来自后缀或说明，
             // 行上光秃秃一个名字会让人不知道它为什么在这儿（2026-10-25 用户口径）。
             // 不搜的时候不加——那条"行里只放名字"的旧口径仍然成立。

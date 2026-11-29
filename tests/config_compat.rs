@@ -39,6 +39,8 @@ fn legacy_ini_loads_without_loss() {
         // m351 十三轮 prefetch 默认 2→4、上限 4→16——并行解码不许掐死）。
         decode_prefetch_workers: 4,
         decode_thumb_workers: 1,
+        // 旧 fixture 不含 ui_probe（m353 自测通道新增）→ 默认关，绝不让老配置平白多一个注入端点。
+        ui_probe: false,
         space_hold_close: false,
         // 旧版 fixture 不含 slide_interval 键（m167 新增）→ 回默认 3 秒。
         // 这条正是"加了新设置项也不能读坏老配置"的兼容判据：老 ini 缺键必须安静回默认。

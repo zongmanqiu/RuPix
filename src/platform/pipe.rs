@@ -14,7 +14,6 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
@@ -30,7 +29,6 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::IO::CancelSynchronousIo;
 
 /// 宿主创建的管道名前缀。
 pub const NAME_PREFIX: &str = r"\\.\pipe\rupix-ext-";
@@ -108,15 +106,19 @@ impl Drop for PipeServer {
     }
 }
 
-/// 打断一个可能阻塞在同步管道 I/O 上的工作线程（当前唯一用途：accept 超时）。
+/// 用一次**自连**把挂在 accept 上的 worker 顶开（M25 的可取消等待）。
 ///
-/// `ConnectNamedPipe` 这类同步阻塞调用没有超时参数；编排层超时后用
-/// `CancelSynchronousIo` 让它以错误返回，随后 worker 的 `Drop` 关句柄、
-/// 线程自行退出。线程已退出时是无害 no-op。
-pub fn cancel_synchronous_io<T>(worker: &std::thread::JoinHandle<T>) {
-    unsafe {
-        let _ = CancelSynchronousIo(HANDLE(worker.as_raw_handle()));
-    }
+/// 对**线程句柄**下 `CancelSynchronousIo` 只认"那次同步 I/O 已经在跑"：取消早一拍落地
+/// （worker 还没进 `ConnectNamedPipe`）就是 no-op，于是线程永久阻塞、管道实例永久占着
+/// （线程 + 句柄双泄漏）——这条时序由 `thread_cancel_before_the_wait_starts_leaves_the_worker_blocked`
+/// 钉着。自连不看 worker 处在哪个阶段：监听态的实例被连上就进入已连接态，随后那句
+/// `ConnectNamedPipe` 以 `ERROR_PIPE_CONNECTED` 返回，而 accept 本来就把这个错误码当成功。
+///
+/// 复用 [`Connection::connect`]（超时给 0）而不是另开一条打开通道：一次成功的连接
+/// 立刻随 `Drop` 关掉的句柄，正是"把等待顶开"这个动作的全部所需。
+/// 返回 `false` = 实例已经不在了（worker 早已返回），调用方无需再等。
+pub fn wake_accept(name: &str) -> bool {
+    Connection::connect(name, 0).is_ok()
 }
 
 /// 客户端/已连接的管道。`Drop` 时 `DisconnectNamedPipe` + `CloseHandle`。
@@ -263,8 +265,10 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
+    use windows::Win32::System::IO::CancelSynchronousIo;
 
     fn unique_name(tag: &str) -> String {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -307,21 +311,79 @@ mod tests {
     }
 
     #[test]
-    fn accept_can_be_interrupted_from_outside() {
-        // 锁死「CancelSynchronousIo 能唤醒阻塞中的 ConnectNamedPipe」这个行为：
-        // run.rs 的超时/取消路径依赖它；退化成永远阻塞 = 每失败一次泄漏
-        // 一个线程 + 一枚句柄，而且单测测不出来。
-        let server = PipeServer::create(&unique_name("interrupt")).expect("server");
+    fn accept_can_be_woken_while_it_is_blocked() {
+        // 锁死「自连能把阻塞中的 ConnectNamedPipe 叫醒」：run.rs 的超时/取消路径依赖它；
+        // 退化成永远阻塞 = 每失败一次泄漏一个线程 + 一枚句柄，而且单测测不出来。
+        let name = unique_name("wake-while-blocked");
+        let server = PipeServer::create(&name).expect("server");
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = tx.send(server.accept().is_err());
+        std::thread::spawn(move || {
+            let _ = tx.send(server.accept().is_ok());
         });
         std::thread::sleep(Duration::from_millis(200));
-        cancel_synchronous_io(&worker);
-        let interrupted = rx
+        assert!(wake_accept(&name), "自连必须连得上监听态的实例");
+        let woke = rx
             .recv_timeout(Duration::from_secs(3))
             .expect("worker 没有被唤醒（3s 内无返回）");
-        assert!(interrupted, "被打断的 accept 应返回错误而不是成功");
-        worker.join().expect("worker 应自行退出");
+        assert!(
+            woke,
+            "自连顶开的 accept 应返回成功（ERROR_PIPE_CONNECTED 也算）"
+        );
+    }
+
+    /// M25 的判据本体：**取消早于 worker 进入 `ConnectNamedPipe`** 时等待仍要解得开。
+    /// 用一道门把 worker 卡在 accept 之前，于是这一拍是确定性的，不靠线程调度赌运气。
+    #[test]
+    fn accept_is_wakeable_before_the_worker_even_enters_the_wait() {
+        let name = unique_name("wake-first");
+        let server = PipeServer::create(&name).expect("server");
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = gate_rx.recv();
+            drop(server.accept());
+            let _ = done_tx.send(());
+        });
+        // 取消发生在 worker 起跑之前。旧那一路是对**线程句柄**下 `CancelSynchronousIo`，
+        // 这一拍它取消的是一笔还不存在的同步 I/O——worker 随后进 `ConnectNamedPipe` 就再
+        // 没人叫得醒（本用例把唤醒换成自连，两拍的时序都由这道门钉住）。
+        assert!(wake_accept(&name), "自连必须连得上监听态的实例");
+        gate_tx.send(()).expect("放行 worker");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("自连早于等待落地时，worker 被永久滞留");
+    }
+
+    /// 负读数（上一条的存在理由）：对**还没进入那次同步 I/O** 的线程下
+    /// `CancelSynchronousIo` 是 no-op，取消不会"欠着"到下一次调用——这正是 M25 的形状。
+    /// 这道门让时序确定（取消必然早于 accept），所以本用例不靠线程调度赌运气。
+    /// 留在仓里是为了拦住"把线程取消当成第二道保险加回来"的下一次改动。
+    #[test]
+    fn thread_cancel_before_the_wait_starts_leaves_the_worker_blocked() {
+        let name = unique_name("cancel-too-early");
+        let server = PipeServer::create(&name).expect("server");
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = gate_rx.recv();
+            drop(server.accept());
+            let _ = done_tx.send(());
+        });
+        // 生产代码里已经没有这条通道了（它拦不住早一拍的取消）；这里直接下 Win32 调用，
+        // 只为让这个形状能被复现地钉住。
+        unsafe {
+            let _ = CancelSynchronousIo(HANDLE(worker.as_raw_handle()));
+        }
+        gate_tx.send(()).expect("放行 worker");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "取消早于等待落地时，那次线程取消本就不该叫醒 worker；若哪天它变得有效，\
+             这条与上一条正例一起重判，`wake_accept` 的必要性要重新写"
+        );
+        // 叫醒它的仍然是自连；补这一步让 worker 不至于带着句柄悬到进程结束。
+        assert!(wake_accept(&name), "自连兜底必须把这次等待解开");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("自连之后 worker 仍滞留");
     }
 }

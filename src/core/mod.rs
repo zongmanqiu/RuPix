@@ -41,8 +41,13 @@ pub mod reading;
 /// 最近打开的文件（`<exe>/recent.txt`，最多 100 条）：只服务右键「最近 ▸」，
 /// 不做书签 / 会话恢复 / 启动页；记录点在 `viewer::Viewer::open` 成功之后。
 pub mod recent;
+/// 设置全局搜索的纯逻辑（m363）：索引条目、匹配排序、跳转解析；只读、离屏可测。
+pub mod settings_search;
 /// 缩略图条的后台解码账本（在途请求 + 内存缓存 + LRU 淘汰）。
 pub mod thumbs;
+/// UI 自测通道的纯逻辑（m353）：状态快照结构 + 一行 JSON + 注入事件白名单。
+/// 不碰管道 / 窗口 / 配置，单测无头可跑；IPC 接线在阶段②。
+pub mod ui_probe;
 /// 宿主自更新的纯逻辑：版本 / 清单 / 「文件名 + 版本号」两条判据（离屏可测）。
 pub mod update;
 /// 跨层复用的小工具（字节数格式化等）。放 core 是因为 core 不能反向依赖上层。

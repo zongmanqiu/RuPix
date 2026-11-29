@@ -28,6 +28,14 @@ pub enum HeadlessCmd {
     Thumbnail,
     Render,
     ListFormats,
+    /// UI 自测通道的只读状态查询（m353 / E01 阶段②）。
+    ///
+    /// 与其余四个不同：它**不走本地解码**，而是连到常驻宿主的命名管道拿当前画面
+    /// 状态。宿主必须开着 `ui_probe=1` 才有这条管道；没开就连不上、回明确错误。
+    UiState,
+    /// UI 自测通道的白名单事件注入（m353 / E01 阶段③）：`--ui-input <json>`。
+    /// 同样走命名管道，只接受 `core::ui_probe::parse_event` 认得的事件。
+    UiInput,
 }
 
 impl HeadlessCmd {
@@ -39,6 +47,8 @@ impl HeadlessCmd {
             Self::Thumbnail => "thumbnail",
             Self::Render => "render",
             Self::ListFormats => "list-formats",
+            Self::UiState => "ui-state",
+            Self::UiInput => "ui-input",
         }
     }
 
@@ -50,6 +60,8 @@ impl HeadlessCmd {
             "--thumbnail" => Some(Self::Thumbnail),
             "--render" => Some(Self::Render),
             "--list-formats" => Some(Self::ListFormats),
+            "--ui-state" => Some(Self::UiState),
+            "--ui-input" => Some(Self::UiInput),
             _ => None,
         }
     }
@@ -57,7 +69,7 @@ impl HeadlessCmd {
     /// 这条动词是否必须带路径。`list-formats` 是唯一例外：它读的是解码器目录，
     /// 不是某个文件；把「没给路径」判成参数错会把一条合法命令变成 GUI。
     pub const fn needs_path(self) -> bool {
-        !matches!(self, Self::ListFormats)
+        !matches!(self, Self::ListFormats | Self::UiState | Self::UiInput)
     }
 }
 
@@ -69,6 +81,10 @@ pub struct Headless {
     /// `Some((w,h))` 只由 `--render <文件> <宽> <高>` 两数同时给出时产生；
     /// 缺省 `(0,0)` = 按原图尺寸解。其余三个动词恒 `None`。
     pub target: Option<(u32, u32)>,
+    /// `--ui-input <json>` 的事件 JSON 原文。只有 UiInput 动词有值；其余恒 `None`。
+    /// 存原文而不是解析后的结构：白名单校验在 `core::ui_probe::parse_event`，
+    /// CLI 层只负责把它原样送到管道，不在这里提前判成败。
+    pub input_json: Option<String>,
 }
 
 /// 解析结果。字段彼此独立，调用方按用途各取所需。
@@ -142,12 +158,19 @@ pub fn parse(argv: &[String]) -> Args {
         } else if let Some(cmd) = HeadlessCmd::from_option(a) {
             out.headless_flag = true;
             if !cmd.needs_path() {
-                // `--list-formats` 不吃路径：紧跟其后的参数留给 `initial_path`，
-                // 但它本来就不建窗，不会被当成「要打开的文件」消费。
+                // `--list-formats` / `--ui-state` 不吃参数：紧跟其后的留给
+                // `initial_path`（它们本来就不建窗，不会被当成要打开的文件消费）。
+                // `--ui-input` 是例外：它吃一个事件 JSON 参数。
+                let input_json = if cmd == HeadlessCmd::UiInput {
+                    it.next().cloned()
+                } else {
+                    None
+                };
                 out.headless = Some(Headless {
                     cmd,
                     path: PathBuf::new(),
                     target: None,
+                    input_json,
                 });
                 continue;
             }
@@ -178,6 +201,7 @@ pub fn parse(argv: &[String]) -> Args {
                     cmd,
                     path: p,
                     target,
+                    input_json: None,
                 });
             }
         } else if a.starts_with("--") {
@@ -312,6 +336,16 @@ mod tests {
         assert!(f.headless.as_ref().unwrap().path.as_os_str().is_empty());
         assert!(f.headless_flag);
 
+        // --ui-state 与 list-formats 同族：不吃路径；它是走管道的只读状态动词。
+        let u = parse(&argv(&["rupix.exe", "--ui-state"]));
+        assert_eq!(u.unknown, Vec::<String>::new());
+        assert_eq!(
+            u.headless.as_ref().map(|h| h.cmd),
+            Some(HeadlessCmd::UiState)
+        );
+        assert!(u.headless.as_ref().unwrap().path.as_os_str().is_empty());
+        assert!(u.headless_flag);
+
         let r = parse(&argv(&["rupix.exe", "--render", "D:\\a.png", "800", "600"]));
         assert_eq!(r.headless.as_ref().unwrap().target, Some((800, 600)));
         // 只给一个数 / 给了 0：不吃成目标框，按原尺寸解；真选项仍留在循环里。
@@ -352,12 +386,15 @@ mod tests {
             HeadlessCmd::Thumbnail,
             HeadlessCmd::Render,
             HeadlessCmd::ListFormats,
+            HeadlessCmd::UiState,
+            HeadlessCmd::UiInput,
         ] {
             let a = Args {
                 headless: Some(Headless {
                     cmd,
                     path: PathBuf::from("a.png"),
                     target: None,
+                    input_json: None,
                 }),
                 ..Default::default()
             };
