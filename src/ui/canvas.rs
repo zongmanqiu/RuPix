@@ -284,6 +284,13 @@ pub struct ImageCanvas {
     fl_at: Cell<Option<Rect>>,
     /// 过滤输入是否激活（Alt+K 进入）。激活时字符键写入 fl_query，不触发看图快捷键。
     fl_filtering: Cell<bool>,
+    /// 当前图在条目表里的行号（用于高亮 + 自动跟随）；`None` = 当前图不在表里，
+    /// 或正处在筛选态（那时高亮归用户游标）。m370。
+    fl_cur_row: Cell<Option<usize>>,
+    /// 上面那个行号是给哪张图算的——换图才重扫整表，翻页时不做无用功。
+    fl_cur_for: RefCell<Option<PathBuf>>,
+    /// 正在拖列表的滚动指示（复用树的 `TreeScrub`：几何与换算同一套）。m370。
+    fl_scrub: Cell<Option<TreeScrub>>,
 }
 
 /// 滚轮翻页档每张图需要的增量（一格 WHEEL_DELTA）。
@@ -1157,6 +1164,9 @@ impl ImageCanvas {
             fl_hover: Cell::new(None),
             fl_at: Cell::new(None),
             fl_filtering: Cell::new(false),
+            fl_cur_row: Cell::new(None),
+            fl_cur_for: RefCell::new(None),
+            fl_scrub: Cell::new(None),
             menu_action_at: Rc::new(Cell::new(None)),
         }
     }
@@ -3459,6 +3469,9 @@ impl Widget for ImageCanvas {
             self.fl_first.set(0);
             self.fl_cursor.set(0);
             self.fl_query.borrow_mut().clear();
+            // 表换了：当前图的行号缓存必须作废，否则高亮停在上一层的旧位置。
+            *self.fl_cur_for.borrow_mut() = None;
+            self.fl_cur_row.set(None);
         }
         // 无边框形态下 chrome 全隐（含标题栏、缩略图条、信息条），树一起收：那时
         // 整块画面就是标题栏，留一条常驻面板就不叫无边框了（判据同缩略图条）。
@@ -4098,18 +4111,39 @@ impl Widget for ImageCanvas {
             let hits = crate::core::file_list::hit_count(&entries, &query);
             let cap = tree::capacity(p.h, false);
             let max = tree::max_first(hits, cap);
-            let first = self.fl_first.get().min(max);
-            self.fl_first.set(first);
-            let cur = self.fl_cursor.get().min(hits.saturating_sub(1));
-            tree::paint_file_list(
-                canvas,
-                p,
-                &entries,
-                &query,
-                Some(cur),
-                first,
-                self.fl_hover.get(),
-            );
+            let mut first = self.fl_first.get().min(max);
+
+            // m370：当前图在**命中表**里是第几行——只换图时才重扫（1 万项的表不每帧扫）。
+            // 高亮与自动跟随都靠它：否则列表只是一张静态清单，看不出"我在看哪张"。
+            let cur_path = self.viewer.borrow().current_path();
+            if *self.fl_cur_for.borrow() != cur_path {
+                *self.fl_cur_for.borrow_mut() = cur_path.clone();
+                let row = cur_path.as_deref().and_then(|want| {
+                    entries
+                        .iter()
+                        .filter(|e| crate::core::file_list::matches(e, &query))
+                        .position(|e| {
+                            e.kind == crate::core::file_list::Kind::Image
+                                && e.path.as_path() == want
+                        })
+                });
+                self.fl_cur_row.set(row);
+                // 换图就跟随：目标行不在窗口里时翻过去，落在 1/3 处（上下都留余量）。
+                if let Some(row) = row {
+                    if row < first || row >= first + cap {
+                        first = row.saturating_sub(cap / 3).min(max);
+                        self.fl_first.set(first);
+                    }
+                }
+            }
+
+            // 筛选态高亮归用户游标（他在选）；平时高亮当前正在看的那张。
+            let cur = if self.fl_filtering.get() {
+                Some(self.fl_cursor.get().min(hits.saturating_sub(1)))
+            } else {
+                self.fl_cur_row.get()
+            };
+            tree::paint_file_list(canvas, p, &entries, &query, cur, first, self.fl_hover.get());
             self.fl_at.set(Some(p));
         } else if tree_w > 0 {
             let nodes = self.tree_nodes.borrow();
@@ -4306,11 +4340,18 @@ impl Widget for ImageCanvas {
                     return true;
                 }
                 // m366 / E13-P1：左栏文件列表过滤。Alt+K 进入；激活时字符键写入查询、
-                // ↑↓ 移动游标、Enter 打开当前项、Esc 退出过滤（不清查询，方便再次进入）。
+                // ↑↓ 移动游标、Enter 打开当前项、Esc 退出过滤。
+                // m370：**Esc 连查询一起清**（取消 = 回全表）——原来保留了上次的筛选词，
+                //       退出后列表还是残缺的，用户看不出"其实还有别的文件"。
+                //       Enter 则保留（连续打开同一批）。
                 if self.fl_filtering.get() {
                     match k.key {
                         Key::Escape => {
                             self.fl_filtering.set(false);
+                            self.fl_query.borrow_mut().clear();
+                            self.fl_cursor.set(0);
+                            self.fl_first.set(0);
+                            *self.fl_cur_for.borrow_mut() = None; // 查询变了，行号要重算
                             ctx.mark_dirty();
                             return true;
                         }
@@ -4382,7 +4423,12 @@ impl Widget for ImageCanvas {
                     && self.config.borrow().file_list
                     && !self.fl_entries.borrow().is_empty()
                 {
+                    // m370：每次进入都是**一次新的筛选**——清空上次的词，游标落到
+                    // 当前正在看的那张（没有就落第一行）。带着旧词进来看不出全表。
                     self.fl_filtering.set(true);
+                    self.fl_query.borrow_mut().clear();
+                    self.fl_cursor.set(self.fl_cur_row.get().unwrap_or(0));
+                    self.fl_first.set(0);
                     ctx.mark_dirty();
                     return true;
                 }
@@ -5011,6 +5057,14 @@ impl ImageCanvas {
                 if self.chrome_activity(pos) {
                     ctx.mark_dirty();
                 }
+                // 拖列表的滚动指示（m370）：与树同一套换算，指针跑出面板也不会断。
+                if let Some(s) = self.fl_scrub.get() {
+                    let first = tree_scrub_first(&s, pos.1);
+                    if self.fl_first.replace(first) != first {
+                        ctx.mark_dirty();
+                    }
+                    return true;
+                }
                 // 拖树的滚动指示（m307）：按行程比例走，指针跑到面板外也不会断。
                 if let Some(s) = self.tree_scrub.get() {
                     let first = tree_scrub_first(&s, pos.1);
@@ -5209,6 +5263,7 @@ impl ImageCanvas {
                 let was_dragging_strip = self.strip_drag.replace(None).is_some();
                 let was_scrub = self.strip_scrub.replace(None).is_some();
                 let was_tree_scrub = self.tree_scrub.replace(None).is_some();
+                let was_fl_scrub = self.fl_scrub.replace(None).is_some();
                 self.strip_dragged.set(false);
                 let was_pending = self.lmb_pending.replace(None).is_some();
                 let was_comp_drag = self.comp_drag.replace(None).is_some();
@@ -5230,6 +5285,7 @@ impl ImageCanvas {
                     || was_dragging_strip
                     || was_scrub
                     || was_tree_scrub
+                    || was_fl_scrub
                     || was_pending
                     || was_drag
                     || was_comp_drag
@@ -5290,17 +5346,68 @@ impl ImageCanvas {
                         y: pos.1 as i32,
                     });
                     if inside {
+                        // m370：先判滚动指示——点在条上不是"打开那一项"。几何与换算
+                        // 全复用树那套（`scroll_at` / `TreeScrub`），两处行为天然一致。
+                        {
+                            let hits_n = {
+                                let e = self.fl_entries.borrow();
+                                let q = self.fl_query.borrow();
+                                crate::core::file_list::hit_count(&e, &q)
+                            };
+                            let cap = tree::capacity(fp.h, false);
+                            let cur_first = self.fl_first.get().min(tree::max_first(hits_n, cap));
+                            if let Some((track, thumb)) =
+                                tree::scroll_at(fp, cur_first, cap, hits_n, false, pos)
+                            {
+                                let span = (track.h - thumb.h).max(0) as f32;
+                                let max_first = tree::max_first(hits_n, cap);
+                                let first = if thumb.contains(windui::geometry::Point {
+                                    x: pos.0 as i32,
+                                    y: pos.1 as i32,
+                                }) {
+                                    tree_scrub_first(
+                                        &TreeScrub {
+                                            grab_at: pos.1,
+                                            thumb0: (thumb.y - track.y) as f32,
+                                            span,
+                                            max_first,
+                                        },
+                                        pos.1,
+                                    )
+                                } else {
+                                    tree_scrub_jump(
+                                        pos.1,
+                                        track.y as f32,
+                                        thumb.h as f32,
+                                        span,
+                                        max_first,
+                                    )
+                                };
+                                self.fl_first.set(first);
+                                let thumb0 = if max_first > 0 && span > 0.0 {
+                                    (first as f32 / max_first as f32) * span
+                                } else {
+                                    0.0
+                                };
+                                self.fl_scrub.set(Some(TreeScrub {
+                                    grab_at: pos.1,
+                                    thumb0,
+                                    span,
+                                    max_first,
+                                }));
+                                ctx.mark_dirty();
+                                return true;
+                            }
+                        }
                         let target = {
                             let entries = self.fl_entries.borrow();
                             let query = self.fl_query.borrow().clone();
+                            // ★ m370：必须走 `file_list::matches`，不能手写一套——
+                            //   绘制那边 Parent 恒命中，这里若把它筛掉，两边行号就错位，
+                            //   点第 3 行会打开第 2 行的东西。
                             let hits: Vec<&crate::core::file_list::Entry> = entries
                                 .iter()
-                                .filter(|e| {
-                                    query.trim().is_empty()
-                                        || e.label
-                                            .to_lowercase()
-                                            .contains(&query.trim().to_lowercase())
-                                })
+                                .filter(|e| crate::core::file_list::matches(e, &query))
                                 .collect();
                             let cap = tree::capacity(fp.h, false);
                             let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
@@ -5599,6 +5706,12 @@ impl ImageCanvas {
                 self.lmb_pending.set(None);
                 // 拖树的滚动指示（m307）：松手即收，绝不当成"点行进层"。
                 if self.tree_scrub.take().is_some() {
+                    self.sync_hand(pos);
+                    ctx.mark_dirty();
+                    return true;
+                }
+                // 拖列表的滚动指示（m370）：同上，松手即收，别当成"打开那一项"。
+                if self.fl_scrub.take().is_some() {
                     self.sync_hand(pos);
                     ctx.mark_dirty();
                     return true;
