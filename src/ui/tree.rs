@@ -49,6 +49,14 @@ pub fn width_for(vw: f32, share: f32) -> f32 {
     want.min((vw - SIDE_VIEW_PX_MIN as f32).max(lo.min(vw * 0.5)))
 }
 
+/// m374：左栏与画布相接的那条细线色 —— 与右栏信息面板的 `SplitHandle` 同源
+/// （windui 主题的 `split.handle`，浅色 #E2E8F0 / 深色 #2E3B50）。
+/// 旧的 `tk::panel_edge()` 深色 α=0（不画），正是"右栏有白线、左栏没有"的根因。
+pub(crate) fn panel_edge_color() -> windui::geometry::Color {
+    let th = windui::theme::current();
+    th.split.handle(&th.palette)
+}
+
 /// 左栏比例上限（30%，与 config 的 `FILE_LIST_RATIO_MAX` 同）。
 pub const FILE_LIST_SHARE_MAX: f32 = 0.30;
 /// 左栏绝对上限（比 m366 固定的 `TREE_W`=184 宽不少，但仍不挤占画面）。
@@ -62,11 +70,13 @@ pub fn panel(content: Rect, w: f32) -> Rect {
 /// 截断提示占的高度：与一行节点同高，画在面板最下面。
 const NOTICE_H: i32 = ROW_H;
 
-/// 滚动指示的视觉厚度 / 最小滑块长 / 命中热区。★ 与缩略图条同一组尺寸
-/// （`filmstrip` 的 6 / 24 / 16）：两块地并排站着，条一粗一细会显得是两套东西。
-const BAR_T: f32 = 6.0;
+/// 滚动指示的视觉厚度 / 最小滑块长 / 命中热区。
+/// ★ m374：`BAR_T` 改用 windui 框架滚动条的 `TRACK_W`（7），`BAR_HIT` 已是框架的
+/// `HIT_W`（16）——文件面板的滚动条与信息面板 / 设置页那套**同宽同色**，
+/// 不再是自绘的一套浮层样式。
+const BAR_T: f32 = windui::core::scrollbar::TRACK_W;
 const BAR_MIN: f32 = 24.0;
-const BAR_HIT: f32 = 16.0;
+const BAR_HIT: f32 = windui::core::scrollbar::HIT_W as f32;
 /// 树没列全时给的一句。短到最窄的树也装得下（112 - 16 = 96dp）。
 const NOTICE_TEXT: &str = "还有层没列出";
 
@@ -225,7 +235,7 @@ pub fn paint(
         FlatEdges::new(false, true, false),
         true,
         &Paint::fill(tk::tree_bg()),
-        &Paint::fill(tk::panel_edge()),
+        &Paint::fill(panel_edge_color()),
     );
 
     let cap = capacity(panel.h, notice);
@@ -326,23 +336,32 @@ pub fn paint(
     }
     // ★ m307：树比一屏长才有滚动指示。轨道只覆盖 `rows_area`，不压提示行。
     if let Some((track, thumb)) = scroll_bar(panel, first, cap, nodes.len(), notice) {
+        paint_scroll(canvas, track, thumb);
+    }
+}
+
+/// m374：滚动条绘制——与 windui 框架的 `scrollbar` 同口径（同色、同宽）。
+/// `track()` 默认 `None`（不画轨道，只露滑块），与信息面板 / 设置页那套一致；
+/// 旧的 `strip_track/strip_thumb` 是另一套浮层样式，才显得"文件面板的滚动条不同"。
+fn paint_scroll(canvas: &mut dyn Canvas, track: Rect, thumb: Rect) {
+    if let Some(track_color) = windui::core::scrollbar::track() {
         canvas.fill_round_rect(
             track.x as f32,
             track.y as f32,
             track.w as f32,
             track.h as f32,
             1.0,
-            &Paint::fill(tk::strip_track()),
-        );
-        canvas.fill_round_rect(
-            thumb.x as f32,
-            thumb.y as f32,
-            thumb.w as f32,
-            thumb.h as f32,
-            1.0,
-            &Paint::fill(tk::strip_thumb()),
+            &Paint::fill(track_color),
         );
     }
+    canvas.fill_round_rect(
+        thumb.x as f32,
+        thumb.y as f32,
+        thumb.w as f32,
+        thumb.h as f32,
+        1.0,
+        &Paint::fill(windui::core::scrollbar::thumb(false)),
+    );
 }
 
 /// 树底部的一行提示。用次要色，看着是注脚而不是又一个可点的层。
@@ -456,9 +475,21 @@ pub fn paint_file_list(
     first: usize,
     hover: Option<usize>,
 ) {
-    if entries.is_empty() || panel.w <= 0 || panel.h <= 0 {
+    if panel.w <= 0 || panel.h <= 0 {
         return;
     }
+    // m374：面板底色先画——空表 / 无命中也要有一块面板在，不能整块消失。
+    // 接触边走 panel_edge_color()（与右侧 SplitHandle 同源），两侧细线一致。
+    fill_panel_open(
+        canvas,
+        panel,
+        10.0,
+        FlatEdges::new(false, true, false),
+        true,
+        &Paint::fill(tk::tree_bg()),
+        &Paint::fill(panel_edge_color()),
+    );
+
     // 命中表：★ m371 统一走 `file_list::matches`——与 canvas 侧的点击 / ↑↓ / 高亮
     // 完全同源。原先这里手写了一套 filter（Parent 不恒命中），正是 m370 行号错位
     // 那类"同一判断两处实现"的隐患；加了灰行后更不能留两份。
@@ -473,16 +504,6 @@ pub fn paint_file_list(
     }
     let max_first = max_first(hits.len(), cap);
     let first = first.min(max_first);
-
-    fill_panel_open(
-        canvas,
-        panel,
-        10.0,
-        FlatEdges::new(false, true, false),
-        true,
-        &Paint::fill(tk::tree_bg()),
-        &Paint::fill(tk::panel_edge()),
-    );
 
     let ts = TextStyle::new(super::tokens::SIZE_BODY);
     let text = tk::overlay_text();
@@ -539,22 +560,7 @@ pub fn paint_file_list(
         );
     }
     if let Some((track, thumb)) = scroll_bar(panel, first, cap, hits.len(), false) {
-        canvas.fill_round_rect(
-            track.x as f32,
-            track.y as f32,
-            track.w as f32,
-            track.h as f32,
-            1.0,
-            &Paint::fill(tk::strip_track()),
-        );
-        canvas.fill_round_rect(
-            thumb.x as f32,
-            thumb.y as f32,
-            thumb.w as f32,
-            thumb.h as f32,
-            1.0,
-            &Paint::fill(tk::strip_thumb()),
-        );
+        paint_scroll(canvas, track, thumb);
     }
     // 过滤词显示在面板底部（与树的"还有层没列出"同一块注脚区），用户能看见自己筛了什么。
     if !query.trim().is_empty() {
@@ -679,8 +685,10 @@ mod tests {
             "树背板必须用自己的那一档"
         );
         // m311：浅色端填充色分不到 5 个 ΔE，右缘那条 1dp 线是唯一的硬边界。
+        // m374：这条线改走 panel_edge_color()（与右栏 SplitHandle 同源），
+        // 不再用 tk::panel_edge()——后者深色 α=0，正是"右栏有白线左栏没有"的根因。
         assert!(
-            prod.contains("&Paint::fill(tk::panel_edge())"),
+            prod.contains("&Paint::fill(panel_edge_color())"),
             "树背板没画相接边那条分隔线：浅色下它和缩略图条只差 4 个 ΔE，会糊在一起"
         );
         // 负向臂：退回看图区或缩略图条的底色，都会让两块地糊成一整片。
@@ -796,5 +804,12 @@ mod tests {
             !prod.contains("Paint::fill(tk::slot_cur())"),
             "当前层又退回缩略图格的 6% 叠加了——压在实心树底上等于没标"
         );
+    }
+
+    #[test]
+    fn edge_color_matches_split_handle() {
+        // m374：左栏接触边必须与右栏 SplitHandle 同一色（否则"一边有白线一边没有"）。
+        let th = windui::theme::current();
+        assert_eq!(panel_edge_color(), th.split.handle(&th.palette));
     }
 }

@@ -316,6 +316,37 @@ fn tree_width_drag(s: &TreeWidthScrub, x: f32) -> f32 {
     (s.w0 + (x - s.grab_at)).max(0.0)
 }
 
+/// m374：文件列表该浏览哪个目录。
+///
+/// 用户口径：没打开图片时也要显示文件面板——用「最近打开的文件所在目录」作浏览起点，
+/// 首次启动没有历史则退到 exe 所在目录。有当前图（含空目录 gallery）时仍跟 gallery_dir。
+/// 这样面板恒有父目录可返回、恒有内容可点，不会整块消失。
+fn browse_dir(viewer: &Viewer) -> Option<PathBuf> {
+    browse_dir_from(
+        viewer.gallery_dir(),
+        crate::core::recent::list().into_iter().next(),
+        std::env::current_exe().ok(),
+    )
+}
+
+/// `browse_dir` 的纯逻辑：优先级 当前图目录 → 最近文件所在目录 → exe 目录。
+/// 拆出来是为了单测三条回退路径（IO 收集留在 browse_dir 里）。
+fn browse_dir_from(
+    gallery: Option<&std::path::Path>,
+    recent_first: Option<PathBuf>,
+    exe: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(d) = gallery {
+        return Some(d.to_path_buf());
+    }
+    if let Some(p) = recent_first {
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    exe.and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
 /// 滚轮翻页档每张图需要的增量（一格 WHEEL_DELTA）。
 const WHEEL_STEP: i32 = 120;
 
@@ -3407,7 +3438,11 @@ impl Widget for ImageCanvas {
         // 树是**整包一棵**（一次建全，见 `core::archive`），同一包的任意层共用 ⇒ 只有
         // 换层 / 换文件才重读。★ 不能每帧调 `tree_of`：它要读 `layer.tsv` 才知道
         // "这一层是不是包层"，那是每帧一次文件系统调用。
-        let gallery_dir = self.viewer.borrow().gallery_dir().map(Path::to_path_buf);
+        // m374：没打开图片时也显示文件面板——浏览目录退到最近文件所在目录 / exe 目录。
+        let gallery_dir = {
+            let v = self.viewer.borrow();
+            browse_dir(&v)
+        };
         // m372：改排序也要重排左栏——rare 的显式动作，与换目录走同一条重建路径
         // （树重读一次很便宜；不值得为它拆两套状态机）。
         let sort_now = self.config.borrow().sort_spec();
@@ -3541,9 +3576,9 @@ impl Widget for ImageCanvas {
         // 用户真机反馈"一直出现、关不掉"——m366 第一版只要有条目就常驻，等于给
         // 每个普通目录强加一条侧栏。现在只有勾选了才占宽度，无边框形态一律不显示。
         // ★ 关掉之后**压缩包层回落到 m300 的层级树**（那是既有行为，不跟着一起关）。
-        let file_list_on = !chrome::borderless()
-            && self.config.borrow().file_list
-            && !self.fl_entries.borrow().is_empty();
+        // m374：面板显隐只看配置与形态，不再看 entries 是否为空——
+        // 没图/空目录时也有 Parent 行或空面板提示，面板恒在。
+        let file_list_on = !chrome::borderless() && self.config.borrow().file_list;
         let tree_on = !chrome::borderless() && !self.tree_nodes.borrow().is_empty();
         // m373：存内容宽供拖动算比例用（与绘制同一基准）。
         self.canvas_content_w.set(content.w);
@@ -4170,7 +4205,7 @@ impl Widget for ImageCanvas {
         self.tree_at.set(None);
         // m367：文件列表优先——普通目录与压缩包层都由它接管左栏（列图片 + 子层 + 回上层）。
         // m368：只有勾选了「界面 ▸ 文件列表」才走这条；关着时包层回落到 m300 层级树。
-        if tree_w > 0 && self.config.borrow().file_list && !self.fl_entries.borrow().is_empty() {
+        if tree_w > 0 && self.config.borrow().file_list {
             let entries = self.fl_entries.borrow();
             let p = tree::panel(content, tree_w as f32);
             let query = self.fl_query.borrow().clone();
@@ -4240,19 +4275,28 @@ impl Widget for ImageCanvas {
         }
 
         // m373：左栏右缘画一条宽度抓手（视觉 1px + 左右各 8px 热区，与右侧面板
-        // SplitHandle 同款）。只在左栏真的显示时画；几何存下来给 pointer 命中。
+        // SplitHandle 同款）。m374：颜色也同源——静止用 `split.handle`（与面板细线
+        // 同一条、同一色），拖动中 2px `split.handle_active`，与右栏手感逐项对齐。
         self.tree_grip_at.set(if tree_w > 0 {
             let gx = content.x + tree_w;
             let gy = content.y;
             let gh = content.h;
-            // 拖动中 / 悬停时给一条亮线，平时低调（次要色），不喧宾夺主。
             let active = self.tree_width_scrub.get().is_some();
-            let c = if active {
-                tk::strip_thumb()
-            } else {
-                tk::panel_edge()
+            let (c, t) = {
+                let th = windui::theme::current();
+                if active {
+                    (th.split.handle_active(&th.palette), 2.0)
+                } else {
+                    (th.split.handle(&th.palette), 1.0)
+                }
             };
-            canvas.fill_rect(gx as f32 - 0.5, gy as f32, 1.0, gh as f32, &Paint::fill(c));
+            canvas.fill_rect(
+                gx as f32 - (t / 2.0),
+                gy as f32,
+                t,
+                gh as f32,
+                &Paint::fill(c),
+            );
             Some(Rect::new(gx - 8, gy, 16, gh))
         } else {
             None
@@ -9531,5 +9575,31 @@ fn system_body(h: &Handles) -> Element {
             "拖到 x=0 左移 100 → 宽 100"
         );
         assert_eq!(tree_width_drag(&s, -500.0), 0.0, "继续左拖被夹到非负");
+    }
+
+    // m374：浏览目录回退优先级 —— 当前图目录 > 最近文件目录 > exe 目录。
+    #[test]
+    fn browse_dir_priority() {
+        use std::path::PathBuf;
+        let g = PathBuf::from("D:/gallery");
+        let recent = PathBuf::from("E:/recent/a.png");
+        let exe = PathBuf::from("C:/app/rupix.exe");
+        // 有当前图：恒用它，忽略 recent / exe。
+        assert_eq!(
+            browse_dir_from(Some(g.as_path()), Some(recent.clone()), Some(exe.clone())),
+            Some(g.clone())
+        );
+        // 无图、有最近文件：取它所在目录。
+        assert_eq!(
+            browse_dir_from(None, Some(recent.clone()), Some(exe.clone())),
+            Some(PathBuf::from("E:/recent"))
+        );
+        // 无图、最近文件没有父目录：退 exe 目录。
+        assert_eq!(
+            browse_dir_from(None, Some(PathBuf::from("bare.png")), Some(exe.clone())),
+            Some(PathBuf::from("C:/app"))
+        );
+        // 全无：None（极端）。
+        assert_eq!(browse_dir_from(None, None, None), None);
     }
 }
