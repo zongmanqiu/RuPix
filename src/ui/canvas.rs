@@ -347,6 +347,21 @@ fn browse_dir(
         .clone()
 }
 
+/// m376：让 `cursor` 落在可视窗口 `[first, first+cap)` 内所需的首行。
+///
+/// 已是可见就不动（保持用户当前的滚动位置）；高了顶到行、低了沉到底。
+/// 纯计算，便于单测（不碰面板几何）。
+fn follow_cursor(cursor: usize, first: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    if cursor < first {
+        cursor
+    } else if cursor >= first + cap {
+        cursor + 1 - cap
+    } else {
+        first
+    }
+}
+
 /// 目录有效性校验：`dir` 存在且是目录就用它，否则退到 `exe` 所在目录（也须存在）。
 /// 抽成纯逻辑便于单测（`is_dir` 的 IO 只在真实调用时发生）。
 fn valid_or_fallback(dir: Option<PathBuf>, exe: Option<PathBuf>) -> Option<PathBuf> {
@@ -4528,6 +4543,15 @@ impl Widget for ImageCanvas {
                                 )
                             };
                             self.fl_cursor.set(cur);
+                            // m376：游标移出可视窗口时列表跟着滚（否则 ↑↓ 把光标
+                            // 移到看不见的行上，用户以为没反应）。cap 取上一帧面板几何。
+                            if let Some(fp) = self.fl_at.get() {
+                                let cap = tree::capacity(fp.h, false).max(1);
+                                let first = follow_cursor(cur, self.fl_first.get(), cap);
+                                if first != self.fl_first.get() {
+                                    self.fl_first.set(first);
+                                }
+                            }
                             ctx.mark_dirty();
                             return true;
                         }
@@ -9652,5 +9676,20 @@ fn system_body(h: &Handles) -> Element {
         assert_eq!(valid_or_fallback(Some(missing), Some(exe)), Some(exists));
         // 连兜底目录都没有：None。
         assert_eq!(valid_or_fallback(None, None), None);
+    }
+
+    // m376：↑↓ 游标跟随滚动 —— 可见就不动，出界才翻到刚好能看见。
+    #[test]
+    fn follow_cursor_keeps_cursor_visible() {
+        // 窗口 [0,10)，游标 5：已在窗口内，首行不动。
+        assert_eq!(follow_cursor(5, 0, 10), 0);
+        // 游标 10：刚出下界 → 首行 1（窗口变 [1,11)，10 在末尾）。
+        assert_eq!(follow_cursor(10, 0, 10), 1);
+        // 游标 25：远出下界 → 首行 16（窗口 [16,26)）。
+        assert_eq!(follow_cursor(25, 0, 10), 16);
+        // 游标 3 在窗口 [5,15) 之上 → 首行顶到 3。
+        assert_eq!(follow_cursor(3, 5, 10), 3);
+        // cap=0 视作 1，不 panic。
+        assert_eq!(follow_cursor(4, 0, 0), 4);
     }
 }
