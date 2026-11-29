@@ -14,15 +14,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
-use windui::event::CursorShape;
+use windui::event::{CursorShape, Event, MouseButton, PointerKind};
 use windui::geometry::{Color, Rect, Size};
 use windui::prelude::*;
-use windui::render::Canvas;
+use windui::render::{Canvas, Paint};
 use windui::signal::{signal, Signal};
 use windui::style::Style;
 use windui::text::TextEngine;
 use windui::ui::rich::{Para, RichDoc, SpanStyle};
-use windui::ui::split::{SplitHandle, SplitOpts};
+use windui::ui::split::SplitOpts;
 
 use self::properties::MetaSignals;
 use super::chrome;
@@ -639,6 +639,46 @@ pub fn build(
     Element::stack().fill().child(dark).child(light)
 }
 
+/// 面板标题行：`row[ 标题 (吃掉剩余宽) , 40×40 收起钮 ]`，固定 [`chrome::STRIP_H`] 高。
+///
+/// ★ m382：左栏文件面板与右栏信息面板**共用这一份**。用户真机反馈"都是面板，结果搞这么
+///   不同"——标题行的高度、底色、内边距、图标字体与尺寸、箭头字形全在这里定，两栏各自
+///   只给标题文字和收起动作，不可能再漂移出两套观感。
+///
+/// `on_collapse` 收到的是点击收起钮的回调；两栏的"收起"落到各自的持久化开关上
+/// （右：`chrome.info.set_open(false)`，左：`config.file_list = false`）。
+pub fn panel_header(
+    title: &str,
+    tip: &str,
+    colors: PanelColors,
+    on_collapse: impl Fn(&mut EventCtx) + 'static,
+) -> Element {
+    Element::row()
+        .width_match()
+        .height(chrome::STRIP_H)
+        .cross(Align::Center)
+        .bg(colors.header)
+        .child(
+            Element::label(title.to_string())
+                .font_size(super::tokens::SIZE_BODY)
+                .fg(colors.text)
+                .padding_xy(10, 0)
+                .weight(1.0)
+                .max_lines(1)
+                .truncate(Truncate::End),
+        )
+        .child(
+            // 收起用 MDL2 的 ChevronLeft（与主窗标题栏同一套图标字体 / 统一图标尺寸）。
+            Element::icon_button("\u{E76B}")
+                .size(40, 40)
+                .font_family(super::tokens::FAMILY_ICON)
+                .font_size(super::tokens::SIZE_ICON)
+                .fg(colors.text)
+                .tooltip(tip.to_string())
+                .on_click(on_collapse),
+        )
+}
+
 /// 用一套配色建一扇窗的面板树。`build` 只负责建两份主题副本，布局全在这里。
 ///
 /// `colors` 是**唯一**取色入口：本函数（含 [`info_card`] / [`info_row`]）不读
@@ -668,30 +708,7 @@ pub fn build_one(
             ctx.mark_dirty();
         }
     };
-    let header = Element::row()
-        .width_match()
-        .height(chrome::STRIP_H)
-        .cross(Align::Center)
-        .bg(colors.header)
-        .child(
-            Element::label("信息")
-                .font_size(super::tokens::SIZE_BODY)
-                .fg(colors.text)
-                .padding_xy(10, 0)
-                .weight(1.0)
-                .max_lines(1)
-                .truncate(Truncate::End),
-        )
-        .child(
-            // 收起用 MDL2 的 ChevronLeft（与主窗标题栏同一套图标字体 / 统一图标尺寸）。
-            Element::icon_button("\u{E76B}")
-                .size(40, 40)
-                .font_family(super::tokens::FAMILY_ICON)
-                .font_size(super::tokens::SIZE_ICON)
-                .fg(colors.text)
-                .tooltip("收起信息面板")
-                .on_click(close_panel),
-        );
+    let header = panel_header("信息", "收起信息面板", colors, close_panel);
 
     // 没有卡片时的空态：只写一句提示，不占位。`info_active` 为假时才显示，
     // 与卡片互斥——两者若同时可见，用户会以为卡片下面还挂着一张空卡。
@@ -1064,91 +1081,159 @@ fn info_row(label: &'static str, value: Signal<String>, colors: PanelColors) -> 
         )
 }
 
-/// 画布与面板之间的分隔条适配器：windui 的 [`SplitHandle`] 只管比例，本适配器补上
-/// **像素范围**（[`clamp_ratio`]）：窄窗里往左拖到端头时，windui 只钳到 `max = 0.95`
-/// （画布最多 95%，面板剩 5%），面板会缩成一条放不下字；这里每拖一下就按
-/// 240..=`panel_max_px` 夹回去。
+/// 画布与面板之间的分隔条适配器。左右两栏共用**同一个类型**。
+///
+/// 它比 windui 的 [`SplitHandle`](windui::ui::split::SplitHandle) 多三件事，所以没有直接复用那个控件：
+///
+/// 1. **像素范围**（`clamp`）：windui 只按比例钳（0..=0.95），窄窗里面板会缩成放不下字的
+///    一条；这里每拖一下就按各自的像素限界夹回去。
+/// 2. **左侧扣减**（`skip`）：`SplitHandle` 把比例定义成"第一栏占父容器的比例"。右栏的
+///    父容器整行里现在还有左栏，必须扣掉才能让右栏宽度不受左栏影响——这正是右栏
+///    "拖左栏时右栏跟着变"那种耦合的止损点。
+/// 3. **可重建**：禁用 / 隐藏时框架调 [`Widget::reset_interaction`]，而 `SplitHandle`
+///    的 `dragging`/`hover` 是私有字段、没有公开重置口子；自己持有两个 bool 才清得掉。
+///
+/// 视觉与光标仍与 `SplitHandle` **同源**（同一套 `theme.split.*` token、同样是 `SizeWE`）。
 pub struct PanelSplitHandle {
-    inner: SplitHandle,
-    chrome: Rc<chrome::Chrome>,
-    /// 重建 `inner` 用的同一份参数（见 `reset_interaction`）。
+    ratio: Signal<f32>,
     opts: SplitOpts,
+    /// 每拖一下做的像素夹取（右：`clamp_ratio`；左：`file_list` 的比例限界）。
+    clamp: Rc<dyn Fn(f32) -> f32>,
+    /// 父容器起点到本栏起点的像素（左版 0；右版 = 左栏宽 + 左抓手厚）。
+    skip: Rc<dyn Fn() -> i32>,
+    dragging: bool,
+    hover: bool,
 }
 
 impl PanelSplitHandle {
+    /// 右栏（信息面板）抓手：比例是"看图区占扣除左栏后可用宽的比例"。
     pub fn new(chrome: Rc<chrome::Chrome>) -> Self {
-        // ★ m379：抓手的可拖范围必须与面板自己的比例限界**同一套**。
-        //   `SplitHandle` 的 ratio 是"看图区占比"（第一栏），面板占比 share = 1−ratio；
-        //   面板限界 share∈[PANEL_SHARE_MIN, PANEL_SHARE_MAX] ⇒ ratio∈[1−MAX, 1−MIN]。
-        //   旧值写死 0.05..0.95：拖到最右时组件把 ratio 顶到 0.95（面板 5%），
-        //   `tick` 又按面板下限夹回 0.85（面板 15%），两者每帧往返 ⇒ 右栏宽度跳跃。
-        //   左栏是自己夹取、没有这条组件回路，所以不跳。对齐后组件自己就夹在合法域，
-        //   `tick` 不再需要纠正，跳跃消失。
+        // ★ m379：抓手的可拖范围必须与面板自己的比例限界**同一套**。面板占比
+        //   share = 1−ratio，限界 [PANEL_SHARE_MIN, PANEL_SHARE_MAX] ⇒ ratio 的域是
+        //   [1−MAX, 1−MIN]。旧值写死 0.05..0.95：拖到最右时组件顶到 0.95（面板 5%），
+        //   `tick` 又按面板下限夹回 0.85（面板 15%），两者每帧往返 ⇒ 宽度跳跃。
         let opts = SplitOpts {
             thickness: HANDLE_W,
             min: 1.0 - PANEL_SHARE_MAX,
             max: 1.0 - PANEL_SHARE_MIN,
         };
-        let inner = SplitHandle::new(Axis::Horizontal, chrome.info.ratio, opts);
+        let c = chrome.clone();
         Self {
-            inner,
-            chrome,
+            ratio: chrome.info.ratio,
             opts,
-        }
-    }
-
-    fn clamp(&self, ctx: &mut EventCtx) {
-        let cw = self.chrome.info.content_w.get();
-        if cw <= 0 {
-            return;
-        }
-        let r = self.chrome.info.ratio.get();
-        let next = clamp_ratio(r, cw);
-        if (next - r).abs() > f32::EPSILON {
-            self.chrome.info.ratio.set(next);
-            ctx.mark_layout_dirty();
+            clamp: Rc::new(move |r| {
+                let cw = c.info.content_w.get();
+                if cw <= 0 {
+                    r
+                } else {
+                    clamp_ratio(r, cw)
+                }
+            }),
+            skip: Rc::new(|| 0),
+            dragging: false,
+            hover: false,
         }
     }
 }
 
 impl Widget for PanelSplitHandle {
-    fn measure(&self, avail: Size, style: &Style, text: &mut dyn TextEngine) -> Size {
-        self.inner.measure(avail, style, text)
+    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        // 主轴固定厚度，交叉轴撑满——分隔线要贯穿整个容器。
+        Size::new(self.opts.thickness, avail.h)
     }
 
     fn paint(
         &self,
         bounds: Rect,
-        content: Rect,
-        focused: bool,
+        _content: Rect,
+        _focused: bool,
         enabled: bool,
         canvas: &mut dyn Canvas,
-        style: &Style,
+        _style: &Style,
     ) {
-        // 1px 槽只由 SplitHandle 自己那条线填满；不再铺底色（铺了就是一条宽色带）。
-        self.inner
-            .paint(bounds, content, focused, enabled, canvas, style);
+        // 与 windui `SplitHandle` 逐项对齐：静止 1px、激活 2px 强调色；命中区仍是整条
+        // `thickness`（视觉不把槽染成粗条，跟界面里其它分隔线同一量级）。
+        let th = windui::theme::current();
+        let active = enabled && (self.dragging || self.hover);
+        let color = if active {
+            th.split.handle_active(&th.palette)
+        } else {
+            th.split.handle(&th.palette)
+        };
+        let t = (if active { 2 } else { 1 }).min(bounds.w.max(0));
+        let x = bounds.x + (bounds.w - t) / 2;
+        canvas.fill_rect(
+            x as f32,
+            bounds.y as f32,
+            t as f32,
+            bounds.h as f32,
+            &Paint::fill(color),
+        );
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &windui::event::Event) -> bool {
-        let used = self.inner.on_event(ctx, ev);
-        if used {
-            self.clamp(ctx);
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Enter => {
+                self.hover = true;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Leave => {
+                self.hover = false;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                self.dragging = true;
+                ctx.capture();
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Move if self.dragging => {
+                let me = ctx.id();
+                let parent = {
+                    let tree = ctx.tree_mut();
+                    tree.get(me)
+                        .and_then(|n| n.parent)
+                        .map(|pid| tree.abs_bounds(pid))
+                };
+                if let Some(parent) = parent {
+                    // 扣掉本栏左侧那一段（右版 = 左栏 + 左抓手），比例只在剩余宽里有意义。
+                    let skip = (self.skip)();
+                    let usable = (parent.w - skip - self.opts.thickness).max(1) as f32;
+                    let r = ((p.pos.x - parent.x - skip - self.opts.thickness / 2) as f32 / usable)
+                        .clamp(self.opts.min, self.opts.max);
+                    let r = (self.clamp)(r);
+                    if (r - self.ratio.get()).abs() > f32::EPSILON {
+                        self.ratio.set(r);
+                        // 权重变了要重排；信号写入只保证重绘。
+                        ctx.mark_layout_dirty();
+                    }
+                }
+                true
+            }
+            PointerKind::Up if self.dragging => {
+                self.dragging = false;
+                ctx.release_capture();
+                ctx.mark_dirty();
+                true
+            }
+            _ => false,
         }
-        used
     }
 
     fn cursor(&self) -> CursorShape {
-        self.inner.cursor()
+        CursorShape::SizeWE
     }
 
-    /// 面板被禁用（锁定）或隐藏（窄窗 / 无边框）时，框架调这里清交互态。
-    ///
-    /// `SplitHandle` 没有公开的重置口子：`dragging` / `hover` 是私有字段，禁用后
-    /// `Up` 被核心层丢掉，这两个位会永远冻在 true——复显时描边亮着，下次按下还会
-    /// 先进拖动分支。重建一枚新控件是唯一能同时清掉两者的办法（比例信号照旧共享）。
+    /// 禁用（锁定）或隐藏（收栏 / 窄窗）时，框架调这里清交互态——否则 `Up` 被核心层
+    /// 丢掉后 `dragging`/`hover` 会永远冻在 true，复显时描边亮着、下次按下直接进拖动。
     fn reset_interaction(&mut self) {
-        self.inner = SplitHandle::new(Axis::Horizontal, self.chrome.info.ratio, self.opts);
+        self.dragging = false;
+        self.hover = false;
     }
 }
 
