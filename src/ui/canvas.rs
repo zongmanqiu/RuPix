@@ -246,54 +246,6 @@ pub struct ImageCanvas {
     /// 都用这一份；悬浮工具栏那一层仍用完整的 `last`（它本来就是浮层）。
     last_work: Cell<Rect>,
 
-    // ── 文件树（m300）──
-    /// 整包层树（先序）。只在"这一层来自压缩包"时非空——普通目录不画树。
-    tree_nodes: RefCell<Vec<crate::core::archive::TreeNode>>,
-    /// 这批节点属于哪个层目录。换层 / 换文件时重读并把滚动归零：
-    /// 树的顺序跟着包走，旧首行在新树里指的是另一层。
-    tree_for: RefCell<Option<PathBuf>>,
-    /// 当前层在包里的路径段（`here()` 的结果）。与节点一起缓存——`here` 要读
-    /// `layer.tsv`，不能每帧读一次。
-    tree_segs: RefCell<Option<Vec<String>>>,
-    /// 上一帧画出的树几何（**视口绝对坐标**）。`None` = 这一帧没画树，
-    /// 事件回调据此决定拦不拦滚轮、点不点得中。
-    tree_at: Cell<Option<Rect>>,
-    /// 树的首行下标（滚动）。
-    tree_first: Cell<usize>,
-    /// 悬停的节点下标，只用于高亮。
-    tree_hover: Cell<Option<usize>>,
-    /// 这棵树有没有被层级预算截断（m306）。与节点同一批缓存：只在换层 / 换文件时
-    /// 跟着 `tree.tsv` 重读一次，不是每帧一次文件系统调用。
-    tree_truncated: Cell<bool>,
-    /// 正在拖树的滚动指示（m307）。`None` = 没在拖。
-    tree_scrub: Cell<Option<TreeScrub>>,
-
-    // ── 普通目录文件列表（m366 / E13-P1）──
-    /// 当前目录层的条目（子目录 + 子包 + 图片 + Parent），只在普通目录非空。
-    /// 与 tree_nodes 互斥：压缩图层用树，普通目录用这张表。
-    fl_entries: RefCell<Vec<crate::core::file_list::Entry>>,
-    /// 这批条目属于哪个目录。换目录才重读，避免每帧 read_dir。
-    fl_for: RefCell<Option<PathBuf>>,
-    /// m372：建表时的排序口径。改排序（右键「排序 ▸」/设置页）也要重排左栏，
-    /// 但不必重读盘——用这格比对口径变化，复用已读的元数据重排。
-    fl_sort_for: Cell<crate::core::gallery::SortSpec>,
-    /// 底部过滤词（只筛这张表，不写配置）。
-    fl_query: RefCell<String>,
-    /// 首行 / 游标 / 悬停（命中表下标）。
-    fl_first: Cell<usize>,
-    fl_cursor: Cell<usize>,
-    fl_hover: Cell<Option<usize>>,
-    /// 上一帧画出的面板几何（视口绝对坐标）；事件据此判断是否点在列表上。
-    fl_at: Cell<Option<Rect>>,
-    /// 过滤输入是否激活（Alt+K 进入）。激活时字符键写入 fl_query，不触发看图快捷键。
-    fl_filtering: Cell<bool>,
-    /// 当前图在条目表里的行号（用于高亮 + 自动跟随）；`None` = 当前图不在表里，
-    /// 或正处在筛选态（那时高亮归用户游标）。m370。
-    fl_cur_row: Cell<Option<usize>>,
-    /// 上面那个行号是给哪张图算的——换图才重扫整表，翻页时不做无用功。
-    fl_cur_for: RefCell<Option<PathBuf>>,
-    /// 正在拖列表的滚动指示（复用树的 `TreeScrub`：几何与换算同一套）。m370。
-    fl_scrub: Cell<Option<TreeScrub>>,
     /// m373：正在拖左栏右缘的宽度抓手（x 轴）。按下记指针 x 与当时宽度，
     /// 移动时按位移改 share 写配置；与右侧信息面板的 SplitHandle 手感一致。
     tree_width_scrub: Cell<Option<TreeWidthScrub>>,
@@ -302,16 +254,76 @@ pub struct ImageCanvas {
     /// m373：最近一帧的内容区宽度（绘制时写、拖动时读），保证"画多宽"与"算比例"
     /// 用同一个基准；不能拿 work 宽替代——那会把 chrome 占位算进去。
     canvas_content_w: Cell<i32>,
-    /// m375：无图时的文件面板浏览目录（最近文件所在目录 / exe 目录），**惰性算一次**。
-    /// `None` = 还没算；`Some(Option<..>)` = 已算过（内层 `None` = 连兜底都没有）。
-    /// 不缓存就会每帧 `recent::list()`（clone 整个 Vec）+ `current_exe()`（系统调用），
-    /// 违反"绘制路径不读文件系统"的纪律（m374 埋的雷）。
-    boot_browse_dir: RefCell<Option<Option<PathBuf>>>,
-    /// m379：文件面板**自己的**浏览目录——用户点目录 / 「返回上层」时刻意导航的目标。
-    /// 优先级低于 `viewer.gallery_dir()`（看图目录恒优先、打开图自动跟随），但高于
-    /// recent/exe 兜底：这样返回上层到**空目录**也能停在原地继续返回，而不是被
-    /// `Viewer::open` 的"NoImages"清空后退回最近目录。`None` = 用户还没主动导航过。
-    fl_browse_dir: RefCell<Option<PathBuf>>,
+    /// m382 步骤①：左栏文件面板全部状态（文件列表 + 包层树 + 浏览目录）。
+    /// 与以后的左栏 widget 共享（`Rc`），键盘仍留在画布、通过它读写。
+    panel: Rc<FilePanelState>,
+}
+
+/// m382 步骤①：左栏文件面板的全部状态（文件列表 + 包层树 + 浏览目录）。
+///
+/// 从 `ImageCanvas` 抽出来，为步骤②把左栏做成独立 widget 做准备：widget 与画布
+/// （键盘仍留在画布）共享同一个 `Rc<FilePanelState>`。字段一律 Cell/RefCell，
+/// 所以共享后仍可随时读写，不必整体再套一层 `RefCell`。
+pub struct FilePanelState {
+    pub tree_nodes: RefCell<Vec<crate::core::archive::TreeNode>>,
+    pub tree_for: RefCell<Option<PathBuf>>,
+    pub tree_segs: RefCell<Option<Vec<String>>>,
+    pub tree_at: Cell<Option<Rect>>,
+    pub tree_first: Cell<usize>,
+    pub tree_hover: Cell<Option<usize>>,
+    pub tree_truncated: Cell<bool>,
+    pub tree_scrub: Cell<Option<TreeScrub>>,
+
+    pub fl_entries: RefCell<Vec<crate::core::file_list::Entry>>,
+    pub fl_for: RefCell<Option<PathBuf>>,
+    pub fl_sort_for: Cell<crate::core::gallery::SortSpec>,
+    pub fl_query: RefCell<String>,
+    pub fl_first: Cell<usize>,
+    pub fl_cursor: Cell<usize>,
+    pub fl_hover: Cell<Option<usize>>,
+    pub fl_at: Cell<Option<Rect>>,
+    pub fl_filtering: Cell<bool>,
+    pub fl_cur_row: Cell<Option<usize>>,
+    pub fl_cur_for: RefCell<Option<PathBuf>>,
+    pub fl_scrub: Cell<Option<TreeScrub>>,
+
+    pub boot_browse_dir: RefCell<Option<Option<PathBuf>>>,
+    pub fl_browse_dir: RefCell<Option<PathBuf>>,
+}
+
+impl FilePanelState {
+    pub fn new() -> Self {
+        Self {
+            tree_nodes: RefCell::new(Vec::new()),
+            tree_for: RefCell::new(None),
+            tree_segs: RefCell::new(None),
+            tree_at: Cell::new(None),
+            tree_first: Cell::new(0),
+            tree_hover: Cell::new(None),
+            tree_truncated: Cell::new(false),
+            tree_scrub: Cell::new(None),
+            fl_entries: RefCell::new(Vec::new()),
+            fl_for: RefCell::new(None),
+            fl_sort_for: Cell::new(crate::core::gallery::SortSpec::DEFAULT),
+            fl_query: RefCell::new(String::new()),
+            fl_first: Cell::new(0),
+            fl_cursor: Cell::new(0),
+            fl_hover: Cell::new(None),
+            fl_at: Cell::new(None),
+            fl_filtering: Cell::new(false),
+            fl_cur_row: Cell::new(None),
+            fl_cur_for: RefCell::new(None),
+            fl_scrub: Cell::new(None),
+            boot_browse_dir: RefCell::new(None),
+            fl_browse_dir: RefCell::new(None),
+        }
+    }
+}
+
+impl Default for FilePanelState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// m373：左栏宽度抓手的拖动状态（x 轴；与 `TreeScrub` 的 y 轴滚动分开）。
@@ -527,7 +539,7 @@ struct StripScrub {
 
 /// 正在拖树滚动指示的滑块（m307）。与 [`StripScrub`] 同构，只是树只有纵向。
 #[derive(Clone, Copy)]
-struct TreeScrub {
+pub struct TreeScrub {
     /// 按下那一刻指针的 y。
     grab_at: f32,
     /// 按下那一刻滑块顶的 y。
@@ -1260,31 +1272,10 @@ impl ImageCanvas {
             strip_dir: RefCell::new(None),
             strip_sort: Cell::new(0),
             last_work: Cell::new(Rect::new(0, 0, 1, 1)),
-            tree_nodes: RefCell::new(Vec::new()),
-            tree_for: RefCell::new(None),
-            tree_segs: RefCell::new(None),
-            tree_at: Cell::new(None),
-            tree_first: Cell::new(0),
-            tree_hover: Cell::new(None),
-            tree_truncated: Cell::new(false),
-            tree_scrub: Cell::new(None),
-            fl_entries: RefCell::new(Vec::new()),
-            fl_for: RefCell::new(None),
-            fl_sort_for: Cell::new(crate::core::gallery::SortSpec::DEFAULT),
-            fl_query: RefCell::new(String::new()),
-            fl_first: Cell::new(0),
-            fl_cursor: Cell::new(0),
-            fl_hover: Cell::new(None),
-            fl_at: Cell::new(None),
-            fl_filtering: Cell::new(false),
+            panel: Rc::new(FilePanelState::new()),
             tree_width_scrub: Cell::new(None),
             tree_grip_at: Cell::new(None),
             canvas_content_w: Cell::new(0),
-            boot_browse_dir: RefCell::new(None),
-            fl_browse_dir: RefCell::new(None),
-            fl_cur_row: Cell::new(None),
-            fl_cur_for: RefCell::new(None),
-            fl_scrub: Cell::new(None),
             menu_action_at: Rc::new(Cell::new(None)),
         }
     }
@@ -3501,15 +3492,16 @@ impl Widget for ImageCanvas {
         // m374：没打开图片时也显示文件面板——浏览目录退到最近文件所在目录 / exe 目录。
         let gallery_dir = {
             let v = self.viewer.borrow();
-            browse_dir(&v, &self.fl_browse_dir, &self.boot_browse_dir)
+            browse_dir(&v, &self.panel.fl_browse_dir, &self.panel.boot_browse_dir)
         };
         // m372：改排序也要重排左栏——rare 的显式动作，与换目录走同一条重建路径
         // （树重读一次很便宜；不值得为它拆两套状态机）。
         let sort_now = self.config.borrow().sort_spec();
-        let sort_changed = self.fl_sort_for.get() != sort_now;
-        let reload = self.tree_for.borrow().as_deref() != gallery_dir.as_deref() || sort_changed;
+        let sort_changed = self.panel.fl_sort_for.get() != sort_now;
+        let reload =
+            self.panel.tree_for.borrow().as_deref() != gallery_dir.as_deref() || sort_changed;
         if reload {
-            self.fl_sort_for.set(sort_now);
+            self.panel.fl_sort_for.set(sort_now);
             // 一次拿到「这棵树」与「当前层在哪」，两处都只在换层 / 换文件时算。
             let (nodes, cur) = match gallery_dir.as_deref() {
                 Some(d) => match crate::core::archive::here(d) {
@@ -3519,18 +3511,18 @@ impl Widget for ImageCanvas {
                 },
                 None => (Vec::new(), None),
             };
-            *self.tree_nodes.borrow_mut() = nodes;
+            *self.panel.tree_nodes.borrow_mut() = nodes;
             // ★ m306：截断标记与上面那批节点同源，同一趟 reload 一起读走。
             //   `tree_truncated` 对普通目录返回 false（`session_of` 直接 None）。
-            self.tree_truncated.set(
+            self.panel.tree_truncated.set(
                 gallery_dir
                     .as_deref()
                     .is_some_and(crate::core::archive::tree_truncated),
             );
-            *self.tree_segs.borrow_mut() = cur;
-            *self.tree_for.borrow_mut() = gallery_dir.clone();
-            self.tree_first.set(0);
-            self.tree_hover.set(None);
+            *self.panel.tree_segs.borrow_mut() = cur;
+            *self.panel.tree_for.borrow_mut() = gallery_dir.clone();
+            self.panel.tree_first.set(0);
+            self.panel.tree_hover.set(None);
 
             // m366 / E13-P1 + m367 / P2：普通目录与压缩包层都列出当前层的
             // 子目录 / 子包 / 图片。包层落盘后就是真实目录，图片走同一套 read_dir；
@@ -3621,14 +3613,14 @@ impl Widget for ImageCanvas {
                     build_with_sort(fl, parent_path, sort_now)
                 })
                 .unwrap_or_default();
-            *self.fl_entries.borrow_mut() = entries;
-            *self.fl_for.borrow_mut() = gallery_dir;
-            self.fl_first.set(0);
-            self.fl_cursor.set(0);
-            self.fl_query.borrow_mut().clear();
+            *self.panel.fl_entries.borrow_mut() = entries;
+            *self.panel.fl_for.borrow_mut() = gallery_dir;
+            self.panel.fl_first.set(0);
+            self.panel.fl_cursor.set(0);
+            self.panel.fl_query.borrow_mut().clear();
             // 表换了：当前图的行号缓存必须作废，否则高亮停在上一层的旧位置。
-            *self.fl_cur_for.borrow_mut() = None;
-            self.fl_cur_row.set(None);
+            *self.panel.fl_cur_for.borrow_mut() = None;
+            self.panel.fl_cur_row.set(None);
         }
         // 无边框形态下 chrome 全隐（含标题栏、缩略图条、信息条），树一起收：那时
         // 整块画面就是标题栏，留一条常驻面板就不叫无边框了（判据同缩略图条）。
@@ -3639,7 +3631,7 @@ impl Widget for ImageCanvas {
         // m374：面板显隐只看配置与形态，不再看 entries 是否为空——
         // 没图/空目录时也有 Parent 行或空面板提示，面板恒在。
         let file_list_on = !chrome::borderless() && self.config.borrow().file_list;
-        let tree_on = !chrome::borderless() && !self.tree_nodes.borrow().is_empty();
+        let tree_on = !chrome::borderless() && !self.panel.tree_nodes.borrow().is_empty();
         // m373：存内容宽供拖动算比例用（与绘制同一基准）。
         self.canvas_content_w.set(content.w);
         let tree_w = if file_list_on || tree_on {
@@ -4262,71 +4254,80 @@ impl Widget for ImageCanvas {
         //
         // 画在 chrome **之后**：树不占 `work`，两者根本不重叠（chrome 的几何全在
         // `work` 里推导），先后只影响"谁盖谁"这种不可能发生的情况。
-        self.tree_at.set(None);
+        self.panel.tree_at.set(None);
         // m367：文件列表优先——普通目录与压缩包层都由它接管左栏（列图片 + 子层 + 回上层）。
         // m368：只有勾选了「界面 ▸ 文件列表」才走这条；关着时包层回落到 m300 层级树。
         if tree_w > 0 && self.config.borrow().file_list {
-            let entries = self.fl_entries.borrow();
+            let entries = self.panel.fl_entries.borrow();
             let p = tree::panel(content, tree_w as f32);
-            let query = self.fl_query.borrow().clone();
+            let query = self.panel.fl_query.borrow().clone();
             let hits = crate::core::file_list::hit_count(&entries, &query);
             let cap = tree::capacity(p.h, tree::STATUS_H);
             let max = tree::max_first(hits, cap);
-            let mut first = self.fl_first.get().min(max);
+            let mut first = self.panel.fl_first.get().min(max);
 
             // m370：当前图在**命中表**里是第几行——只换图时才重扫（1 万项的表不每帧扫）。
             // 高亮与自动跟随都靠它：否则列表只是一张静态清单，看不出"我在看哪张"。
             let cur_path = self.viewer.borrow().current_path();
-            if *self.fl_cur_for.borrow() != cur_path {
-                *self.fl_cur_for.borrow_mut() = cur_path.clone();
+            if *self.panel.fl_cur_for.borrow() != cur_path {
+                *self.panel.fl_cur_for.borrow_mut() = cur_path.clone();
                 // m377：行号计算与 Alt+K 进入筛选共用同一个 `row_of_path`。
                 let row = cur_path
                     .as_deref()
                     .and_then(|want| crate::core::file_list::row_of_path(&entries, &query, want));
-                self.fl_cur_row.set(row);
+                self.panel.fl_cur_row.set(row);
                 // 换图就跟随：目标行不在窗口里时翻过去，落在 1/3 处（上下都留余量）。
                 if let Some(row) = row {
                     if row < first || row >= first + cap {
                         first = row.saturating_sub(cap / 3).min(max);
-                        self.fl_first.set(first);
+                        self.panel.fl_first.set(first);
                     }
                 }
             }
 
             // 筛选态高亮归用户游标（他在选）；平时高亮当前正在看的那张。
-            let cur = if self.fl_filtering.get() {
-                Some(self.fl_cursor.get().min(hits.saturating_sub(1)))
+            let cur = if self.panel.fl_filtering.get() {
+                Some(self.panel.fl_cursor.get().min(hits.saturating_sub(1)))
             } else {
-                self.fl_cur_row.get()
+                self.panel.fl_cur_row.get()
             };
-            tree::paint_file_list(canvas, p, &entries, &query, cur, first, self.fl_hover.get());
-            self.fl_at.set(Some(p));
+            tree::paint_file_list(
+                canvas,
+                p,
+                &entries,
+                &query,
+                cur,
+                first,
+                self.panel.fl_hover.get(),
+            );
+            self.panel.fl_at.set(Some(p));
         } else if tree_w > 0 {
-            let nodes = self.tree_nodes.borrow();
+            let nodes = self.panel.tree_nodes.borrow();
             let p = tree::panel(content, tree_w as f32);
             let cur = self
+                .panel
                 .tree_segs
                 .borrow()
                 .as_ref()
                 .and_then(|s| nodes.iter().position(|n| &n.segs == s));
             // 滚动夹一次：换层后节点数变少时，旧首行可能越界（那时整棵树都是空的，
             // 夹到 0 比留一个越界值安全）。
-            let cap = tree::capacity(p.h, tree::tree_bottom(self.tree_truncated.get()));
+            let cap = tree::capacity(p.h, tree::tree_bottom(self.panel.tree_truncated.get()));
             let max = tree::max_first(nodes.len(), cap);
-            let first = self.tree_first.get().min(max);
-            self.tree_first.set(first);
+            let first = self.panel.tree_first.get().min(max);
+            self.panel.tree_first.set(first);
             tree::paint(
                 canvas,
                 p,
                 &nodes,
                 cur,
                 first,
-                self.tree_hover.get(),
-                tree::tree_bottom(self.tree_truncated.get()),
+                self.panel.tree_hover.get(),
+                tree::tree_bottom(self.panel.tree_truncated.get()),
             );
-            self.tree_at.set(Some(p));
+            self.panel.tree_at.set(Some(p));
         } else {
-            self.fl_at.set(None);
+            self.panel.fl_at.set(None);
         }
 
         // m373：左栏右缘宽度抓手（左右各 8px 热区，与右侧面板 SplitHandle 同款）。
@@ -4521,14 +4522,14 @@ impl Widget for ImageCanvas {
                 // m370：**Esc 连查询一起清**（取消 = 回全表）——原来保留了上次的筛选词，
                 //       退出后列表还是残缺的，用户看不出"其实还有别的文件"。
                 //       Enter 则保留（连续打开同一批）。
-                if self.fl_filtering.get() {
+                if self.panel.fl_filtering.get() {
                     match k.key {
                         Key::Escape => {
-                            self.fl_filtering.set(false);
-                            self.fl_query.borrow_mut().clear();
-                            self.fl_cursor.set(0);
-                            self.fl_first.set(0);
-                            *self.fl_cur_for.borrow_mut() = None; // 查询变了，行号要重算
+                            self.panel.fl_filtering.set(false);
+                            self.panel.fl_query.borrow_mut().clear();
+                            self.panel.fl_cursor.set(0);
+                            self.panel.fl_first.set(0);
+                            *self.panel.fl_cur_for.borrow_mut() = None; // 查询变了，行号要重算
                             ctx.mark_dirty();
                             return true;
                         }
@@ -4536,23 +4537,23 @@ impl Widget for ImageCanvas {
                             // m371：↑↓ 跳过灰色不可解码行，游标只停可选行。
                             let d = if k.key == Key::Up { -1 } else { 1 };
                             let cur = {
-                                let e = self.fl_entries.borrow();
-                                let q = self.fl_query.borrow();
+                                let e = self.panel.fl_entries.borrow();
+                                let q = self.panel.fl_query.borrow();
                                 crate::core::file_list::move_cursor_selectable(
                                     &e,
                                     q.trim(),
-                                    self.fl_cursor.get(),
+                                    self.panel.fl_cursor.get(),
                                     d,
                                 )
                             };
-                            self.fl_cursor.set(cur);
+                            self.panel.fl_cursor.set(cur);
                             // m376：游标移出可视窗口时列表跟着滚（否则 ↑↓ 把光标
                             // 移到看不见的行上，用户以为没反应）。cap 取上一帧面板几何。
-                            if let Some(fp) = self.fl_at.get() {
+                            if let Some(fp) = self.panel.fl_at.get() {
                                 let cap = tree::capacity(fp.h, tree::STATUS_H).max(1);
-                                let first = follow_cursor(cur, self.fl_first.get(), cap);
-                                if first != self.fl_first.get() {
-                                    self.fl_first.set(first);
+                                let first = follow_cursor(cur, self.panel.fl_first.get(), cap);
+                                if first != self.panel.fl_first.get() {
+                                    self.panel.fl_first.set(first);
                                 }
                             }
                             ctx.mark_dirty();
@@ -4560,14 +4561,14 @@ impl Widget for ImageCanvas {
                         }
                         Key::Enter => {
                             let target = {
-                                let e = self.fl_entries.borrow();
-                                let q = self.fl_query.borrow();
+                                let e = self.panel.fl_entries.borrow();
+                                let q = self.panel.fl_query.borrow();
                                 let hits: Vec<_> = e
                                     .iter()
                                     .filter(|x| crate::core::file_list::matches(x, q.trim()))
                                     .collect();
                                 // m371：灰色不可解码项按 Enter 不打开（与点击同一口径）。
-                                hits.get(self.fl_cursor.get())
+                                hits.get(self.panel.fl_cursor.get())
                                     .filter(|x| x.kind.actionable())
                                     .map(|x| (x.kind, x.path.clone(), x.seg.clone()))
                             };
@@ -4594,27 +4595,27 @@ impl Widget for ImageCanvas {
                                         crate::core::file_list::Kind::Parent
                                             | crate::core::file_list::Kind::Dir
                                     ) {
-                                        *self.fl_browse_dir.borrow_mut() = Some(path.clone());
+                                        *self.panel.fl_browse_dir.borrow_mut() = Some(path.clone());
                                     }
                                     self.viewer.borrow_mut().open(&path);
                                 }
                             }
-                            self.fl_filtering.set(false);
+                            self.panel.fl_filtering.set(false);
                             ctx.mark_dirty();
                             return true;
                         }
                         Key::Backspace => {
-                            let mut q = self.fl_query.borrow_mut();
+                            let mut q = self.panel.fl_query.borrow_mut();
                             q.pop();
-                            self.fl_cursor.set(0);
-                            self.fl_first.set(0);
+                            self.panel.fl_cursor.set(0);
+                            self.panel.fl_first.set(0);
                             ctx.mark_dirty();
                             return true;
                         }
                         Key::Char(c) if !k.ctrl && !k.alt && !k.meta => {
-                            self.fl_query.borrow_mut().push(c);
-                            self.fl_cursor.set(0);
-                            self.fl_first.set(0);
+                            self.panel.fl_query.borrow_mut().push(c);
+                            self.panel.fl_cursor.set(0);
+                            self.panel.fl_first.set(0);
                             ctx.mark_dirty();
                             return true;
                         }
@@ -4622,7 +4623,7 @@ impl Widget for ImageCanvas {
                     }
                 } else if is_alt_k(k)
                     && self.config.borrow().file_list
-                    && !self.fl_entries.borrow().is_empty()
+                    && !self.panel.fl_entries.borrow().is_empty()
                 {
                     // m370：每次进入都是**一次新的筛选**——清空上次的词，游标落到
                     // 当前正在看的那张（没有就落第一行）。带着旧词进来看不出全表。
@@ -4631,26 +4632,26 @@ impl Widget for ImageCanvas {
                     //   正在看的图"。用 follow_cursor 把 first 对齐到游标（复用 m376）。
                     // ★ 行号按**清空后的查询**（全表）现算：缓存的 `fl_cur_row` 是旧
                     //   查询下的位置，清词后行号会错位（不能直接拿来当游标）。
-                    self.fl_filtering.set(true);
-                    self.fl_query.borrow_mut().clear();
+                    self.panel.fl_filtering.set(true);
+                    self.panel.fl_query.borrow_mut().clear();
                     let cursor = {
                         let cur_path = self.viewer.borrow().current_path();
-                        let e = self.fl_entries.borrow();
+                        let e = self.panel.fl_entries.borrow();
                         cur_path
                             .as_deref()
                             .and_then(|p| crate::core::file_list::row_of_path(&e, "", p))
                             .unwrap_or(0)
                     };
-                    self.fl_cursor.set(cursor);
-                    let first = match self.fl_at.get() {
+                    self.panel.fl_cursor.set(cursor);
+                    let first = match self.panel.fl_at.get() {
                         Some(fp) => {
                             follow_cursor(cursor, 0, tree::capacity(fp.h, tree::STATUS_H).max(1))
                         }
                         None => 0,
                     };
-                    self.fl_first.set(first);
+                    self.panel.fl_first.set(first);
                     // 查询已清空：旧的高亮行号作废，下一帧按全表重算。
-                    *self.fl_cur_for.borrow_mut() = None;
+                    *self.panel.fl_cur_for.borrow_mut() = None;
                     ctx.mark_dirty();
                     return true;
                 }
@@ -4733,7 +4734,7 @@ impl ImageCanvas {
     /// 树那一行、条那一格还亮着，锁住的窗口看着像还能点——锁定只吞事件不清
     /// 悬停的话，指针一停下就停在那块高亮上，直到解锁才消失。
     fn clear_panel_hover(&self, ctx: &mut EventCtx) {
-        let tree = self.tree_hover.replace(None).is_some();
+        let tree = self.panel.tree_hover.replace(None).is_some();
         let strip = self.strip_hover.replace(None).is_some();
         if tree || strip {
             ctx.mark_dirty();
@@ -5142,7 +5143,7 @@ impl ImageCanvas {
                 // 文件树（m300）：树内滚轮 = 滚树，**不换图、不缩放**。树常常比一屏长
                 // （一个包几十层），没有这条就只能靠把窗口拉高。方向与缩略图条同轴
                 // （向下滚 = 往树的下方看），共用 [`wheel_nav_dir`] 翻号。
-                if let Some(tp) = self.tree_at.get() {
+                if let Some(tp) = self.panel.tree_at.get() {
                     if tp.contains(windui::geometry::Point {
                         x: pos.0 as i32,
                         y: pos.1 as i32,
@@ -5150,14 +5151,16 @@ impl ImageCanvas {
                         let (acc, dir) = wheel_detent(self.wheel_acc.get(), delta);
                         self.wheel_acc.set(acc);
                         if dir != 0 {
-                            let cap =
-                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
-                            let max = tree::max_first(self.tree_nodes.borrow().len(), cap);
-                            let from = self.tree_first.get();
+                            let cap = tree::capacity(
+                                tp.h,
+                                tree::tree_bottom(self.panel.tree_truncated.get()),
+                            );
+                            let max = tree::max_first(self.panel.tree_nodes.borrow().len(), cap);
+                            let from = self.panel.tree_first.get();
                             let next = (from as isize
                                 + wheel_nav_dir(dir) * (if p.mods.shift { 5 } else { 1 }))
                             .clamp(0, max as isize) as usize;
-                            if self.tree_first.replace(next) != next {
+                            if self.panel.tree_first.replace(next) != next {
                                 ctx.mark_dirty();
                             }
                         }
@@ -5167,7 +5170,7 @@ impl ImageCanvas {
                 // m368：左侧文件列表内滚轮 = 滚列表，**不缩放、不换图**。
                 // 用户真机反馈"在文件面板滚轮会变成图片缩放、像两块重叠"——
                 // m366/367 只接了绘制与点击，没接滚轮，事件穿透到了画布的缩放分支。
-                if let Some(fp) = self.fl_at.get() {
+                if let Some(fp) = self.panel.fl_at.get() {
                     if fp.contains(windui::geometry::Point {
                         x: pos.0 as i32,
                         y: pos.1 as i32,
@@ -5176,16 +5179,17 @@ impl ImageCanvas {
                         self.wheel_acc.set(acc);
                         if dir != 0 {
                             let hits = {
-                                let e = self.fl_entries.borrow();
-                                let q = self.fl_query.borrow();
+                                let e = self.panel.fl_entries.borrow();
+                                let q = self.panel.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, q.trim())
                             };
                             let cap = tree::capacity(fp.h, tree::STATUS_H);
                             let max = tree::max_first(hits, cap) as isize;
                             let step = if p.mods.shift { cap } else { 1 } as isize;
-                            let next = (self.fl_first.get() as isize + wheel_nav_dir(dir) * step)
+                            let next = (self.panel.fl_first.get() as isize
+                                + wheel_nav_dir(dir) * step)
                                 .clamp(0, max) as usize;
-                            if self.fl_first.replace(next) != next {
+                            if self.panel.fl_first.replace(next) != next {
                                 ctx.mark_dirty();
                             }
                         }
@@ -5342,41 +5346,46 @@ impl ImageCanvas {
                     ctx.mark_dirty();
                 }
                 // 拖列表的滚动指示（m370）：与树同一套换算，指针跑出面板也不会断。
-                if let Some(s) = self.fl_scrub.get() {
+                if let Some(s) = self.panel.fl_scrub.get() {
                     let first = tree_scrub_first(&s, pos.1);
-                    if self.fl_first.replace(first) != first {
+                    if self.panel.fl_first.replace(first) != first {
                         ctx.mark_dirty();
                     }
                     return true;
                 }
                 // 拖树的滚动指示（m307）：按行程比例走，指针跑到面板外也不会断。
-                if let Some(s) = self.tree_scrub.get() {
+                if let Some(s) = self.panel.tree_scrub.get() {
                     let first = tree_scrub_first(&s, pos.1);
-                    if self.tree_first.replace(first) != first {
+                    if self.panel.tree_first.replace(first) != first {
                         ctx.mark_dirty();
                     }
                     return true;
                 }
                 // 文件树悬停（m300）：只在这一行的归属变了才重绘——树是一屏几十行，
                 // 每次 Move 都标脏会把整窗画面拖进无谓重绘。
-                let th = match self.tree_at.get() {
+                let th = match self.panel.tree_at.get() {
                     Some(tp) => {
                         let inside = tp.contains(windui::geometry::Point {
                             x: pos.0 as i32,
                             y: pos.1 as i32,
                         });
                         if inside {
-                            let nodes = self.tree_nodes.borrow();
-                            let cap =
-                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
-                            let first =
-                                self.tree_first.get().min(tree::max_first(nodes.len(), cap));
+                            let nodes = self.panel.tree_nodes.borrow();
+                            let cap = tree::capacity(
+                                tp.h,
+                                tree::tree_bottom(self.panel.tree_truncated.get()),
+                            );
+                            let first = self
+                                .panel
+                                .tree_first
+                                .get()
+                                .min(tree::max_first(nodes.len(), cap));
                             tree::hit(
                                 tp,
                                 nodes.len(),
                                 first,
                                 pos,
-                                tree::tree_bottom(self.tree_truncated.get()),
+                                tree::tree_bottom(self.panel.tree_truncated.get()),
                             )
                         } else {
                             None
@@ -5384,27 +5393,27 @@ impl ImageCanvas {
                     }
                     None => None,
                 };
-                if self.tree_hover.replace(th) != th {
+                if self.panel.tree_hover.replace(th) != th {
                     ctx.mark_dirty();
                 }
                 // m366：普通目录文件列表的悬停（与树互斥，fl_at 有值才算）。
-                let fh = match self.fl_at.get() {
+                let fh = match self.panel.fl_at.get() {
                     Some(fp)
                         if fp.contains(windui::geometry::Point {
                             x: pos.0 as i32,
                             y: pos.1 as i32,
                         }) =>
                     {
-                        let entries = self.fl_entries.borrow();
-                        let query = self.fl_query.borrow().clone();
+                        let entries = self.panel.fl_entries.borrow();
+                        let query = self.panel.fl_query.borrow().clone();
                         let n = crate::core::file_list::hit_count(&entries, &query);
                         let cap = tree::capacity(fp.h, tree::STATUS_H);
-                        let first = self.fl_first.get().min(tree::max_first(n, cap));
+                        let first = self.panel.fl_first.get().min(tree::max_first(n, cap));
                         tree::hit(fp, n, first, pos, tree::STATUS_H)
                     }
                     _ => None,
                 };
-                if self.fl_hover.replace(fh) != fh {
+                if self.panel.fl_hover.replace(fh) != fh {
                     ctx.mark_dirty();
                 }
                 // 缩略图条悬停高亮：只在这一格的归属变了才重绘。
@@ -5553,8 +5562,8 @@ impl ImageCanvas {
                 let was_strip = self.strip_pressed.replace(None).is_some();
                 let was_dragging_strip = self.strip_drag.replace(None).is_some();
                 let was_scrub = self.strip_scrub.replace(None).is_some();
-                let was_tree_scrub = self.tree_scrub.replace(None).is_some();
-                let was_fl_scrub = self.fl_scrub.replace(None).is_some();
+                let was_tree_scrub = self.panel.tree_scrub.replace(None).is_some();
+                let was_fl_scrub = self.panel.fl_scrub.replace(None).is_some();
                 self.strip_dragged.set(false);
                 let was_pending = self.lmb_pending.replace(None).is_some();
                 let was_comp_drag = self.comp_drag.replace(None).is_some();
@@ -5567,7 +5576,7 @@ impl ImageCanvas {
                 let strip = self.strip_hover.replace(None).is_some();
                 // 悬停位全部清掉：树行也要一起清，否则指针移出窗口后那一行仍高亮
                 // （2026-11-24 审计 M60）。
-                let tree = self.tree_hover.replace(None).is_some();
+                let tree = self.panel.tree_hover.replace(None).is_some();
                 if left
                     || strip
                     || tree
@@ -5631,7 +5640,7 @@ impl ImageCanvas {
                 }
                 // m366 / E13-P1：普通目录文件列表——点图片打开、点目录进层、点 `..` 回上层。
                 // 与树互斥：fl_at 有值且这一击落在里面才拦。
-                if let Some(fp) = self.fl_at.get() {
+                if let Some(fp) = self.panel.fl_at.get() {
                     let inside = fp.contains(windui::geometry::Point {
                         x: pos.0 as i32,
                         y: pos.1 as i32,
@@ -5641,12 +5650,13 @@ impl ImageCanvas {
                         // 全复用树那套（`scroll_at` / `TreeScrub`），两处行为天然一致。
                         {
                             let hits_n = {
-                                let e = self.fl_entries.borrow();
-                                let q = self.fl_query.borrow();
+                                let e = self.panel.fl_entries.borrow();
+                                let q = self.panel.fl_query.borrow();
                                 crate::core::file_list::hit_count(&e, &q)
                             };
                             let cap = tree::capacity(fp.h, tree::STATUS_H);
-                            let cur_first = self.fl_first.get().min(tree::max_first(hits_n, cap));
+                            let cur_first =
+                                self.panel.fl_first.get().min(tree::max_first(hits_n, cap));
                             if let Some((track, thumb)) =
                                 tree::scroll_at(fp, cur_first, cap, hits_n, tree::STATUS_H, pos)
                             {
@@ -5674,13 +5684,13 @@ impl ImageCanvas {
                                         max_first,
                                     )
                                 };
-                                self.fl_first.set(first);
+                                self.panel.fl_first.set(first);
                                 let thumb0 = if max_first > 0 && span > 0.0 {
                                     (first as f32 / max_first as f32) * span
                                 } else {
                                     0.0
                                 };
-                                self.fl_scrub.set(Some(TreeScrub {
+                                self.panel.fl_scrub.set(Some(TreeScrub {
                                     grab_at: pos.1,
                                     thumb0,
                                     span,
@@ -5691,8 +5701,8 @@ impl ImageCanvas {
                             }
                         }
                         let target = {
-                            let entries = self.fl_entries.borrow();
-                            let query = self.fl_query.borrow().clone();
+                            let entries = self.panel.fl_entries.borrow();
+                            let query = self.panel.fl_query.borrow().clone();
                             // ★ m370：必须走 `file_list::matches`，不能手写一套——
                             //   绘制那边 Parent 恒命中，这里若把它筛掉，两边行号就错位，
                             //   点第 3 行会打开第 2 行的东西。
@@ -5701,7 +5711,11 @@ impl ImageCanvas {
                                 .filter(|e| crate::core::file_list::matches(e, &query))
                                 .collect();
                             let cap = tree::capacity(fp.h, tree::STATUS_H);
-                            let first = self.fl_first.get().min(tree::max_first(hits.len(), cap));
+                            let first = self
+                                .panel
+                                .fl_first
+                                .get()
+                                .min(tree::max_first(hits.len(), cap));
                             tree::hit(fp, hits.len(), first, pos, tree::STATUS_H).and_then(|i| {
                                 hits.get(i).map(|e| (e.kind, e.path.clone(), e.seg.clone()))
                             })
@@ -5737,7 +5751,7 @@ impl ImageCanvas {
                                     crate::core::file_list::Kind::Parent
                                         | crate::core::file_list::Kind::Dir
                                 ) {
-                                    *self.fl_browse_dir.borrow_mut() = Some(path.clone());
+                                    *self.panel.fl_browse_dir.borrow_mut() = Some(path.clone());
                                 }
                                 // 普通目录：图片 / 目录 / 回上层都走 Viewer::open。
                                 self.viewer.borrow_mut().open(&path);
@@ -5749,17 +5763,17 @@ impl ImageCanvas {
                 }
                 // 文件树（m300）：点一行 = 进那一层。命中与绘制共用 `tree_at`
                 // （同一帧几何），所以点得到的一定看得见、看得见的一定点得到。
-                if let Some(tp) = self.tree_at.get() {
+                if let Some(tp) = self.panel.tree_at.get() {
                     let inside = tp.contains(windui::geometry::Point {
                         x: pos.0 as i32,
                         y: pos.1 as i32,
                     });
                     if inside {
                         // ★ m307：先判滚动指示——点在条上不是「进那一层」。
-                        let notice = tree::tree_bottom(self.tree_truncated.get());
-                        let n = self.tree_nodes.borrow().len();
+                        let notice = tree::tree_bottom(self.panel.tree_truncated.get());
+                        let n = self.panel.tree_nodes.borrow().len();
                         let cap = tree::capacity(tp.h, notice);
-                        let cur_first = self.tree_first.get().min(tree::max_first(n, cap));
+                        let cur_first = self.panel.tree_first.get().min(tree::max_first(n, cap));
                         if let Some((track, thumb)) =
                             tree::scroll_at(tp, cur_first, cap, n, notice, pos)
                         {
@@ -5788,14 +5802,14 @@ impl ImageCanvas {
                                     max_first,
                                 )
                             };
-                            self.tree_first.set(first);
+                            self.panel.tree_first.set(first);
                             // 跳转之后滑块换了位置 ⇒ `thumb0` 跟着换（存相对轨道原点）。
                             let thumb0 = if max_first > 0 && span > 0.0 {
                                 (first as f32 / max_first as f32) * span
                             } else {
                                 0.0
                             };
-                            self.tree_scrub.set(Some(TreeScrub {
+                            self.panel.tree_scrub.set(Some(TreeScrub {
                                 grab_at: pos.1,
                                 thumb0,
                                 span,
@@ -5805,22 +5819,27 @@ impl ImageCanvas {
                             return true;
                         }
                         let (segs, same) = {
-                            let nodes = self.tree_nodes.borrow();
-                            let cap =
-                                tree::capacity(tp.h, tree::tree_bottom(self.tree_truncated.get()));
-                            let first =
-                                self.tree_first.get().min(tree::max_first(nodes.len(), cap));
+                            let nodes = self.panel.tree_nodes.borrow();
+                            let cap = tree::capacity(
+                                tp.h,
+                                tree::tree_bottom(self.panel.tree_truncated.get()),
+                            );
+                            let first = self
+                                .panel
+                                .tree_first
+                                .get()
+                                .min(tree::max_first(nodes.len(), cap));
                             match tree::hit(
                                 tp,
                                 nodes.len(),
                                 first,
                                 pos,
-                                tree::tree_bottom(self.tree_truncated.get()),
+                                tree::tree_bottom(self.panel.tree_truncated.get()),
                             ) {
                                 Some(i) => {
                                     let s = nodes[i].segs.clone();
-                                    let same =
-                                        self.tree_segs.borrow().as_deref() == Some(s.as_slice());
+                                    let same = self.panel.tree_segs.borrow().as_deref()
+                                        == Some(s.as_slice());
                                     (Some(s), same)
                                 }
                                 None => (None, false),
@@ -6017,13 +6036,13 @@ impl ImageCanvas {
                 // 没挪够阈值的一击（单击 / 双击序列）：清账，不当拖动看。
                 self.lmb_pending.set(None);
                 // 拖树的滚动指示（m307）：松手即收，绝不当成"点行进层"。
-                if self.tree_scrub.take().is_some() {
+                if self.panel.tree_scrub.take().is_some() {
                     self.sync_hand(pos);
                     ctx.mark_dirty();
                     return true;
                 }
                 // 拖列表的滚动指示（m370）：同上，松手即收，别当成"打开那一项"。
-                if self.fl_scrub.take().is_some() {
+                if self.panel.fl_scrub.take().is_some() {
                     self.sync_hand(pos);
                     ctx.mark_dirty();
                     return true;
@@ -9264,7 +9283,7 @@ fn system_body(h: &Handles) -> Element {
         let mut canvas = strip_canvas();
         // 没有清单时 `gallery_dir()` 是 None ⇒ 点了也不会真去换层（`src` 取不到），
         // 正好单测"吞事件"这一半。
-        *canvas.tree_nodes.borrow_mut() = (0..4)
+        *canvas.panel.tree_nodes.borrow_mut() = (0..4)
             .map(|i| crate::core::archive::TreeNode {
                 segs: if i == 0 {
                     Vec::new()
@@ -9278,7 +9297,7 @@ fn system_body(h: &Handles) -> Element {
             })
             .collect();
         let panel = tree::panel(Rect::new(0, 0, 800, 600), tree::TREE_W);
-        canvas.tree_at.set(Some(panel));
+        canvas.panel.tree_at.set(Some(panel));
 
         let r = tree::row_rect(panel, 2);
         let at = Point::new(r.x + 30, r.y + 10);
@@ -9305,8 +9324,8 @@ fn system_body(h: &Handles) -> Element {
         // 少了这一臂，"被吞掉"可能只是被别处顺手吃了（比如那块地正好压在某个
         // 热区上），本条就测不到树——它只会一直绿着。
         let mut bare = strip_canvas();
-        *bare.tree_nodes.borrow_mut() = canvas.tree_nodes.borrow().clone();
-        bare.tree_at.set(None);
+        *bare.panel.tree_nodes.borrow_mut() = canvas.panel.tree_nodes.borrow().clone();
+        bare.panel.tree_at.set(None);
         assert!(feed(&mut bare, &down), "没有树时这一击也该被画面接手");
         let acted = bare.lmb_pending.get().is_some()
             || bare.viewer.borrow().dragging()
@@ -9327,7 +9346,7 @@ fn system_body(h: &Handles) -> Element {
         use windui::geometry::Point;
 
         let mut canvas = strip_canvas();
-        *canvas.tree_nodes.borrow_mut() = (0..4)
+        *canvas.panel.tree_nodes.borrow_mut() = (0..4)
             .map(|i| crate::core::archive::TreeNode {
                 segs: if i == 0 {
                     Vec::new()
@@ -9341,7 +9360,7 @@ fn system_body(h: &Handles) -> Element {
             })
             .collect();
         let panel = tree::panel(Rect::new(0, 0, 800, 600), tree::TREE_W);
-        canvas.tree_at.set(Some(panel));
+        canvas.panel.tree_at.set(Some(panel));
         let r = tree::row_rect(panel, 2);
         let at = Point::new(r.x + 30, r.y + 10);
 
@@ -9357,13 +9376,21 @@ fn system_body(h: &Handles) -> Element {
         // 负向臂（**先做**）：解锁时同一点要能亮起悬停——证明它真落在树行上，
         // 否则下面那些"没亮"可能只是这个夹具压根没命中树，整条用例在空转。
         assert!(feed(&mut canvas, &ev(PointerKind::Move, at)));
-        assert_eq!(canvas.tree_hover.get(), Some(2), "夹具没落在第 2 行上");
+        assert_eq!(
+            canvas.panel.tree_hover.get(),
+            Some(2),
+            "夹具没落在第 2 行上"
+        );
 
         canvas.chrome.locked.set(true);
 
         // ① 移动：吞掉，并且**不许**在树上留悬停（锁着的窗口看着像还能点）。
         assert!(feed(&mut canvas, &ev(PointerKind::Move, at)));
-        assert_eq!(canvas.tree_hover.get(), None, "锁定后树上还留着悬停高亮");
+        assert_eq!(
+            canvas.panel.tree_hover.get(),
+            None,
+            "锁定后树上还留着悬停高亮"
+        );
 
         // ② 条那一格同理：先把悬停点亮，锁着再划过来必须被清掉。
         canvas.strip_hover.set(Some(1));
@@ -9384,7 +9411,7 @@ fn system_body(h: &Handles) -> Element {
         );
         assert!(!canvas.nav_drag.get(), "锁定后不许把按下当成鸟瞰拖动");
         assert!(
-            canvas.tree_scrub.get().is_none(),
+            canvas.panel.tree_scrub.get().is_none(),
             "锁定后不许进入拖树滚动条的状态"
         );
 
