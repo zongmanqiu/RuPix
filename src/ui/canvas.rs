@@ -5960,6 +5960,35 @@ fn exec_action(
             }
             true
         }
+        // C3（m389 / C3）：平移到边——与 WASD 平移同几何（pan_nudge），多四把键位（键见 hotkey 默认）。
+        Action::PanToLeft => {
+            let _ = viewer.borrow_mut().pan_nudge(-1.0, 0.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanToRight => {
+            let _ = viewer.borrow_mut().pan_nudge(1.0, 0.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanToTop => {
+            let _ = viewer.borrow_mut().pan_nudge(0.0, 1.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanToBottom => {
+            let _ = viewer.borrow_mut().pan_nudge(0.0, -1.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
         Action::First => {
             viewer.borrow_mut().jump(Jump::First);
             true
@@ -9165,13 +9194,14 @@ fn system_body(h: &Handles) -> Element {
         ] {
             // 在 [Slideshow, First] 区间内定位分支起始：`Action::X =>` 子串也可能出现在其它
             // pipe 行（如工具栏动作列表），必须在区间内取，才指向 exec_action 的 Pan* 分支。
-            let rel = src
-                [slideshow..first]
+            let rel = src[slideshow..first]
                 .find(&format!("{sym} =>"))
                 .unwrap_or_else(|| panic!("exec_action 缺 {sym} 分支"));
             let at = slideshow + rel;
             // pan_nudge 必须出现在该分支之后（分支内调用）。
-            let rel = src[at..].find("pan_nudge").unwrap_or_else(|| panic!("{sym} 分支没有调用 pan_nudge"));
+            let rel = src[at..]
+                .find("pan_nudge")
+                .unwrap_or_else(|| panic!("{sym} 分支没有调用 pan_nudge"));
             let after = at + rel;
             assert!(after > at, "{sym} 分支里没有调用 pan_nudge");
             // 顺序：Slideshow 之后、First 之前。

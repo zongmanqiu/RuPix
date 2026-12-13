@@ -136,6 +136,14 @@ pub enum Action {
     PanDown,
     /// 向右平移一步（m216）。
     PanRight,
+    /// 平移到窗口左边缘（m389 / C3：与 WASD 平移同几何，多四把键位）。
+    PanToLeft,
+    /// 平移到窗口右边缘（m389 / C3）。
+    PanToRight,
+    /// 平移到窗口上边缘（m389 / C3）。
+    PanToTop,
+    /// 平移到窗口下边缘（m389 / C3）。
+    PanToBottom,
     /// 取色器开关（m217）。只进右键「本图 ▸ 取色器」，不进浮条按钮排。
     Picker,
     /// 主辅视图开关（m322）：主图 + 右栏辅图，联动步长 2；不做 PiP/小窗。
@@ -148,7 +156,7 @@ impl Action {
     /// 全屏动作退役（2026-11-15）后从这里除名：36 → 35。存储层只有
     /// `id` 字符串这一种（`from_id` 兼容旧值），没有按下标落盘的动作，
     /// 所以缩一位不需要任何 ini 迁移。
-    pub const COUNT: usize = 35;
+    pub const COUNT: usize = 39;
 
     /// 全部动作，下标顺序与枚举定义严格一致（见类型注释）。
     pub const ALL: [Action; Action::COUNT] = [
@@ -185,6 +193,10 @@ impl Action {
         Action::PanLeft,
         Action::PanDown,
         Action::PanRight,
+        Action::PanToLeft,
+        Action::PanToRight,
+        Action::PanToTop,
+        Action::PanToBottom,
         Action::Picker,
         Action::Companion,
     ];
@@ -235,6 +247,10 @@ impl Action {
             Action::PanLeft => "pan_left",
             Action::PanDown => "pan_down",
             Action::PanRight => "pan_right",
+            Action::PanToLeft => "pan_to_left",
+            Action::PanToRight => "pan_to_right",
+            Action::PanToTop => "pan_to_top",
+            Action::PanToBottom => "pan_to_bottom",
             Action::Picker => "picker",
             Action::Companion => "companion",
         }
@@ -280,6 +296,10 @@ impl Action {
             "pan_left" => Some(Action::PanLeft),
             "pan_down" => Some(Action::PanDown),
             "pan_right" => Some(Action::PanRight),
+            "pan_to_left" => Some(Action::PanToLeft),
+            "pan_to_right" => Some(Action::PanToRight),
+            "pan_to_top" => Some(Action::PanToTop),
+            "pan_to_bottom" => Some(Action::PanToBottom),
             "picker" => Some(Action::Picker),
             "companion" => Some(Action::Companion),
             _ => None,
@@ -322,6 +342,10 @@ impl Action {
             Action::PanLeft => "向左平移",
             Action::PanDown => "向下平移",
             Action::PanRight => "向右平移",
+            Action::PanToLeft => "平移到左边缘",
+            Action::PanToRight => "平移到右边缘",
+            Action::PanToTop => "平移到上边缘",
+            Action::PanToBottom => "平移到下边缘",
             Action::Picker => "取色器",
             Action::Companion => "主辅视图",
         }
@@ -375,6 +399,10 @@ impl Action {
             | Action::PanLeft
             | Action::PanDown
             | Action::PanRight
+            | Action::PanToLeft
+            | Action::PanToRight
+            | Action::PanToTop
+            | Action::PanToBottom
             | Action::Picker
             | Action::Companion => false,
         }
@@ -753,6 +781,12 @@ impl Default for Hotkeys {
         b[Action::PanLeft.index()] = vec![dhk(Base::Char('A'), false)];
         b[Action::PanDown.index()] = vec![dhk(Base::Char('S'), false)];
         b[Action::PanRight.index()] = vec![dhk(Base::Char('D'), false)];
+        // C3（m389 / C3）：平移到边——与 WASD 平移同几何（pan_nudge），多四把键位
+        // （WASD 已用于「看方向平移」，边上各留一把：左/右用 Q/E，上下用裸 ↑/↓）。
+        b[Action::PanToLeft.index()] = vec![dhk(Base::Char('Q'), false)];
+        b[Action::PanToRight.index()] = vec![dhk(Base::Char('E'), false)];
+        b[Action::PanToTop.index()] = vec![dhk(Base::Up, false)];
+        b[Action::PanToBottom.index()] = vec![dhk(Base::Down, false)];
         // 取色器（m217）：ImageGlass 同款 K。低频工具放在菜单里也要有快入口——
         // 菜单项显示它，浮条按钮排不新增按钮（用户口径「一排按钮已经很多了」）。
         b[Action::Picker.index()] = vec![dhk(Base::Char('K'), false)];
@@ -1232,14 +1266,15 @@ mod tests {
     }
 
     /// 动作集扩到 35（2026-10-14 扩到 27 + 2026-10-18 逐帧两把 + 2026-10-31 m167 幻灯片
-    /// 一把 + m216 WASD 平移四把 + m217 取色器一把；2026-11-15 全屏退役减回 35），
+    /// 一把 + m216 WASD 平移四把 + m217 取色器一把；2026-11-15 全屏退役减回 35）；
+    /// m389 C3 再扩 4 把平移到边（PanToLeft/Right/Top/Bottom），35 → 39。
     /// id 双向映射自洽；
     /// 那批新动作默认不绑，出厂就绑的只有「上一张/下一张/首末张/缩放/旋转/镜像/
     /// 暂停/缩略图条/F11 最大化切换/Esc 关窗/不透明度/WASD/取色器」这一组；
     /// 2026-10-19 起不透明度 `Ctrl+↑/↓` 也出厂就绑（m53-K，消除两个孤儿动作）。
     #[test]
     fn expanded_action_set_ids_round_trip_and_new_unbound() {
-        assert_eq!(Action::COUNT, 35);
+        assert_eq!(Action::COUNT, 39);
         for a in Action::ALL {
             assert_eq!(
                 Action::from_id(a.id()),
@@ -1281,15 +1316,22 @@ mod tests {
             hk.match_action(&ev(VKey::Down, false, true, false, false)),
             Some(Action::OpacityDown)
         );
-        // 裸 ↑/↓ 不拦截：m216 落地 WASD 后纵向平移归 W/S（"留给未来纵向平移"的
-        // 预留作废），裸 ↑/↓ 维持无绑定（Ctrl+↑/↓ 是不透明度档）。
+        // 平移到边（m389 / C3）：上下用裸 ↑/↓（Ctrl+↑/↓ 是不透明度档），左右用 Q/E。
         assert_eq!(
             hk.match_action(&ev(VKey::Up, false, false, false, false)),
-            None
+            Some(Action::PanToTop)
         );
         assert_eq!(
             hk.match_action(&ev(VKey::Down, false, false, false, false)),
-            None
+            Some(Action::PanToBottom)
+        );
+        assert_eq!(
+            hk.match_action(&ev(VKey::Char('q'), false, false, false, false)),
+            Some(Action::PanToLeft)
+        );
+        assert_eq!(
+            hk.match_action(&ev(VKey::Char('e'), false, false, false, false)),
+            Some(Action::PanToRight)
         );
         // WASD 平移（m216）出厂即绑，四向各自命中。
         assert_eq!(
