@@ -87,6 +87,8 @@ pub enum Action {
     Rotate,
     /// 水平镜像。
     Flip,
+    /// 纵向镜像（对旋转后的画面沿竖直轴取反；m388 / C2，与 rot × 水平镜像正交，构成 16 种朝向）。
+    FlipV,
     /// 暂停/继续动画。
     PauseAnim,
     /// 动画后退一帧（按下去自动进暂停态；见 `Viewer::step_anim`）。
@@ -156,7 +158,7 @@ impl Action {
     /// 全屏动作退役（2026-11-15）后从这里除名：36 → 35。存储层只有
     /// `id` 字符串这一种（`from_id` 兼容旧值），没有按下标落盘的动作，
     /// 所以缩一位不需要任何 ini 迁移。
-    pub const COUNT: usize = 39;
+    pub const COUNT: usize = 40;
 
     /// 全部动作，下标顺序与枚举定义严格一致（见类型注释）。
     pub const ALL: [Action; Action::COUNT] = [
@@ -170,6 +172,7 @@ impl Action {
         Action::ActualSize,
         Action::Rotate,
         Action::Flip,
+        Action::FlipV,
         Action::PauseAnim,
         Action::FramePrev,
         Action::FrameNext,
@@ -224,6 +227,7 @@ impl Action {
             Action::ActualSize => "actual",
             Action::Rotate => "rotate",
             Action::Flip => "flip",
+            Action::FlipV => "flip_v",
             Action::PauseAnim => "pause",
             Action::FramePrev => "frame_prev",
             Action::FrameNext => "frame_next",
@@ -269,6 +273,7 @@ impl Action {
             "actual" => Some(Action::ActualSize),
             "rotate" => Some(Action::Rotate),
             "flip" => Some(Action::Flip),
+            "flip_v" => Some(Action::FlipV),
             "pause" => Some(Action::PauseAnim),
             "frame_prev" => Some(Action::FramePrev),
             "frame_next" => Some(Action::FrameNext),
@@ -319,6 +324,7 @@ impl Action {
             Action::ActualSize => "1:1 原尺寸",
             Action::Rotate => "旋转 90°",
             Action::Flip => "水平镜像",
+            Action::FlipV => "垂直翻转",
             Action::PauseAnim => "暂停/继续动画",
             Action::FramePrev => "上一帧",
             Action::FrameNext => "下一帧",
@@ -367,7 +373,7 @@ impl Action {
             // 逐帧/播放：带内动图只显第一帧（m351 十三轮口径），没有帧可推。
             Action::PauseAnim | Action::FramePrev | Action::FrameNext => true,
             // 几何变换只对「一张图」有意义，整带没有旋转基准。
-            Action::Rotate | Action::Flip => true,
+            Action::Rotate | Action::Flip | Action::FlipV => true,
             // 归一显示下 1:1 与「适应窗口」同义（十四轮），独立语义不保留。
             Action::ActualSize => true,
             // 十三轮已定：带模式没有「一张」的概念，逐张放映与整带滚动冲突。
@@ -748,6 +754,7 @@ impl Default for Hotkeys {
         b[Action::ActualSize.index()] = vec![dhk(Base::Char('1'), false)];
         b[Action::Rotate.index()] = vec![dhk(Base::Char('R'), false)];
         b[Action::Flip.index()] = vec![dhk(Base::Char('M'), false)];
+        b[Action::FlipV.index()] = vec![dhk(Base::Char('V'), false)]; // 纵向镜像（V）
         b[Action::PauseAnim.index()] = vec![dhk(Base::Char('P'), false)];
         // 逐帧：`,` 后退 / `.` 前进（左手区，与 ← → 翻页不撞；一帧一按是刻意
         // 不绑成方向键——那会让「翻图片」和「翻帧」两套语义共用一把键）。
@@ -968,6 +975,7 @@ mod tests {
             Action::ActualSize,
             Action::Rotate,
             Action::Flip,
+            Action::FlipV,
             Action::PauseAnim,
             Action::FramePrev,
             Action::FrameNext,
@@ -1031,6 +1039,11 @@ mod tests {
         assert_eq!(
             hk.match_action(&ev(VKey::Char('m'), false, false, false, false)),
             Some(Action::Flip)
+        );
+        // 纵向镜像（C2 / m388）：V 键（M=水平镜像，V=纵向镜像）。
+        assert_eq!(
+            hk.match_action(&ev(VKey::Char('v'), false, false, false, false)),
+            Some(Action::FlipV)
         );
         assert_eq!(
             hk.match_action(&ev(VKey::Char('p'), false, false, false, false)),
@@ -1267,14 +1280,15 @@ mod tests {
 
     /// 动作集扩到 35（2026-10-14 扩到 27 + 2026-10-18 逐帧两把 + 2026-10-31 m167 幻灯片
     /// 一把 + m216 WASD 平移四把 + m217 取色器一把；2026-11-15 全屏退役减回 35）；
-    /// m389 C3 再扩 4 把平移到边（PanToLeft/Right/Top/Bottom），35 → 39。
+    /// m389 C3 再扩 4 把平移到边（PanToLeft/Right/Top/Bottom），35 → 39；
+    /// m388 C2 再扩 1 把纵向镜像（FlipV），39 → 40。
     /// id 双向映射自洽；
     /// 那批新动作默认不绑，出厂就绑的只有「上一张/下一张/首末张/缩放/旋转/镜像/
     /// 暂停/缩略图条/F11 最大化切换/Esc 关窗/不透明度/WASD/取色器」这一组；
     /// 2026-10-19 起不透明度 `Ctrl+↑/↓` 也出厂就绑（m53-K，消除两个孤儿动作）。
     #[test]
     fn expanded_action_set_ids_round_trip_and_new_unbound() {
-        assert_eq!(Action::COUNT, 39);
+        assert_eq!(Action::COUNT, 40);
         for a in Action::ALL {
             assert_eq!(
                 Action::from_id(a.id()),

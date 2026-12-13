@@ -192,7 +192,8 @@ pub struct ForPlugin {
     pub natural: (u32, u32),
     /// 这一次转正用的 `(rot, flip)`。落地还原必须用**它**的逆变换，不是此刻的朝向——
     /// 理由与用例名见 [`crate::core::viewer::Viewer::install_edited_displayed`]。
-    pub orient: (u8, bool),
+    /// 与 `flip_v` 一起构成 16 种朝向组合（m388 / C2）。
+    pub orient: (u8, bool, bool),
 }
 
 /// 取色器的一次采样：屏幕指向的那个像素的颜色 + 它在**原图**里的坐标。
@@ -277,7 +278,8 @@ pub struct Loaded {
     /// 所以 [`Viewer::rebuild_image`] 按 [`Self::nav_key`] 判断，不每次重建。
     pub nav_image: Option<RgbaImage>,
     /// `nav_image` 是按哪个朝向建的 `(rot, flip)`；装新解码结果时连来源一起刷新。
-    pub nav_key: (u8, bool),
+    /// 与纵向镜像一起构成 16 种朝向组合（m388 / C2）。
+    pub nav_key: (u8, bool, bool),
 }
 
 // 编辑覆盖账本（涂鸦等编辑型插件回写），见 [`edited`] 模块。
@@ -430,6 +432,12 @@ pub struct Viewer {
     /// 小图（`ORIENT_SYNC_PIXELS` 以下）仍然当场算，两个值同步落地。
     pub(super) want_rot: u8,
     pub(super) want_flip: bool,
+    /// 用户按出来的**目标**纵向朝向（V）。与 `want_rot`/`want_flip` 正交：旋转（4 种）
+    /// × 水平镜像（2）× 纵向镜像（2）= 16 种朝向组合。分开是因为大图重建要几十到一百多
+    /// 毫秒，先记目标、派生线程落地后再换屏上值（同 `want_rot/want_flip` 的口径）。
+    pub(super) want_flip_v: bool,
+    /// **屏上**的纵向镜像（对旋转后的画面沿竖直轴取反，与 `flip`（水平镜像）正交）。
+    pub(super) flip_v: bool,
     /// 图片中心相对视口中心的偏移（逻辑像素）。
     pub(super) pan: (f32, f32),
     /// 最近一次 `paint` 的内容矩形（逻辑坐标：x, y, w, h）。
@@ -481,9 +489,11 @@ pub struct Viewer {
     /// 档位派生线程。**首次异步换档才起**（`Viewer::new` 不起线程：单测与探针会
     /// 造几十份 Viewer，每条都挂着就是几十个僵尸）。
     pub(super) levels: Option<crate::core::derive::LevelThread>,
-    /// 在途那一档的指纹 `(epoch, want, rot, flip)`。同一档不重复投递——否则 16 ms
+    /// 在途那一档的指纹 `(epoch, want, rot, flip, flip_v)`。同一档不重复投递——否则 16 ms
     /// 一次的轮询会把同一件活儿不停塞给线程，而它本来就追不上。
-    pub(super) inflight: Option<(u64, (u32, u32), u8, bool)>,
+    #[allow(clippy::type_complexity)]
+    // 指纹含 epoch+目标档+三轴朝向，拆成 struct 只是让 lint 闭嘴
+    pub(super) inflight: Option<(u64, (u32, u32), u8, bool, bool)>,
 
     /// 动画下一帧的上屏时刻。`None` = 非动画 / 下一帧已在途。
     ///

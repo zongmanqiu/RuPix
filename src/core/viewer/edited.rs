@@ -77,7 +77,7 @@ impl Viewer {
             l.region = None;
             l.anim = Anim::STATIC;
             l.nav_thumb_rgba = Some(thumb.unwrap_or_else(|| Self::nav_thumb_of(&rgba, w, h)));
-            l.nav_key = (u8::MAX, false);
+            l.nav_key = (u8::MAX, false, false);
         }
         // 换源不能走 `apply_orientation`：目标朝向没变它也直接 return，新像素就永远不算。
         let want = self.desired_pixels();
@@ -168,9 +168,9 @@ impl Viewer {
         if l.region.is_some() {
             return None;
         }
-        let orient = (self.rot, self.flip);
+        let orient = (self.rot, self.flip, self.flip_v);
         let (w, h) = (l.decoded.0, l.decoded.1);
-        if orient == (0, false) {
+        if orient == (0, false, false) {
             return Some(ForPlugin {
                 path: l.path.clone(),
                 width: w,
@@ -181,7 +181,7 @@ impl Viewer {
             });
         }
         let (dw, dh, px) =
-            crate::core::geometry::transformed(&l.base_rgba, w, h, orient.0, orient.1);
+            crate::core::geometry::transformed(&l.base_rgba, w, h, orient.0, orient.1, orient.2);
         Some(ForPlugin {
             path: l.path.clone(),
             width: dw,
@@ -204,7 +204,7 @@ impl Viewer {
         w: u32,
         h: u32,
         rgba: Vec<u8>,
-        orient: (u8, bool),
+        orient: (u8, bool, bool),
     ) -> bool {
         // 先验长度再变换：`transformed` 恒补齐输出（截断源会被静默补成透明黑），
         // 之后 `install_edited` 的 `len == w*h*4` 必然通过 ⇒ 半黑图被当成合法编辑
@@ -212,11 +212,15 @@ impl Viewer {
         if rgba.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
             return false;
         }
-        if orient == (0, false) {
+        if orient == (0, false, false) {
             return self.install_edited(path, w, h, rgba);
         }
-        let (ir, iflip) = crate::core::geometry::inverted(orient.0, orient.1);
-        let (sw, sh, source) = crate::core::geometry::transformed(&rgba, w, h, ir, iflip);
+        // 还原源朝向 = 屏上朝向的逆：旋转反向（rot→4−rot），镜像自逆，纵向镜像自逆。
+        // 复用 `transformed` 的正向（含 flip_v 后置翻转）按逆旋转的 rot 参数算出，
+        // 等价于 R(-rot) ∘ flip_x ∘ flip_v（就是正向的逆）。
+        let (ir, iflip, iflip_v) = orient;
+        let ir = (4 - ir) % 4;
+        let (sw, sh, source) = crate::core::geometry::transformed(&rgba, w, h, ir, iflip, iflip_v);
         self.install_edited(path, sw, sh, source)
     }
 }
@@ -245,7 +249,7 @@ mod tests {
             anim: Anim::STATIC,
             nav_thumb_rgba: None,
             nav_image: None,
-            nav_key: (0, false),
+            nav_key: (0, false, false),
         });
         v
     }
@@ -270,17 +274,17 @@ mod tests {
         let mut v = patterned_viewer(3, 2, p);
         let src = v.loaded.as_ref().expect("夹具").base_rgba.clone();
         let e = v.whole_image_for_plugin().expect("整图态可编辑");
-        assert_eq!((e.width, e.height, e.orient), (3, 2, (0, false)));
+        assert_eq!((e.width, e.height, e.orient), (3, 2, (0, false, false)));
         assert_eq!(e.rgba.as_slice(), src.as_slice());
 
         v.rotate_cw();
         let e = v.whole_image_for_plugin().expect("整图态可编辑");
         assert_eq!(
             (e.width, e.height, e.orient),
-            (2, 3, (1, false)),
+            (2, 3, (1, false, false)),
             "宽高必须随朝向对调"
         );
-        let (ew, eh, want) = crate::core::geometry::transformed(&src, 3, 2, 1, false);
+        let (ew, eh, want) = crate::core::geometry::transformed(&src, 3, 2, 1, false, false);
         assert_eq!((ew, eh), (2, 3));
         assert_eq!(e.rgba.as_slice(), want.as_slice());
     }
@@ -296,7 +300,7 @@ mod tests {
         let src = v.loaded.as_ref().expect("夹具").base_rgba.clone();
         v.rotate_cw();
         let e = v.whole_image_for_plugin().expect("整图态可编辑");
-        assert_eq!(e.orient, (1, false));
+        assert_eq!(e.orient, (1, false, false));
         v.rotate_cw();
         assert_eq!(
             (v.rot, v.flip),
@@ -399,7 +403,7 @@ mod tests {
         assert!(v.install_edited(p, 4, 4, vec![0xF0; 64]));
         let old_image = v.image().unwrap().gen;
         let old_displayed = v.loaded.as_ref().unwrap().displayed;
-        let old_orientation = (v.rot, v.flip);
+        let old_orientation = (v.rot, v.flip, v.flip_v);
         let posted = v.level_counts().posted;
         assert!(v.revert_edited(p));
         assert_eq!(
@@ -413,7 +417,7 @@ mod tests {
             "回包前保留编辑画面，不能展示未旋转 raw"
         );
         assert_eq!(v.loaded.as_ref().unwrap().displayed, old_displayed);
-        assert_eq!((v.rot, v.flip), old_orientation);
+        assert_eq!((v.rot, v.flip, v.flip_v), old_orientation);
         wait_for_level(&mut v);
         assert!(v.image().unwrap().rgba.iter().all(|b| *b == 0x40));
         assert_eq!(v.loaded.as_ref().unwrap().natural, (8000, 8000));

@@ -128,14 +128,15 @@ pub enum JobOutput {
     Settings,
     /// 编辑型：回传的整档 RGBA（尺寸与送入一致；进 viewer 编辑覆盖）。
     ///
-    /// `orient` 是**送入那一刻的屏上朝向** `(rot, flip)`：插件进出两端都是"用户看见的那一张"，
-    /// 落地要按这一次冻结值转回源朝向（此刻主窗口可能已经被再转过一次，读 `self.rot` 就错了）。
+    /// `orient` 是**送入那一刻的屏上朝向** `(rot, flip)`，连同纵向镜像 `flip_v`：插件进出两端
+    /// 都是"用户看见的那一张"，落地要按这一次冻结值转回源朝向（此刻主窗口可能已经被再转过
+    /// 一次，读 `self.rot` 就错了）。与 `flip_v` 一起构成 16 种朝向组合（m388 / C2）。
     Edited {
         path: PathBuf,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
-        orient: (u8, bool),
+        orient: (u8, bool, bool),
     },
 }
 
@@ -1209,7 +1210,7 @@ mod tests {
             height: h,
             rgba: Arc::new(Vec::new()),
             natural: (w, h),
-            orient: (0, false),
+            orient: (0, false, false),
         }
     }
 
@@ -1268,7 +1269,7 @@ mod tests {
             height: h,
             rgba: Arc::new(vec![9u8; (w * h * 4) as usize]),
             natural: (w, h),
-            orient: (0, false),
+            orient: (0, false, false),
         };
         let out = pixels_to_send(true, true, Some(px)).expect("接了抽样就该有图");
         assert!(out.step > 1, "超 8 MP 必须走抽样");

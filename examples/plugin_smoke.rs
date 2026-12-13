@@ -29,7 +29,7 @@ fn probe_pixels(path: PathBuf) -> rupix_lib::core::viewer::ForPlugin {
         height: 2,
         rgba: std::sync::Arc::new(px),
         natural: (4, 2),
-        orient: (0, false),
+        orient: (0, false, false),
     }
 }
 
@@ -85,7 +85,7 @@ fn wait_result() -> Result<String, String> {
 struct EditedInfo {
     width: u32,
     height: u32,
-    orient: (u8, bool),
+    orient: (u8, bool, bool),
     rgba: Vec<u8>,
 }
 
@@ -111,7 +111,7 @@ fn with_mode(base: &Extension, mode: &str) -> Extension {
 fn editor_pixels(
     width: u32,
     height: u32,
-    orient: (u8, bool),
+    orient: (u8, bool, bool),
     rgba: Vec<u8>,
 ) -> rupix_lib::core::viewer::ForPlugin {
     rupix_lib::core::viewer::ForPlugin {
@@ -188,10 +188,13 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // A1 正常回写：尺寸、像素、orient 三样都必须是送进去的那一档。
     match one_edit(
         with_mode(&base, "invert"),
-        editor_pixels(4, 2, (0, false), probe.clone()),
+        editor_pixels(4, 2, (0, false, false), probe.clone()),
     ) {
         Ok(r) => {
-            let ok = r.width == 4 && r.height == 2 && r.orient == (0, false) && r.rgba == inverted;
+            let ok = r.width == 4
+                && r.height == 2
+                && r.orient == (0, false, false)
+                && r.rgba == inverted;
             record(
                 "invert",
                 ok,
@@ -214,11 +217,11 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // install_edited_displayed 的事，已有 edited.rs 单测，不在这里重复）。
     match one_edit(
         with_mode(&base, "invert"),
-        editor_pixels(4, 2, (1, false), probe.clone()),
+        editor_pixels(4, 2, (1, false, false), probe.clone()),
     ) {
         Ok(r) => record(
             "orient",
-            r.orient == (1, false) && r.rgba == inverted,
+            r.orient == (1, false, false) && r.rgba == inverted,
             &format!(
                 "frozen=({},{}) rgba_match={}",
                 r.orient.0,
@@ -233,7 +236,7 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // A3 同尺寸约束：插件回 4×3，宿主必须在拷出像素前拒绝。
     let a3 = one_edit(
         with_mode(&base, "bad-size"),
-        editor_pixels(4, 2, (0, false), probe.clone()),
+        editor_pixels(4, 2, (0, false, false), probe.clone()),
     );
     let a3_ok = matches!(&a3, Err(e) if e.contains("尺寸"));
     record(
@@ -246,7 +249,7 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // A4 无 image：ok=true 却不回图，宿主必须报错而不是当成"编辑成功"。
     let a4 = one_edit(
         with_mode(&base, "no-image"),
-        editor_pixels(4, 2, (0, false), probe.clone()),
+        editor_pixels(4, 2, (0, false, false), probe.clone()),
     );
     let a4_ok = matches!(&a4, Err(e) if e.contains("未回传图像"));
     record(
@@ -259,7 +262,7 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // A5 显式失败：插件 ok=false 的 error 要传到结果里。
     let a5 = one_edit(
         with_mode(&base, "fail"),
-        editor_pixels(4, 2, (0, false), probe.clone()),
+        editor_pixels(4, 2, (0, false, false), probe.clone()),
     );
     let a5_ok = matches!(&a5, Err(e) if e.contains("failure"));
     record(
@@ -273,7 +276,7 @@ fn run_editor_probe(dir: &Path) -> Result<(), String> {
     // 所以这里不给像素缓冲（闸只看 w*h，不会读到它）。
     let a6 = extensions::start_editor(
         with_mode(&base, "invert"),
-        editor_pixels(2829, 2829, (0, false), Vec::new()),
+        editor_pixels(2829, 2829, (0, false, false), Vec::new()),
         0,
     );
     let a6_ok = matches!(&a6, Err(e) if e.contains("8 MP"));
@@ -502,7 +505,7 @@ fn channels_settings(store: &Path, body: &str) -> Result<(), String> {
 /// 4x2，每像素 [i, 10, 200, 255]（i=0..8）：R 递进、G/B/A 恒定。
 fn channels_pixels() -> rupix_lib::core::viewer::ForPlugin {
     let px: Vec<u8> = (0..8u8).flat_map(|i| [i, 10, 200, 255]).collect();
-    editor_pixels(4, 2, (0, false), px)
+    editor_pixels(4, 2, (0, false, false), px)
 }
 
 /// Gamma 期望字节由独立计算写死在这里，不复用宿主或插件任一侧的公式。
@@ -579,7 +582,7 @@ fn run_sampled_probe(dir: &Path, image: &Path) -> Result<(), String> {
             height: h,
             rgba: std::sync::Arc::new(d.bitmap.rgba),
             natural: d.natural,
-            orient: (0, false),
+            orient: (0, false, false),
         };
         extensions::start_command(ext.clone(), Some(image.to_path_buf()), None, Some(px), 0)?;
         let text = wait_result()?;
@@ -866,7 +869,7 @@ fn main() -> Result<(), String> {
             height: h,
             rgba: std::sync::Arc::new(d.bitmap.rgba),
             natural: d.natural,
-            orient: (0, false),
+            orient: (0, false, false),
         };
         extensions::start_command(ext.clone(), Some(p.clone()), None, Some(real), 0)?;
         println!("[real-pixels] natural={:?} sent={w}x{h}", d.natural);

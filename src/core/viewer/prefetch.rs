@@ -296,7 +296,7 @@ impl Viewer {
             .as_ref()
             .filter(|l| l.path == path && l.region.is_none() && d.region.is_none())
             .filter(|l| l.displayed != (0, 0) && l.nav_image.is_some())
-            .filter(|l| l.nav_key == (self.want_rot, self.want_flip))
+            .filter(|l| l.nav_key == (self.want_rot, self.want_flip, self.want_flip_v))
             .map(|l| {
                 (
                     l.decoded,
@@ -372,9 +372,11 @@ impl Viewer {
         self.commit_orientation();
         let nav_key = if overlay.is_some() {
             // 鸟瞰留屏但标记为"与新源不符"：落地（或当场重算）那一次必须按编辑结果重建。
-            (u8::MAX, false)
+            (u8::MAX, false, false)
         } else {
-            carried.as_ref().map_or((self.rot, self.flip), |c| c.3)
+            carried
+                .as_ref()
+                .map_or((self.rot, self.flip, self.flip_v), |c| c.3)
         };
         // 按当前 rot/flip 生成上屏位图（翻图后通常已被 reset 归零，此分支是防御）。
         // 装入不再可能失败（GPU 上传推迟到上屏层按 gen 缓存），动画推进闸无条件开：

@@ -961,6 +961,53 @@ fn wasd_nudge_signs_follow_viewport_direction() {
     assert!(v.pan().0 < base.0, "D（右看）该让 pan.x 减小（图像左移）");
 }
 
+/// m388（C2）：纵向翻转只改行序、行内不动——取一张每行首字节互异的图，翻转后
+/// 上缘应等于原图下缘、下缘等于原图上缘（行内保持原样）。
+#[test]
+fn vertical_flip_mirrors_rows_only() {
+    use crate::core::decode::{Decoder, Done};
+    use crate::core::pixels::{Anim, Bitmap, Decoded};
+    let (tx, _rx) = std::sync::mpsc::channel::<Done>();
+    let mut v = Viewer::new(
+        Rc::new(Decoder::spawn_with(tx)),
+        Rc::new(RefCell::new(Config::default())),
+    );
+    // 每行两列首字节互异（0x10+行号 / 0x11+行号），行内其余不变 ⇒ 翻行序就能直接看出来。
+    let mut px = vec![0u8; 2 * 2 * 4];
+    for y in 0..2usize {
+        px[(y * 2) * 4] = 0x10 + y as u8;
+        px[(y * 2 + 1) * 4] = 0x11 + y as u8;
+    }
+    assert!(
+        v.apply(Done {
+            seq: 0,
+            path: std::path::PathBuf::from("flip_v.png"),
+            out: Ok(Decoded {
+                natural: (2, 2),
+                region: None,
+                anim: Anim::STATIC,
+                bitmap: Bitmap {
+                    width: 2,
+                    height: 2,
+                    rgba: px,
+                },
+            }),
+        }),
+        "夹具装图必须成功"
+    );
+    v.on_viewport(0.0, 0.0, 100.0, 100.0, 1.0);
+    // 2×2（4 像素）远小于 ORIENT_SYNC_PIXELS ⇒ 当场重算上屏位图，无需等派生线程。
+    let (b_top, b_bottom) = {
+        let base = &v.loaded.as_ref().unwrap().base_rgba[..];
+        (base[0..4usize].to_vec(), base[8..12usize].to_vec())
+    };
+    v.toggle_flip_v();
+    let after: &[u8] = &v.image().unwrap().rgba[..];
+    eprintln!("DEBUG after={after:?} b_top={b_top:?} b_bottom={b_bottom:?}");
+    assert_eq!(after[0..4usize], b_bottom, "翻转后上缘 = 原图下缘");
+    assert_eq!(after[8..12usize], b_top, "翻转后下缘 = 原图上缘");
+}
+
 /// C5（m390）：长图默认"100% 顶部"（宽贴满窗口、上缘贴顶、竖向可拖）；显式开
 /// `long_image_fit` 才回旧分支；非长图仍走适应窗口；长图阈值保守 3:1。
 #[test]
@@ -1493,7 +1540,11 @@ fn navigator_bitmap_is_a_thumbnail_and_survives_zoom() {
     let l = v.loaded.as_ref().unwrap();
     let nav = l.nav_image.as_ref().unwrap();
     assert_eq!((nav.width, nav.height), (384, 512), "rot 90° 后轴要换");
-    assert_eq!(l.nav_key, (1, false), "重建后 key 必须跟上，否则每帧都重画");
+    assert_eq!(
+        l.nav_key,
+        (1, false, false),
+        "重建后 key 必须跟上，否则每帧都重画"
+    );
     assert_ne!(nav.gen, before.unwrap(), "朝向变了就该是新的一份");
 }
 

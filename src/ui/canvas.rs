@@ -6054,6 +6054,10 @@ fn exec_action(
             viewer.borrow_mut().toggle_flip();
             true
         }
+        Action::FlipV => {
+            viewer.borrow_mut().toggle_flip_v();
+            true
+        }
         Action::PauseAnim => {
             viewer.borrow_mut().toggle_anim_pause();
             true

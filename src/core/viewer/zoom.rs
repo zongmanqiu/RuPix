@@ -264,13 +264,23 @@ impl Viewer {
         self.apply_orientation();
     }
 
+    /// 纵向镜像（对旋转后的画面沿竖直轴取反）。返回值同 [`Self::toggle_flip`]，
+    /// 与 [`Self::toggle_flip`] 正交：二者同开即行序与列序都反过来。
+    pub fn toggle_flip_v(&mut self) {
+        if self.loaded.is_none() {
+            return;
+        }
+        self.want_flip_v = !self.want_flip_v;
+        self.apply_orientation();
+    }
+
     /// 把目标朝向落到屏上：小图当场重算，大图投给派生线程。
     ///
     /// 异步期间 `rot/flip`（＝屏上朝向）不动，所有几何继续按旧朝向算，画面不会
     /// 被拉伸；落地由 [`Self::poll_levels`] 一次性换像素、换朝向、换鸟瞰。
     /// 投递失败（线程起不来）退回同步——宁可顿一下，不许按键没反应。
     pub(super) fn apply_orientation(&mut self) {
-        if (self.want_rot, self.want_flip) == (self.rot, self.flip) {
+        if (self.want_rot, self.want_flip, self.want_flip_v) == (self.rot, self.flip, self.flip_v) {
             // 目标又转回屏上这一朝向（例如连按四次）：屏上已经是对的，不必再算。
             return;
         }
@@ -290,13 +300,14 @@ impl Viewer {
     pub(super) fn commit_orientation(&mut self) {
         self.rot = self.want_rot;
         self.flip = self.want_flip;
+        self.flip_v = self.want_flip_v;
     }
 
-    /// 重建上屏位图：按当前显示档从 `base_rgba` **本地派生**（含 rot/flip）。
+    /// 重建上屏位图：按当前显示档从 `base_rgba` **本地派生**（含 rot/flip/flip_v）。
     ///
-    /// 缩放、改窗口、旋转、镜像全走这一条——它不碰解码线程（模块头「位图的两档」）。
+    /// 缩放、改窗口、旋转、镜像、纵向镜像全走这一条——它不碰解码线程（模块头「位图的两档」）。
     pub(super) fn rebuild_image(&mut self) {
-        let (rot, flip, want) = (self.rot, self.flip, self.desired_pixels());
+        let (rot, flip, flip_v, want) = (self.rot, self.flip, self.flip_v, self.desired_pixels());
         let Some(l) = self.loaded.as_mut() else {
             return;
         };
@@ -310,19 +321,20 @@ impl Viewer {
             want,
             rot,
             flip,
+            flip_v,
             shrink,
         );
         l.displayed = displayed;
         l.image = image;
         // 鸟瞰那份只跟**朝向**有关，跟缩放/换档无关——所以按 `nav_key` 判断，
         // 缩放一步都不重画它。（原来这里每次换档都从整图重造一份，见字段文档。）
-        if l.nav_image.is_none() || l.nav_key != (rot, flip) {
+        if l.nav_image.is_none() || l.nav_key != (rot, flip, flip_v) {
             let nav = l
                 .nav_thumb_rgba
                 .clone()
-                .map(|(rgba, nw, nh)| Self::nav_image_of(&rgba, nw, nh, rot, flip));
+                .map(|(rgba, nw, nh)| Self::nav_image_of(&rgba, nw, nh, rot, flip, flip_v));
             l.nav_image = nav;
-            l.nav_key = (rot, flip);
+            l.nav_key = (rot, flip, flip_v);
         }
     }
 
@@ -332,7 +344,13 @@ impl Viewer {
     /// 任务带的是**目标朝向**（`want_rot/want_flip`）：换档与旋转可以拼进同一次派生，
     /// 落地时由 [`Self::poll_levels`] 一并提交。
     pub(super) fn post_level(&mut self, target: (u32, u32)) -> bool {
-        let key = (self.epoch, target, self.want_rot, self.want_flip);
+        let key = (
+            self.epoch,
+            target,
+            self.want_rot,
+            self.want_flip,
+            self.want_flip_v,
+        );
         if self.inflight == Some(key) {
             return true;
         }
@@ -362,6 +380,7 @@ impl Viewer {
                 want: target,
                 rot: self.want_rot,
                 flip: self.want_flip,
+                flip_v: self.want_flip_v,
                 shrink,
             })
         });
@@ -387,10 +406,12 @@ impl Viewer {
                 return changed;
             };
             let Some(d) = t.take() else { return changed };
-            let mine = self.inflight == Some((d.epoch, d.want, d.rot, d.flip));
+            let mine = self.inflight == Some((d.epoch, d.want, d.rot, d.flip, d.flip_v));
             // 朝向也必须还是目标朝向：连按四次转回原朝向时，在途那一份(rot=1)算完
             // 就不该上屏（屏上本来就是 rot=0）。
-            if !mine || (d.rot, d.flip) != (self.want_rot, self.want_flip) {
+            if !mine
+                || (d.rot, d.flip, d.flip_v) != (self.want_rot, self.want_flip, self.want_flip_v)
+            {
                 // 过期。`d.epoch` 不等于当前代号 = 已经不是这张图，连重约都不必。
                 // 两条都记同一颗钉：CPU 已经烧下去了，只是画面不要它（⑫ 要分的正是这一笔）。
                 t.note_discarded();
@@ -411,18 +432,20 @@ impl Viewer {
             l.displayed = d.shown;
             l.image = d.image;
             // 鸟瞰只跟朝向有关：朝向真的换了才重画一份。
-            if l.nav_image.is_none() || l.nav_key != (d.rot, d.flip) {
-                l.nav_image = l
-                    .nav_thumb_rgba
-                    .clone()
-                    .map(|(rgba, nw, nh)| Self::nav_image_of(&rgba, nw, nh, d.rot, d.flip));
-                l.nav_key = (d.rot, d.flip);
+            if l.nav_image.is_none() || l.nav_key != (d.rot, d.flip, d.flip_v) {
+                l.nav_image = l.nav_thumb_rgba.clone().map(|(rgba, nw, nh)| {
+                    Self::nav_image_of(&rgba, nw, nh, d.rot, d.flip, d.flip_v)
+                });
+                l.nav_key = (d.rot, d.flip, d.flip_v);
             }
             self.rot = d.rot;
             self.flip = d.flip;
+            self.flip_v = d.flip_v;
             self.clamp_pan();
             // 落地这一份可能已经过时（按 R 之后用户又按了 R）：目标还没到就接着追。
-            if (self.rot, self.flip) != (self.want_rot, self.want_flip) {
+            if (self.rot, self.flip, self.flip_v)
+                != (self.want_rot, self.want_flip, self.want_flip_v)
+            {
                 self.mark_need();
             }
             self.bump_image_gen();
@@ -460,7 +483,7 @@ impl Viewer {
         (Arc::new(downscale(base, w, h, fw, fh)), fw, fh)
     }
 
-    /// 由鸟瞰来源按给定 rot/flip 造实际画的那份位图。
+    /// 由鸟瞰来源按给定 rot/flip/flip_v 造实际画的那份位图。
     ///
     /// 来源在 [`Viewer::nav_thumb_of`] 里已经缩到 ≤[`NAV_THUMB_MAX`]，这里只剩按像素
     /// 搬一次。**先缩后转**与 [`crate::core::derive::derive_level`] 同一条顺序——旋转是
@@ -471,8 +494,9 @@ impl Viewer {
         h: u32,
         rot: u8,
         flip: bool,
+        flip_v: bool,
     ) -> RgbaImage {
-        let (tw, th, bytes) = transformed(rgba, w, h, rot, flip);
+        let (tw, th, bytes) = transformed(rgba, w, h, rot, flip, flip_v);
         RgbaImage::new(tw, th, bytes)
     }
 

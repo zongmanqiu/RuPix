@@ -728,7 +728,17 @@ pub fn flip_h_rgba(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 /// 源长度与 `w×h×4` 不符、或任一端没 4 字节对齐时退回逐像素的保守路径，缺的那部分
 /// 留透明黑（不 panic：这是 UI 线程，一次 panic 就是窗口消失）。正常调用方
 /// （`derive_level`、鸟瞰缩略）长度恒等、两块都来自分配器，走快路。
-pub fn transformed(rgba: &[u8], w: u32, h: u32, rot: u8, flip: bool) -> (u32, u32, Vec<u8>) {
+/// `rot` 决定宽度/高度是否互换（×90°），`flip`（水平镜像）在旋转之后作用于目标坐标系，
+/// `flip_v`（纵向镜像）在**整个 rot/flip 结果之上**再沿竖直轴取反——两者正交，构成 16 种
+/// 朝向组合（m388 / C2）。纵向翻转只改变行序、不改尺寸，故后置整块翻转即可。
+pub fn transformed(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    rot: u8,
+    flip: bool,
+    flip_v: bool,
+) -> (u32, u32, Vec<u8>) {
     let r = rot % 4;
     let (wu, hu) = (w as usize, h as usize);
     let (dw, dh) = if r % 2 == 1 { (hu, wu) } else { (wu, hu) };
@@ -800,7 +810,31 @@ pub fn transformed(rgba: &[u8], w: u32, h: u32, rot: u8, flip: bool) -> (u32, u3
         // r 已由 `rot % 4` 落到 0..=3，这支只是让匹配穷尽。
         _ => {}
     }
+    // C2（m388）：纵向镜像在 rot/flip 结果之上，整块按行序倒置（行内不变）。
+    if flip_v {
+        flip_v_flip(&mut out, dw, dh);
+    }
     (dw as u32, dh as u32, out)
+}
+
+/// 把行主序缓冲按竖直轴取反（纵向翻转）：`out[y] → out[dh−1−y]`，行内不动。
+/// 就地做：从中间向两端逐行交换，行范围互不相交（`y != dh−1−y` 时）。用临时行落位避免
+/// 重叠借用（原地 `mem::swap` 两段行在此编译形态下受限，且逐行拷贝更直白可控）。
+fn flip_v_flip(out: &mut [u8], dw: usize, dh: usize) {
+    // 输出是行主序像素缓冲：每行 = dw 个像素 × 4 字节 = dw*4 字节。
+    let row_len = dw * 4;
+    let a = out[..row_len].to_vec();
+    for y in (0..(dh / 2)).rev() {
+        let from = y * row_len;
+        let to = (dh - 1 - y) * row_len;
+        if from == to {
+            continue;
+        }
+        // 完整行交换：先各自存档，再把 B 写回 from、A 写回 to（两临时即可，避免原地覆盖丢失原值）。
+        let b = out[to..(to + row_len)].to_vec();
+        out[from..(from + row_len)].copy_from_slice(&b);
+        out[to..(to + row_len)].copy_from_slice(&a);
+    }
 }
 
 /// 任意角度旋转（**恒输出同尺寸**，双线性逆采样，越界填透明）。
@@ -1420,7 +1454,7 @@ mod tests {
     #[test]
     fn rotate_four_times_returns_to_start() {
         let src = make(&[1, 2, 3, 4, 5, 6]);
-        let (mut w, mut h, mut b) = transformed(&src, 2, 3, 0, false);
+        let (mut w, mut h, mut b) = transformed(&src, 2, 3, 0, false, false);
         for _ in 0..4 {
             let (nb, nw, nh) = rotate_cw_rgba(&b, w, h);
             b = nb;
@@ -1434,11 +1468,11 @@ mod tests {
     #[test]
     fn transformed_identity_and_swap() {
         let src = make(&[1, 2, 3, 4, 5, 6]);
-        let (w, h, b) = transformed(&src, 2, 3, 0, false);
+        let (w, h, b) = transformed(&src, 2, 3, 0, false, false);
         assert_eq!((w, h), (2, 3));
         assert_eq!(b, src);
         // 旋转 180°：中心对称。
-        let (w, h, b) = transformed(&src, 2, 3, 2, false);
+        let (w, h, b) = transformed(&src, 2, 3, 2, false, false);
         assert_eq!((w, h), (2, 3));
         assert_eq!(at(&b, w, 0, 0), 6);
         assert_eq!(at(&b, w, 1, 2), 1);
@@ -1464,7 +1498,7 @@ mod tests {
                     if flip {
                         rb = flip_h_rgba(&rb, rw, rh);
                     }
-                    let (tw, th, tb) = transformed(&src, w, h, rot, flip);
+                    let (tw, th, tb) = transformed(&src, w, h, rot, flip, false);
                     assert_eq!((tw, th), (rw, rh), "rot={rot} flip={flip} 尺寸就不对");
                     assert_eq!(tb, rb, "rot={rot} flip={flip} 像素与参照不一致");
                 }
@@ -1489,8 +1523,8 @@ mod tests {
                     (rot, flip),
                     "({rot},{flip}) 的逆不自洽"
                 );
-                let (tw, th, turned) = transformed(&src, w, h, rot, flip);
-                let (iw, ih, back) = transformed(&turned, tw, th, inv.0, inv.1);
+                let (tw, th, turned) = transformed(&src, w, h, rot, flip, false);
+                let (iw, ih, back) = transformed(&turned, tw, th, inv.0, inv.1, false);
                 assert_eq!((iw, ih), (w, h), "rot={rot} flip={flip} 尺寸没还原");
                 assert_eq!(back, src, "rot={rot} flip={flip} 像素没还原");
             }
@@ -1513,7 +1547,7 @@ mod tests {
                 if flip {
                     rb = flip_h_rgba(&rb, rw, rh);
                 }
-                let (tw, th, tb) = transformed(&px, w, h, rot, flip);
+                let (tw, th, tb) = transformed(&px, w, h, rot, flip, false);
                 assert_eq!((tw, th), (rw, rh), "rot={rot} flip={flip} 尺寸不对");
                 assert_eq!(tb, rb, "rot={rot} flip={flip} 跨块像素不一致");
 
@@ -1525,7 +1559,7 @@ mod tests {
                     !(unaligned.as_ptr() as usize).is_multiple_of(4),
                     "夹具没落在未对齐地址上，这条断言等于没测"
                 );
-                let (uw, uh, ub) = transformed(unaligned, w, h, rot, flip);
+                let (uw, uh, ub) = transformed(unaligned, w, h, rot, flip, false);
                 assert_eq!((uw, uh, ub), (tw, th, tb), "未对齐源 rot={rot} flip={flip}");
             }
         }
@@ -1535,7 +1569,7 @@ mod tests {
     #[test]
     fn transformed_with_short_source_degrades_without_panicking() {
         let short = make(&[1, 2]);
-        let (w, h, b) = transformed(&short, 2, 2, 0, false);
+        let (w, h, b) = transformed(&short, 2, 2, 0, false, false);
         assert_eq!((w, h), (2, 2));
         assert_eq!(b.len(), 16);
         assert_eq!(at(&b, w, 0, 0), 1);
@@ -1588,9 +1622,9 @@ mod rotate_tests {
     #[test]
     fn ninety_degrees_matches_the_stepwise_transform() {
         let src = pattern();
-        let (_, _, want) = transformed(&src, 4, 4, 1, false);
+        let (_, _, want) = transformed(&src, 4, 4, 1, false, false);
         assert_eq!(rotated(&src, 4, 4, 90), want);
-        let (_, _, want180) = transformed(&src, 4, 4, 2, false);
+        let (_, _, want180) = transformed(&src, 4, 4, 2, false, false);
         assert_eq!(rotated(&src, 4, 4, 180), want180);
     }
 

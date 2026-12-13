@@ -52,6 +52,9 @@ pub fn cap_texture_side(w: u32, h: u32) -> (u32, u32) {
 /// 多占 139.9 MB、白跑 0.028 s（判据见 本仓历史记录）。
 ///
 /// 派生档是**未经旋转**的尺寸（`image` 被 `rot` 交换过轴，脏判定不能拿它直接比）。
+/// `flip_v`（纵向镜像）在 rot/flip 结果之上再取反（m388 / C2），与 rot/flip 正交，
+/// 构成 16 种朝向组合。
+#[allow(clippy::too_many_arguments)] // 8 参：base 尺寸/目标档/rot/flip/flip_v/shrink 四组几何参数，成结构体反而添一层
 pub fn derive_level(
     base: &Arc<Vec<u8>>,
     bw: u32,
@@ -59,6 +62,7 @@ pub fn derive_level(
     want: (u32, u32),
     rot: u8,
     flip: bool,
+    flip_v: bool,
     shrink: bool,
 ) -> ((u32, u32), RgbaImage) {
     // 切片态（SVG）不做本地缩放：位图就是那一块的原样像素，密度记在 `Region` 里，
@@ -72,19 +76,20 @@ pub fn derive_level(
     //   宁可 1:1 时略糊，也不要"建不出纹理 → 本轮留白"那种白屏。
     //   切片态的画布本来就被 `region_target` 按 `MAX_EDGE` 夹过一遍，这里是兜底。
     let (fw, fh) = cap_texture_side(fw, fh);
-    let identity = rot == 0 && !flip;
+    // 恒等 = 不旋、不水平镜像、不纵向镜像；只要任一轴有翻转就不算恒等（翻转是真正的变换）。
+    let identity = rot == 0 && !flip && !flip_v;
     if (fw, fh) == (bw, bh) {
         if identity {
             return ((bw, bh), RgbaImage::shared(bw, bh, Arc::clone(base)));
         }
-        let (tw, th, bytes) = transformed(base, bw, bh, rot, flip);
+        let (tw, th, bytes) = transformed(base, bw, bh, rot, flip, flip_v);
         return ((fw, fh), RgbaImage::new(tw, th, bytes));
     }
     let scaled = downscale(base, bw, bh, fw, fh);
     if identity {
         return ((fw, fh), RgbaImage::new(fw, fh, scaled));
     }
-    let (tw, th, bytes) = transformed(&scaled, fw, fh, rot, flip);
+    let (tw, th, bytes) = transformed(&scaled, fw, fh, rot, flip, flip_v);
     ((fw, fh), RgbaImage::new(tw, th, bytes))
 }
 
@@ -97,6 +102,8 @@ pub struct LevelJob {
     pub want: (u32, u32),
     pub rot: u8,
     pub flip: bool,
+    /// 纵向镜像（m388 / C2，16 朝向组合之一），在 rot/flip 结果之上取反。
+    pub flip_v: bool,
     /// `false` = 切片态，原样像素不许再缩。
     pub shrink: bool,
 }
@@ -107,6 +114,7 @@ pub struct Derived {
     pub want: (u32, u32),
     pub rot: u8,
     pub flip: bool,
+    pub flip_v: bool,
     pub shown: (u32, u32),
     pub image: RgbaImage,
 }
@@ -173,6 +181,7 @@ impl LevelThread {
                     job.want,
                     job.rot,
                     job.flip,
+                    job.flip_v,
                     job.shrink,
                 );
                 c_thread
@@ -183,6 +192,7 @@ impl LevelThread {
                     want: job.want,
                     rot: job.rot,
                     flip: job.flip,
+                    flip_v: job.flip_v,
                     shown,
                     image,
                 };
@@ -251,7 +261,7 @@ mod tests {
         let base: Arc<Vec<u8>> = Arc::new(vec![0x40u8; 400 * 300 * 4]);
 
         // 400×300 装进 100×100 的框 → 等比 100×75（fit_dims 口径）。
-        let (shown, img) = derive_level(&base, 400, 300, (100, 100), 0, false, true);
+        let (shown, img) = derive_level(&base, 400, 300, (100, 100), 0, false, false, true);
         assert_eq!(shown, (100, 75), "派生档按等比缩");
         assert_eq!((img.width, img.height), (100, 75), "位图与派生档同尺寸");
         assert!(
@@ -260,7 +270,7 @@ mod tests {
         );
 
         // 要得比原图还大：绝不放大（放大是上屏层的活儿，解码侧给不出更多细节）。
-        let (shown2, img2) = derive_level(&base, 400, 300, (4000, 3000), 0, false, true);
+        let (shown2, img2) = derive_level(&base, 400, 300, (4000, 3000), 0, false, false, true);
         assert_eq!(shown2, (400, 300), "不许把位图放大到超过原图");
         assert_eq!((img2.width, img2.height), (400, 300));
         assert!(
@@ -269,7 +279,7 @@ mod tests {
         );
 
         // SVG 切片态：位图就是那一块的原样像素，密度记在 Region 里，再缩等于抹掉矢量成果。
-        let (shown3, img3) = derive_level(&base, 400, 300, (100, 100), 0, false, false);
+        let (shown3, img3) = derive_level(&base, 400, 300, (100, 100), 0, false, false, false);
         assert_eq!(shown3, (400, 300), "切片态不做本地缩放");
         assert_eq!(img3.rgba.len(), base.len());
         assert!(
@@ -279,7 +289,7 @@ mod tests {
 
         // 旋转 90°：位图被换轴，而记账的派生档仍是未旋转尺寸——
         // 脏判定拿 `image.width` 比就会在 90° 下永远对不上，每帧重派生一次。
-        let (shown4, img4) = derive_level(&base, 400, 300, (400, 400), 1, false, true);
+        let (shown4, img4) = derive_level(&base, 400, 300, (400, 400), 1, false, false, true);
         assert_eq!(shown4, (400, 300), "派生档记未旋转轴");
         assert_eq!((img4.width, img4.height), (300, 400), "位图按 rot 换轴");
         assert!(
@@ -307,6 +317,7 @@ mod tests {
                 want: (50, 25),
                 rot: 0,
                 flip: false,
+                flip_v: false,
                 shrink: true,
             }),
             "投递必须成功"
@@ -359,6 +370,7 @@ mod tests {
                 want: (1200, 800),
                 rot: 0,
                 flip: false,
+                flip_v: false,
                 shrink: true,
             }),
             "堵路档投递必须成功"
@@ -372,6 +384,7 @@ mod tests {
                 want: (w, w),
                 rot: 0,
                 flip: false,
+                flip_v: false,
                 shrink: true,
             }));
         }
@@ -434,6 +447,7 @@ mod tests {
                     job.want,
                     job.rot,
                     job.flip,
+                    job.flip_v,
                     job.shrink,
                 );
                 let out = Derived {
@@ -441,6 +455,7 @@ mod tests {
                     want: job.want,
                     rot: job.rot,
                     flip: job.flip,
+                    flip_v: job.flip_v,
                     shown,
                     image,
                 };
@@ -459,6 +474,7 @@ mod tests {
                 want: (2, 2),
                 rot: 0,
                 flip: false,
+                flip_v: false,
                 shrink: true,
             })
             .is_ok());
@@ -499,7 +515,7 @@ mod tests {
     fn derive_level_applies_texture_side_cap() {
         // 造一张"单边超限"的底：宽 30000、高 2（只要 240 KB 像素，不是真图）。
         let base: Arc<Vec<u8>> = Arc::new(vec![0x40u8; 30_000 * 2 * 4]);
-        let (shown, img) = derive_level(&base, 30_000, 2, (30_000, 2), 0, false, true);
+        let (shown, img) = derive_level(&base, 30_000, 2, (30_000, 2), 0, false, false, true);
         assert!(
             shown.0 <= MAX_TEXTURE_SIDE && shown.1 <= MAX_TEXTURE_SIDE,
             "上屏位图的单边不许超过显卡纹理上限：{shown:?}"

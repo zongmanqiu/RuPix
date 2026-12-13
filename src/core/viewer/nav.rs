@@ -50,6 +50,8 @@ impl Viewer {
             flip: false,
             want_rot: 0,
             want_flip: false,
+            want_flip_v: false,
+            flip_v: false,
             pan: (0.0, 0.0),
             view: (0.0, 0.0, 1.0, 1.0),
             chrome_top: 0.0,
@@ -843,6 +845,8 @@ impl Viewer {
         self.prefetch_stopped = false;
         self.want_rot = 0;
         self.want_flip = false;
+        self.want_flip_v = false;
+        self.flip_v = false;
         self.fit = true;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
