@@ -878,17 +878,19 @@ impl WinRt {
         // 工作集裁剪（对齐 CurSeen）：把字体扫描 / DLL 加载 / 启动后才开的窗口（如
         // 设置）残留的可归还页还回系统，任务管理器数字落回个位数。仅裁可归还页，按需自动
         // 调回，对「常驻后台、间歇交互」的看图器零代价。两层触发：
-        //  1) 启动两刀：2s / 10s 各裁一次兜底（首刀在字体扫描 ~0.9s 落定前可能裁不干净）。
-        //  2) 空闲裁剪：启动 10s 后，用户空闲 >=1.5s 即裁一次、活动后重置——专门覆盖
-        //     「启动后才开的窗口 / 关窗后残留的常驻控件树页」。
+        //  1) 启动两刀：4s / 12s 各裁一次兜底（首刀推迟到字体扫描 ~0.9s 落定后再裁，
+        //     留更多启动窗口给字体/DLL 收尾，减少启动期系统调用开销——C6 调参）。
+        //  2) 空闲裁剪：启动 12s 后，用户空闲 >=2.0s 即裁一次、活动后重置——专门覆盖
+        //     「启动后才开的窗口 / 关窗后残留的常驻控件树页」；阈值从 1.5s 放宽到 2.0s
+        //     （C6：更少、更平滑的空闲裁切，降低常驻期间的系统调用频率，贴合"快"定位）。
         let elapsed = shared.started_at.elapsed().as_millis() as u64;
         let stage = shared.trim_stage.get();
-        if (stage == 0 && elapsed >= 2000) || (stage == 1 && elapsed >= 10000) {
+        if (stage == 0 && elapsed >= 4000) || (stage == 1 && elapsed >= 12000) {
             crate::platform::working_set::trim();
             shared.trim_stage.set(stage + 1);
         }
-        if elapsed >= 10000 {
-            if crate::platform::working_set::idle_millis() >= 1500 {
+        if elapsed >= 12000 {
+            if crate::platform::working_set::idle_millis() >= 2000 {
                 if !shared.idle_trimmed.get() {
                     crate::platform::working_set::trim();
                     shared.idle_trimmed.set(true);
