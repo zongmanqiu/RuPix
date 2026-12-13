@@ -90,6 +90,9 @@ impl Viewer {
     }
 
     /// 长图判定（菠萝 isLongImage 同阈值）：旋转后宽高比 > 2.5 或 < 0.4。
+    ///
+    /// ★ C5（m390）：阈值从 2.5 保守收紧到 3:1（宽高比 > 3 或 < 1/3），避免把横向
+    ///   宽图（如横版截图）误判成长图——那是普通图，不该套"长图默认 100% 顶部"。
     pub(super) fn is_long_image_in(&self, rot: u8) -> bool {
         let (nw, nh) = self
             .loaded
@@ -99,7 +102,8 @@ impl Viewer {
             return false;
         }
         let ratio = nw / nh;
-        !(0.4..=2.5).contains(&ratio)
+        // C5（m390）：长图阈值保守 3:1（宽高比 > 3 或 < 1/3），避免把横向宽图误判成长图。
+        !((0.34..=3.0).contains(&ratio))
     }
 
     pub(super) fn fit_scale_in(&self, rot: u8) -> f32 {
@@ -111,14 +115,19 @@ impl Viewer {
         if nw <= 0.0 || nh <= 0.0 || vw <= 0.0 || vh <= 0.0 {
             return 1.0;
         }
-        // 长图模式（菠萝 autoLongImageMode）：按短边轴适应（竖图按宽、横图按高），
-        // 另一轴远超视口，靠拖动浏览——clamp_pan 天然放行该方向。
-        if self.config.borrow().long_image_fit && self.is_long_image_in(rot) {
-            return if nw < nh { vw / nw } else { vh / nh };
+        // C5（m390）：长图默认"100% 顶部"——宽贴满窗口、上缘贴顶、竖向可拖浏览；
+        // 显式开 `long_image_fit` 才回旧分支（按宽/按高适应，竖可拖）。非长图一律走适应窗口。
+        // C5（m390）：长图默认"100% 顶部"（宽贴满、上缘贴顶、竖可拖）；显式开 long_image_fit
+        // 才回旧分支（按宽/按高适应）。非长图一律走适应窗口。
+        if self.config.borrow().long_image_fit {
+            if self.is_long_image_in(rot) {
+                return if nw < nh { vw / nw } else { vh / nh };
+            }
+        } else if self.is_long_image_in(rot) {
+            // 宽 = 窗口宽（100% 宽度），高按自然比例留余；上缘贴顶由 `pan=(0,0)` 保证，
+            // 竖向浏览靠 `clamp_pan` 的 overscroll 放行。
+            return vw / nw;
         }
-        // 适应窗口 = 充满视口（等比取小边），**允许放大**。
-        // 旧规则"永不放大小图"让小图下适应 ≡ 1:1，两个按钮失去区分（2026-10-08 用户反馈），
-        // 故改为与菠萝看图及主流看图器一致：小图放大到贴满视口。
         (vw / nw).min(vh / nh)
     }
 

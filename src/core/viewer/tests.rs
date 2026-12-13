@@ -961,6 +961,46 @@ fn wasd_nudge_signs_follow_viewport_direction() {
     assert!(v.pan().0 < base.0, "D（右看）该让 pan.x 减小（图像左移）");
 }
 
+/// C5（m390）：长图默认"100% 顶部"（宽贴满窗口、上缘贴顶、竖向可拖）；显式开
+/// `long_image_fit` 才回旧分支；非长图仍走适应窗口；长图阈值保守 3:1。
+#[test]
+fn long_image_defaults_to_top_fit() {
+    let mut long = viewer_with_sized_image(2000, 200); // 10:1 长图，阈值 3:1 判成长图
+    assert!(
+        long.is_long_image_in(0),
+        "2000×200（10:1）应判成长图（阈值 3:1）"
+    );
+    long.fit = true;
+    long.on_viewport(0.0, 0.0, 400.0, 300.0, 1.0);
+    assert_eq!(
+        long.fit_scale_in(0),
+        400.0 / 2000.0,
+        "长图默认宽贴满窗口（100% 顶部）"
+    );
+    assert_eq!(
+        long.scale(),
+        long.fit_scale_in(0),
+        "fit 档 scale = fit_scale_in"
+    );
+    // 显式开 long_image_fit：回旧分支（按高适应 vh/nh = 300/200）。
+    long.config.borrow_mut().long_image_fit = true;
+    assert_eq!(
+        long.fit_scale_in(0),
+        300.0 / 200.0,
+        "开 long_image_fit 回旧分支（按高适应）"
+    );
+    // 非长图（4×4）仍走适应窗口：min(宽/长) = 25。
+    let mut sq = viewer_with_sized_image(4, 4);
+    sq.fit = true;
+    sq.on_viewport(0.0, 0.0, 100.0, 100.0, 1.0);
+    assert!(!sq.is_long_image_in(0), "4×4 非长图");
+    assert_eq!(
+        sq.fit_scale_in(0),
+        25.0,
+        "非长图仍适应窗口 min(100/4,100/4)=25"
+    );
+}
+
 /// 平移（拖图 / 鸟瞰导航）必须给 SVG 安排可视区域重渲；位图不该触发解码。
 ///
 /// 2026-10-10 用户报障：放大 SVG 后在鸟瞰图拖视角，拖出旧位图 + 30% 边距的
