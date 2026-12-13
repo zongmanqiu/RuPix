@@ -210,6 +210,9 @@ fn browse_body(h: &Handles) -> Element {
         .fill()
         .spacing(0)
         .child(check_row("适应长图", h.long_fit))
+        // ini 键：plugin_result_open（默认关 = 插件结果只列出、不自动打开；开 = 按配置打开插件结果，
+        // 与 scan 现有 open.url 同口径）。
+        .child(check_row("插件结果自动打开", h.plugin_result_open))
         // ini 键：drag_image（默认勾上）。勾着 = 画布里按住左键只平移图片、窗口不动，
         // 移动窗口交给**顶部标题栏**那一条；图比窗口小也拖得动，图边还能越过窗口边
         // （永远留 24dp 在画面里，图拖不丢）。

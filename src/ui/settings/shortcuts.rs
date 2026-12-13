@@ -478,6 +478,7 @@ mod tests {
             minimal_mode: sig(false),
             checker: sig(false),
             long_fit: sig(false),
+            plugin_result_open: sig(false),
             dcb: signal(0),
             slide_secs: signal("3".into()),
             anim_speed: signal(2),

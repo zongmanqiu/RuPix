@@ -162,6 +162,9 @@ pub struct Handles {
     /// 快捷键 T 也切这一位；位置固定贴底，不再有第二档。
     pub filmstrip: Signal<bool>,
     pub long_fit: Signal<bool>,
+    /// 插件识别 / 扫码结果「结果动作」开关（ini 键 `plugin_result_open`；m392 / C7）。
+    /// 默认关 = 插件结果只列出、不自动打开；开 = 按配置打开插件结果（与 scan open.url 同口径）。
+    pub plugin_result_open: Signal<bool>,
     pub dcb: Signal<usize>,
     /// 「幻灯片间隔（秒）」文本框（ini 键 slide_interval）。
     ///
@@ -346,6 +349,11 @@ impl Handles {
         set(&mut dirty, &mut c.checker, self.checker.get());
         set(&mut dirty, &mut c.filmstrip, self.filmstrip.get());
         set(&mut dirty, &mut c.long_image_fit, self.long_fit.get());
+        set(
+            &mut dirty,
+            &mut c.plugin_result_open,
+            self.plugin_result_open.get(),
+        );
         let dcb = DblClick::from_index(self.dcb.get() as i64);
         if c.dbl_click != dcb {
             c.dbl_click = dcb;
@@ -560,6 +568,7 @@ impl Handles {
         put_b(&self.minimal_mode, c.minimal_mode);
         put_b(&self.checker, c.checker);
         put_b(&self.long_fit, c.long_image_fit);
+        put_b(&self.plugin_result_open, c.plugin_result_open);
         let put_u = |slot: &Signal<usize>, v: usize| {
             if slot.get() != v {
                 slot.set(v);
@@ -876,6 +885,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             checker: sig(c.checker),
             filmstrip: sig(c.filmstrip),
             long_fit: sig(c.long_image_fit),
+            plugin_result_open: sig(c.plugin_result_open),
             dcb: signal(c.dbl_click.index() as usize),
             slide_secs: signal(c.slide_interval.to_string()),
             anim_speed: signal(c.anim_speed.ui_index()),
@@ -1267,6 +1277,7 @@ pub(crate) mod tests {
             checker: sig(false),
             filmstrip: sig(false),
             long_fit: sig(false),
+            plugin_result_open: sig(false),
             dcb: signal(0),
             slide_secs: signal("3".into()),
             anim_speed: signal(2),
@@ -1556,7 +1567,8 @@ pub(crate) mod tests {
         // m334：看图卡 5→6（新增「动图/文档自动播放」），整页 21→22 行。
         // m335：速度行与「幻灯片间隔」交换，行数不变。
         // 2026-12-12：撤掉贴左方案，缩略图条三选一改回勾选——仍是同一行，行数不变。
-        let want = [6, 6, 8, 2];
+        // m392：看图卡 +1（新增「插件结果自动打开」勾选，与 scan open.url 同口径的开关），整页 22→23 行。
+        let want = [7, 6, 8, 2];
         let mut rows = 0;
         for (i, (card, n)) in cards.iter().zip(want).enumerate() {
             let node = tree.get(*card).expect("卡");
@@ -1570,7 +1582,7 @@ pub(crate) mod tests {
             assert_eq!(got, n, "卡 {i} 行数不对（分组串位了？）");
             rows += got;
         }
-        assert_eq!(rows, 22, "22 项一项都不能在分组里丢");
+        assert_eq!(rows, 23, "23 项一项都不能在分组里丢");
 
         // m328：卡序变成 看图 / 界面 / 窗口 / 系统，窗口卡是第 3 张。
         let expanded_card_h = tree.get(cards[2]).expect("窗口卡").bounds.h;

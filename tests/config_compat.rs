@@ -60,6 +60,8 @@ fn legacy_ini_loads_without_loss() {
         file_list: false,
         locked: false,
         long_image_fit: true,
+        // 旧 fixture 不含 plugin_result_open（m392 / C7 新增）→ 回默认关。
+        plugin_result_open: false,
         wheel: WheelAction::Navigate,
         // 旧版 fixture 不含 ctrl_wheel 键 → 回退默认（翻页）。
         ctrl_wheel: WheelAction::Navigate,

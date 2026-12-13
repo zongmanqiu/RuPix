@@ -1046,29 +1046,33 @@ impl WinRt {
                     }
                     // 打开动作在结果窗弹出之后做：先让用户看见"扫到什么"，
                     // 再让系统窗口跳出来；失败只 toast，不撤掉结果。
-                    if let Some(url) = open_url {
-                        match crate::platform::shell::open_target(&url) {
-                            Ok(()) => log::info!("[plugin-open] id={} kind=url", job.id),
-                            Err(e) => {
-                                log::warn!("[plugin-open] id={} kind=url err={e}", job.id);
-                                ctx.toast_err(format!("打开网址失败：{e}"));
+                    // C7（m392）：默认关（`plugin_result_open` 为 false）时只列出、不自动打开，
+                    // 开 = 对插件识别 / 扫码结果按配置打开（与 scan 现有 open.url 同口径）。
+                    if config.borrow().plugin_result_open {
+                        if let Some(url) = open_url {
+                            match crate::platform::shell::open_target(&url) {
+                                Ok(()) => log::info!("[plugin-open] id={} kind=url", job.id),
+                                Err(e) => {
+                                    log::warn!("[plugin-open] id={} kind=url err={e}", job.id);
+                                    ctx.toast_err(format!("打开网址失败：{e}"));
+                                }
                             }
                         }
-                    }
-                    if let Some((ext_name, bytes)) = open_image {
-                        match crate::platform::shell::save_temp_image(&ext_name, &bytes) {
-                            Ok(p) => {
-                                // 插件回传的图开**新看图窗口**，不交系统关联：
-                                // 本机把 `.png` 关联到 RuPix 自己时，二次启动会被单实例
-                                // 收走、按多开开关分岔——没开多开就在"当前窗"换图，用户
-                                // 正在看的那张就被插件产物顶掉了（2026-11-04 用户实测）。
-                                // 宿主自己开新窗：行为与多开开关无关，也不再赌系统关联。
-                                open_window(shared, ctx, Some(p));
-                                log::info!("[plugin-open] id={} kind=image window=new", job.id);
-                            }
-                            Err(e) => {
-                                log::warn!("[plugin-open] id={} kind=image err={e}", job.id);
-                                ctx.toast_err(format!("打开图片失败：{e}"));
+                        if let Some((ext_name, bytes)) = open_image {
+                            match crate::platform::shell::save_temp_image(&ext_name, &bytes) {
+                                Ok(p) => {
+                                    // 插件回传的图开**新看图窗口**，不交系统关联：
+                                    // 本机把 `.png` 关联到 RuPix 自己时，二次启动会被单实例
+                                    // 收走、按多开开关分岔——没开多开就在"当前窗"换图，用户
+                                    // 正在看的那张就被插件产物顶掉了（2026-11-04 用户实测）。
+                                    // 宿主自己开新窗：行为与多开开关无关，也不再赌系统关联。
+                                    open_window(shared, ctx, Some(p));
+                                    log::info!("[plugin-open] id={} kind=image window=new", job.id);
+                                }
+                                Err(e) => {
+                                    log::warn!("[plugin-open] id={} kind=image err={e}", job.id);
+                                    ctx.toast_err(format!("打开图片失败：{e}"));
+                                }
                             }
                         }
                     }
