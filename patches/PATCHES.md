@@ -1698,6 +1698,52 @@ clippy `-D warnings` 0（1.97.0；顺带修平了它新揪出的 4 处既有告�
 
 ---
 
+## 补丁 032 —— 菜单单级限高（「最近 ▸」7 行）与滑块 hover 反馈
+
+- 编号：032
+- 涉及上游文件：`app/menu.rs`、`event.rs`
+- 应用侧接线：`main/src/ui/canvas.rs`（`recent_menu` 给「最近」子菜单 `.max_rows(7)`）
+
+### 问题（用户实机，2026-12-10）
+
+1. 右键「最近 ▸」最多列 100 条，全局 `MENU_MAX_H=320`（约 10 行）仍嫌高，撑满窗口；
+   用户要求只显示约 7 行，其余滚动。
+2. 菜单内容超高时右侧有滚动滑块，但鼠标悬停它**毫无反应**——看不出"这里能拖"。
+
+### 根因
+
+- 菜单面板高度上限是全局常量 `MENU_MAX_H`，所有菜单共用，没有"按单个菜单设上限"的口子。
+- 滑块绘制恒用 `mt.border(pal)` 一个颜色，代码里没有任何 hover 状态字段或分支。
+
+### 修复
+
+1. `event.rs`：`MenuItem` 新增 `Option<usize>` 字段 `max_rows` + 链式 setter `.max_rows(n)`，
+   声明"本项展开的子菜单最多显示 n 行"；`base()` _initializer 补 `None`。
+2. `app/menu.rs`：
+   - `MenuLevel` 新增 `scrollbar_hover: bool`；`build_level` 构造处补 `false`。
+   - `MenuLevel::clamp_max_rows(rows)`：把 `rect.h` 钳到 `rows*MENU_ITEM_H+2*MENU_VPAD`，
+     并把 `scroll` 夹回新范围；只改高度不动锚点（子菜单贴父级顶边向下展开）。
+   - `menu_spawn_submenu` 展开子级后，若父项有 `max_rows` 就调 `clamp_max_rows`；
+     `max_rows` 先拷成局部值再操作 `self`，避开借用冲突。
+   - `handle_menu_pointer` 的 Move 分支：逐级从深到浅判定指针是否落在某级滑块轨道，
+     状态变化即 `mark_dirty`；命中最深一级即止。
+   - `paint_levels` 滑块绘制：hover 时换 `pal.accent_text()`、宽度 5→7，给出反馈。
+3. 宿主 `canvas.rs::recent_menu`：`MenuItem::submenu("最近", sub).max_rows(7)`。
+
+### 判据
+
+- 单测 `max_rows_setter_only_touches_the_item`：setter 只改本项、不改原值。
+- 单测 `clamp_max_rows_caps_height_and_scroll`：高度钳到 7 行，scroll 只向下夹、
+  未超限不动。
+- 既有菜单测试 83 passed / 0 failed（`cargo test --lib menu`）。
+
+### 门禁行
+
+`cargo check --lib --bins` 0 error · windui `cargo test --lib menu` 83 passed / 0 failed ·
+宿主 `cargo fmt --check` 无差异 · `hygiene_scan` patch_parity 守章节↔标记 · j13 归档逐字节 ok。
+
+---
+
 ## 迁移记录 —— 0.23.0 → 0.35.0（2026-11-25，用户裁决升级）
 
 windui 0.35.0 是上游大版本升级（0.23 → 0.35，跨 12 个 minor）。

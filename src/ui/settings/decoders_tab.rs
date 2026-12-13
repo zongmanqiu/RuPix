@@ -569,7 +569,7 @@ pub mod tests {
             space_hold_close: sig(false),
             drag_image: sig(false),
             show_toolbar_buttons: sig(true),
-            filmstrip_pos: signal(0),
+            filmstrip: signal(false),
             allow_multiple: sig(false),
             opacity: signal(0.75),
             opacity_label: signal(String::new()),

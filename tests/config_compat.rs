@@ -43,6 +43,8 @@ fn legacy_ini_loads_without_loss() {
         // m351 十三轮 prefetch 默认 2→4、上限 4→16——并行解码不许掐死）。
         decode_prefetch_workers: 4,
         decode_thumb_workers: 1,
+        // 旧 fixture 不含 theme.name（开放主题包新增）→ 回默认 dark（对应内置配色）。
+        theme_name: "dark".to_string(),
         // 旧 fixture 不含 ui_probe（m353 自测通道新增）→ 默认关，绝不让老配置平白多一个注入端点。
         ui_probe: false,
         space_hold_close: false,
@@ -52,10 +54,10 @@ fn legacy_ini_loads_without_loss() {
         // show_title_bar=0 → minimal_mode=true（见 config.rs 的兼容映射）
         minimal_mode: true,
         // 旧版 fixture 不含 checker/filmstrip/locked → 全部回默认（关）。
+        // 2026-12-12 撤掉的 filmstrip_left 已无对应字段：老 ini 里这一行当未知键忽略。
         checker: false,
         filmstrip: false,
         file_list: false,
-        filmstrip_left: false,
         locked: false,
         long_image_fit: true,
         wheel: WheelAction::Navigate,

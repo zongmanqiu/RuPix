@@ -75,6 +75,10 @@ pub const PLUGIN_DIR: &str = "plugins";
 /// `deploy.py` 从解码器发布清单复制过来，「刷新」按钮就地覆盖。
 pub const DOCS_DIR: &str = "docs";
 
+/// 配色主题子目录名（exe 同级之下）：每个 `.ini` 文件 = 一套看图窗口配色。
+/// 与 pecia `theme/` 同款：用户复制一份改名就多一个方案，程序扫目录发现。
+pub const THEME_DIR: &str = "theme";
+
 /// 崩溃报告文件名前缀（`crash-<YYYY-MM-DD>.log`）。
 pub const CRASH_LOG_PREFIX: &str = "crash-";
 
@@ -148,6 +152,11 @@ pub fn plugin_catalog_path() -> Option<PathBuf> {
 /// （`decoders::remote::save_local` 在覆盖清单前保证一次）。
 pub fn docs_dir() -> Option<PathBuf> {
     Some(exe_dir()?.join(DOCS_DIR))
+}
+
+/// 配色主题目录：`<exe 目录>/theme`。这里只是**路径**，建目录由部署器/用户负责。
+pub fn theme_dir() -> Option<PathBuf> {
+    Some(exe_dir()?.join(THEME_DIR))
 }
 
 /// 诊断物目录：`<exe 目录>/temp`。这里只是**路径**，建目录由写它的人负责

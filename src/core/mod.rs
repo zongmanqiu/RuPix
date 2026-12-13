@@ -45,6 +45,8 @@ pub mod reading;
 pub mod recent;
 /// 设置全局搜索的纯逻辑（m363）：索引条目、匹配排序、跳转解析；只读、离屏可测。
 pub mod settings_search;
+/// 用户配色主题文件解析：`<exe>/theme/*.ini` 的别名/直值解析与目录发现（离屏可测）。
+pub mod theme_file;
 /// 缩略图条的后台解码账本（在途请求 + 内存缓存 + LRU 淘汰）。
 pub mod thumbs;
 /// UI 自测通道的纯逻辑（m353）：状态快照结构 + 一行 JSON + 注入事件白名单。

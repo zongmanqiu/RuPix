@@ -110,7 +110,7 @@ python build\hygiene_scan.py      # 硬编路径 / 调试残留 / TODO 真标记
    - 调试 / 验证脚本（`.py` / `.ps1` / 临时探针）、构建日志、命令输出（**禁止重定向到 `main/` 或 `解码器仓库`**）。
    - 计划 / 进度 / 发现类文件由工作区计划区管理，不在宿主文档内展开；一次性草稿 / 实测转储 / 截图 / 样本图片 → `.temp`。
    - 退役源码备份、探针工具目录（`.temp/*probe*/`）等。
-2. **禁止向 `main/` / `解码器仓库` 内写入任何日志、临时脚本或草稿文件**。`main/` 只放：源码（`src/`）、单元/集成测试（`tests/`）、离屏探针（`examples/`）、构建脚本（`build/`）、文档（`*.md` / `docs/`）、资源（`assets/`：品牌图标 svg + PE 图标资源 ico/rc/in）、第三方补丁登记（`patches/`）、ABI 契约快照（`vendor/rupix-abi/`）。这张清单与 §三 的表必须一致，增删目录两处一起改。
+2. **禁止向 `main/` / `解码器仓库` 内写入任何日志、临时脚本或草稿文件**。`main/` 只放：源码（`src/`）、单元/集成测试（`tests/`）、离屏探针（`examples/`）、构建脚本（`build/`）、文档（`*.md` / `docs/`）、资源（`assets/`：品牌图标 svg + PE 图标资源 ico/rc/in）、第三方补丁登记（`patches/`）、ABI 契约快照（`vendor/rupix-abi/`）、看图窗口配色（`theme/`：随包 `.ini` + `README.txt`）。这张清单与 §三 的表必须一致，增删目录两处一起改。
    - `main/docs/` 的文档必须有长期价值（架构总览 / 解码器开发规范·宿主侧对接说明 / 图片格式与后缀名 / 待办 / 踩坑记录）。一次性草稿 / 实测转储放 `.temp`，不入库。「未受控文档进仓库」是明令禁止的。
 3. **target 重定向是写死的**：
    - `main/.cargo/config.toml`：`[build] target-dir = "../.temp/target"`（宿主：不得改回 `./target`）
@@ -126,7 +126,7 @@ python build\hygiene_scan.py      # 硬编路径 / 调试残留 / TODO 真标记
 
 | 允许 | 禁止 |
 |---|---|
-| `src/` `examples/` `tests/` `build/` `docs/` `assets/` `patches/` `vendor/` | 任何 `.log` / `.txt` 草稿 / `__pycache__` |
+| `src/` `examples/` `tests/` `build/` `docs/` `assets/` `patches/` `vendor/` `theme/` | 任何 `.log` / `.txt` 草稿 / `__pycache__`（`theme/README.txt` 除外——它是随包的配色说明） |
 | `Cargo.toml` `Cargo.lock` `build.rs` `seh_shim.c` | 编译中间产物（`.rs.bk`、备份、`.target`） |
 | 随源码的文档（`*.md` / `docs/`） | 一次性诊断脚本（→ `.temp/`） |
 | 构建脚本（`build/full.bat` 及编号步骤脚本） | 未在文档体系登记的临时文档（→ `.temp/`） |
@@ -183,6 +183,7 @@ RuPix/
 │  ├─ docs/           长期文档
 │  ├─ assets/         品牌图标（svg，`include_bytes!` 进 exe）+ PE 图标资源（`rupix.ico` / `rupix.rc` / `version.rc.in`，构建期用）
 │  ├─ patches/        第三方补丁登记（windui 卷 `PATCHES.md` + usvg 卷 `usvg-0.48.1/PATCHES.md`，编号只增）
+│  ├─ theme/          看图窗口配色方案（随包 `dark.ini` / `light.ini` + `README.txt`；与 `ui/tokens.rs` 内置表逐字段相等，由单测守）
 │  ├─ seh_shim.c      C SEH 隔离层（build.rs 编译）
 │  └─ build.rs        编译 seh_shim.c（cc，static_crt）
 ├─ 解码器仓库      解码器独立仓库（规则、契约与文档都在它内部，不在本文件展开）

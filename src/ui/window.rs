@@ -186,9 +186,12 @@ pub(crate) fn build_root(
                         .weight_when({
                             let c = chrome.clone();
                             move || {
-                                let w = c.info.content_w.get().max(1) as f32;
-                                let rest = (w - left_px(&c) as f32).max(1.0);
-                                rest * c.info.ratio.get()
+                                let (canvas, _) = files_panel::pane_weights(
+                                    c.info.content_w.get(),
+                                    c.info.ratio.get(),
+                                    c.info.panel_visible(),
+                                );
+                                canvas
                             }
                         })
                         .widget(
@@ -230,9 +233,12 @@ pub(crate) fn build_root(
                         .weight_when({
                             let c = chrome.clone();
                             move || {
-                                let w = c.info.content_w.get().max(1) as f32;
-                                let rest = (w - left_px(&c) as f32).max(1.0);
-                                rest * (1.0 - c.info.ratio.get())
+                                let (_, right) = files_panel::pane_weights(
+                                    c.info.content_w.get(),
+                                    c.info.ratio.get(),
+                                    c.info.panel_visible(),
+                                );
+                                right
                             }
                         })
                         .visible_when({

@@ -23,19 +23,19 @@
 //! |---|---|---|
 //! 浅色组（[`BG`] / [`TEXT`] / [`BORDER`] …） | 设置窗、对话框这类**独立窗口** | **不跟**。永远是白底深字——用户 2026-11-02 明说「不影响我们的设置页面颜色，只是影响看图器主窗口」 |
 //! 浮层·跟随主题（[`empty_bg`] / [`pill_bg`] / [`overlay_text`] …） | 压在**我们自己的底**上的东西：空窗底、棋盘格、胶囊、缩略图条与格、浮层文字 | 跟。[`Theme`] 深 / 浅两套表 |
-//! 浮层·恒定（[`STROKE_DARK`] / [`NAV_FILL`] / [`SLIDING_BG`] / [`BTN_DANGER_HOVER`]） | 压在**用户图片的像素**上：双层框线、当前视口高亮、放映进度、危险红 | 不跟。它们的职责是"任意图片上都看得见"，翻成反色会在深色照片上失效 |
+//! 浮层·图片标记（[`stroke_dark`] / [`nav_fill`] / [`sliding_bg`] / [`badge_text`] …） | 压在**用户图片的像素**上：双层框线、当前视口高亮、放映进度、序号、危险红 | 跟（2026-12-12 起）。两套**默认同值**（出厂高对比、任意图片可见），但都是 ini 参数，用户可各自覆盖 |
 //!
 //! 判断一个新颜色归哪组，别问"它画在哪个文件里"，只问**它压在什么上**。
 //!
-//! ★ 带 alpha 的走 [`to_color4`]（RGBA 四元组），不透明的走 [`to_color`]（RGB 三元组）；
-//!   两者都是 `const fn`，`pub const NAV_FILL: Color = to_color4(OVERLAY_NAV_FILL);` 这种
-//!   写法不产生任何运行期开销（windui 的 `Color::rgba` 同为 `const fn`）。
+//! ★ 带 alpha 的走 [`to_color4`]（RGBA 四元组），不透明的走 [`to_color`]（RGB 三元组）。
 //!
-//! ★ 跟随主题那组**不能**是 `const`：主题是运行期切的（[`set_theme`]），所以它们是
-//!   **函数**（`tokens::pill_bg()`）。多一次分支与一次 relaxed 原子读，在绘制热点上
-//!   可以忽略——换来的是"设置页换主题，看图窗口当场变色"。
+//! ★ 浮层两组的访问**都是函数**（`tokens::pill_bg()` / `tokens::stroke_dark()`），不是
+//!   `const`：主题与 ini 覆盖都是运行期切的，多一次分支与一次读锁，在绘制热点上可忽略——
+//!   换来"换主题 / 改配色文件，看图窗口当场变色"。浅色组（设置页）才是真 `const`：
+//!   它恒定不跟主题，编译期定下、零开销。
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::RwLock;
 
 use windui::geometry::Color;
 
@@ -96,7 +96,15 @@ pub fn set_theme(t: Theme) -> bool {
         Theme::Dark => 0u8,
         Theme::Light => 1u8,
     };
-    CURRENT_THEME.swap(code, Ordering::Relaxed) != code
+    let changed = CURRENT_THEME.swap(code, Ordering::Relaxed) != code;
+    if changed {
+        // 换档 = 换了一张表，旧的文件去重记录失效：下一帧必须重新读文件填新档的表，
+        // 否则自定义配色只出现在旧档、新档停在内置默认。
+        if let Ok(mut last) = LAST_THEME_FILE.lock() {
+            *last = None;
+        }
+    }
+    changed
 }
 
 // ── 排版 ──────────────────────────────────────────────────────────────
@@ -219,6 +227,7 @@ pub const TEXT_ACCENT: [u8; 3] = [192, 57, 43];
 // 别在绘制点直接写字面值——`hygiene` 第 10 查 `literal_color` 会判红。
 
 /// 跟随主题的浮层色（一张表 = 一套完整配色），字段名即语义。
+#[derive(Clone, PartialEq)]
 struct Overlay {
     /// 空窗底 / 画布底（棋盘格关掉时铺满整个画面）。
     empty_bg: [u8; 3],
@@ -231,10 +240,10 @@ struct Overlay {
     tree_bg: [u8; 3],
     /// 文件树里**当前层**那一行的底（m309）。
     ///
-    /// ★ 不复用 [`Overlay::slot_cur`]：那是给缩略图格用的半透明叠加（6% 黑），
-    ///   压在**实心**的 `tree_bg` 上只差 14 级灰，真机上等于没标（用户原话
-    ///   「标出当前层倒是有必要」——那时候其实已经有标记，只是看不出来）。
-    ///   这里取不透明值：深浅两套都精确可控，不受底层色影响。
+    /// ★ 不复用 [`Overlay::slot_cur`]：那是给缩略图格用的**半透明叠加**（α≈15–17%，
+    ///   压图用的；m309 时它还只有 6% 黑），压在**实心**的 `tree_bg` 上观感受底层
+    ///   内容影响，真机上等于没标（用户原话「标出当前层倒是有必要」——那时候
+    ///   其实已经有标记，只是看不出来）。这里取不透明值：深浅两套都精确可控。
     tree_cur: [u8; 3],
     /// 棋盘格两格（透明背景）：必须一深一浅交替，任何图都能看出哪块是透明的。
     checker_a: [u8; 3],
@@ -275,17 +284,50 @@ struct Overlay {
     slot_bg: [u8; 4],
     /// 缩略图格悬停。
     slot_hover: [u8; 4],
-    /// 缩略图格（当前图）。
+    /// 缩略图格（当前图）。★ 必须比 [`Overlay::slot_hover`] 更重：当前格是持久状态，
+    ///   悬停是瞬时提示，层级反了就成了"划一下比停在那儿还显眼"（见 `slot_cur` 表值注释）。
     slot_cur: [u8; 4],
+    /// 浮层外投影 / 外发光（右键菜单这类压在画面上的浮层用它把面板"托起来"）。
+    ///
+    /// ★ 深浅两套方向相反，不是偷懒：
+    ///   - 浅色档用**黑**（22%）：浮层比背景亮，压一层暗影才有厚度；
+    ///   - 深色档必须用**白**（低 alpha）：黑投影压在近黑的画面上等于没画，菜单就"贴"
+    ///     在画面上了（用户 2026-12-12 实测：浅色有暗影、深色看不到任何边界）。
+    ///     换成低不透明度的浅色后，它是"外发光"而不是"影子"，同样把面板托起来。
+    shadow: [u8; 4],
     /// 浮层上的正文。
     text: [u8; 3],
     /// 浮层上的次要文字（时间 / 尺寸那类）。
     text_muted: [u8; 3],
     /// 浮层上的激活态（工具栏开关点亮、缩略图当前格描边同一个色）。
-    ///
     /// ★ 浅色主题下必须换成**深**绿：深色那档 `126,201,126` 压在 236α 的白胶囊上
     ///   几乎看不见（对比不足 1.6:1），"点亮"和"没点亮"就分不出来了。
     text_active: [u8; 3],
+
+    // ── 下面 7 项：压在用户图片像素上的标记 ────────────────────────────
+    // 曾经是 const（"恒定不跟主题"）。2026-12-12 用户口径："只要颜色方案都要允许改"。
+    // 两套表的**默认值相同**（出厂仍是高对比、任意图片可见），但都允许 ini 覆盖——
+    // 用户想给自己的主题换一套描边/序号/进度色，完全可以。
+    /// 双层描边的**外黑**（鸟瞰框 / 视口框：先黑后白）。
+    /// ★ 与 [`Overlay::stroke_light`] 成对：一黑一白才在任意底色都可见，改一个要改另一个。
+    stroke_dark: [u8; 3],
+    /// 双层描边的**内白**。
+    stroke_light: [u8; 3],
+    /// 鸟瞰框里"当前视口"那块高亮（叠在缩略图上）。
+    nav_fill: [u8; 4],
+    /// 放映进度色（右侧翻页箭头自左向右被推满）。压在箭头浮层底上，纯审美色。
+    /// ★ 用色相而非灰阶：悬停/按下是同一灰阶的亮度差，再叠窗口透明度就比不出来
+    ///   （2026-10-31 用户"本来就黑乎乎的，感觉不明显"）。选珊瑚红不选琥珀，
+    ///   也不同于危险红 `232,17,35`（那红的语义是"关闭/删除"，借用会把"在放"读成"出事"）。
+    sliding_bg: [u8; 4],
+    /// 危险（关闭）按钮悬停底色。压在标题栏上，纯审美色。
+    btn_danger_hover: [u8; 4],
+    /// 缩略图序号的字。★ 与 [`Overlay::badge_halo`] 成对：黑字 + 白描边互为退路
+    ///   （浅照片黑字就够，深照片靠白边勾出字形）；用户 2026-11-08 口径"描边文字、
+    ///   不是色块标签"，所以一黑一白都要能改、改就成对改。
+    badge_text: [u8; 3],
+    /// 缩略图序号的 1px 描边（同一个字画八遍再压正中一遍）。
+    badge_halo: [u8; 3],
 }
 
 /// 深色（默认）：2026-10-26 以来压在图片上的那一套，一个字节都没改。
@@ -318,10 +360,24 @@ const DARK_OVERLAY: Overlay = Overlay {
     panel_edge: [0, 0, 0, 0],
     slot_bg: [255, 255, 255, 12],
     slot_hover: [255, 255, 255, 34],
-    slot_cur: [255, 255, 255, 22],
+    // ★ m388：当前格必须比悬停**更重**（与文件树 tree_cur 同一口径："你在这儿"是持久
+    //   状态，比"鼠标划过"更该站住）。此前 α=22 压在 88% 的 panel_bg 上只比 hover(α34)
+    //   淡——靠绿描边补位也算能认，但底色层级是反的。提到与 btn_press 同档的 44。
+    slot_cur: [255, 255, 255, 44],
+    // 低不透明度的白：黑影子在这个底上完全看不见（深色主题里"没有边界"的来源）。
+    // 30/255 ≈ 12% 与面板本身 88% 的底差得开，又不至于把菜单糊成一团光。
+    shadow: [255, 255, 255, 30],
     text: [208, 208, 208],
     text_muted: [140, 140, 140],
     text_active: [126, 201, 126],
+    // 以下 7 项两套默认同值（出厂高对比；见 struct 字段注释）。
+    stroke_dark: [0, 0, 0],
+    stroke_light: [255, 255, 255],
+    nav_fill: [255, 255, 255, 30],
+    sliding_bg: [224, 86, 78, 215],
+    btn_danger_hover: [232, 17, 35, 220],
+    badge_text: [0, 0, 0],
+    badge_halo: [255, 255, 255],
 };
 
 /// 浅色：同一批浮层换白底深字。
@@ -361,18 +417,181 @@ const LIGHT_OVERLAY: Overlay = Overlay {
     panel_edge: [0, 0, 0, 20],
     slot_bg: [0, 0, 0, 10],
     slot_hover: [0, 0, 0, 28],
-    slot_cur: [0, 0, 0, 16],
+    // 深色档 α=44（见 DARK 表注释）；浅色档悬停 α=28，当前格提到 38 才比它更重。
+    slot_cur: [0, 0, 0, 38],
+    // 与 windui 菜单投影的内置默认同值（黑 22%）：浅色档本来就"看着对"，
+    // 纳入令牌只是为了让它可被主题文件覆盖、与其它浮层色同源。
+    shadow: [0, 0, 0, 56],
     text: [42, 48, 52],
     text_muted: [110, 118, 124],
     text_active: [40, 150, 80],
+    // 以下 7 项与深色档**默认同值**（描边/序号是互补色对，不随深浅翻；
+    // 但用户可在任一主题文件里覆盖，见 struct 字段注释）。
+    stroke_dark: [0, 0, 0],
+    stroke_light: [255, 255, 255],
+    nav_fill: [255, 255, 255, 30],
+    sliding_bg: [224, 86, 78, 215],
+    btn_danger_hover: [232, 17, 35, 220],
+    badge_text: [0, 0, 0],
+    badge_halo: [255, 255, 255],
 };
 
-/// 当前主题那张表（一次原子读 + 一次分支，绘制热点上可忽略）。
-fn overlay() -> &'static Overlay {
-    match theme() {
-        Theme::Dark => &DARK_OVERLAY,
-        Theme::Light => &LIGHT_OVERLAY,
+/// 运行期浮层表：默认 = 上面两张 const 表，主题文件加载后可覆盖任意字段。
+///
+/// 用 `RwLock` 而不是 `AtomicU8` 下标：色值来自外部文件、字段数 30 且可部分覆盖，
+/// 没有"两张固定表换指针"的廉价路径。读锁在绘制热点上是纳秒级、无写竞争时近乎免费；
+/// 写只在"切主题 / 改文件"时发生。中毒锁（持锁线程 panic）时取内侧值继续画——
+/// 配色不该因为一次别处的 panic 把整个界面弄崩。
+static DARK_TABLE: RwLock<Overlay> = RwLock::new(DARK_OVERLAY);
+static LIGHT_TABLE: RwLock<Overlay> = RwLock::new(LIGHT_OVERLAY);
+
+/// 浮层表版本号：每次 `apply_theme_colors` / `reset_theme_colors` 成功写入就 +1。
+/// 各窗像比对 `theme()` 一样比对它——主题名没变但文件内容改了时，靠它触发重绘。
+static THEME_REV: AtomicU64 = AtomicU64::new(0);
+
+/// 上次已应用的 (主题名, 文件全文)，用于主循环每帧调用时的内容去重。
+static LAST_THEME_FILE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// 读当前浮层表版本（绘制/主循环比对用）。
+pub fn theme_rev() -> u64 {
+    THEME_REV.load(Ordering::Relaxed)
+}
+
+/// 当前主题那张表的读 guard。访问函数即时取字段拷贝，引用不逃逸。
+fn overlay() -> std::sync::RwLockReadGuard<'static, Overlay> {
+    let table = match theme() {
+        Theme::Dark => &DARK_TABLE,
+        Theme::Light => &LIGHT_TABLE,
+    };
+    table.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 把主题文件解析出的色值覆盖进当前主题的运行期表。
+///
+/// `colors` 的键 = `Overlay` 字段名（`empty_bg` / `pill_bg` …）；缺省字段保持内置默认，
+/// 所以用户只写几项也能用。返回实际覆盖的字段数（>0 表示文件里认出了颜色）。
+/// 只有 `ui` 层能调用（core 解析器给的是 `[u8;4]`，这里转 `Color` 前的中间态）。
+pub fn apply_theme_colors(colors: &std::collections::HashMap<String, [u8; 4]>) -> usize {
+    let mut n = 0usize;
+    let table = match theme() {
+        Theme::Dark => &DARK_TABLE,
+        Theme::Light => &LIGHT_TABLE,
+    };
+    {
+        let mut g = table.write().unwrap_or_else(|e| e.into_inner());
+        macro_rules! apply3 {
+            ($f:ident) => {
+                if let Some(v) = colors.get(stringify!($f)) {
+                    let val = [v[0], v[1], v[2]];
+                    if g.$f != val {
+                        g.$f = val;
+                        n += 1;
+                    }
+                }
+            };
+        }
+        macro_rules! apply4 {
+            ($f:ident) => {
+                if let Some(v) = colors.get(stringify!($f)) {
+                    if g.$f != *v {
+                        g.$f = *v;
+                        n += 1;
+                    }
+                }
+            };
+        }
+        apply3!(empty_bg);
+        apply3!(tree_bg);
+        apply3!(tree_cur);
+        apply3!(checker_a);
+        apply3!(checker_b);
+        apply3!(hint_text);
+        apply3!(hint_invite);
+        apply3!(error_text);
+        apply3!(text);
+        apply3!(text_muted);
+        apply3!(text_active);
+        apply4!(pill_bg);
+        apply4!(pill_sep);
+        apply4!(btn_hover);
+        apply4!(btn_press);
+        apply4!(arrow_hover);
+        apply4!(arrow_press);
+        apply4!(panel_bg);
+        apply4!(panel_edge);
+        apply4!(slot_bg);
+        apply4!(slot_hover);
+        apply4!(slot_cur);
+        apply4!(shadow);
+        // 压在图片上的 7 项：默认两套同值，但两套表各自可覆盖（用户可只改一个主题）。
+        apply3!(stroke_dark);
+        apply3!(stroke_light);
+        apply4!(nav_fill);
+        apply4!(sliding_bg);
+        apply4!(btn_danger_hover);
+        apply3!(badge_text);
+        apply3!(badge_halo);
     }
+    if n > 0 {
+        THEME_REV.fetch_add(1, Ordering::Relaxed);
+    }
+    n
+}
+
+/// 把当前主题的浮层表复位成内置默认（切到一份缺文件的主题时用）。
+pub fn reset_theme_colors() {
+    let (table, default) = match theme() {
+        Theme::Dark => (&DARK_TABLE, &DARK_OVERLAY),
+        Theme::Light => (&LIGHT_TABLE, &LIGHT_OVERLAY),
+    };
+    let mut g = table.write().unwrap_or_else(|e| e.into_inner());
+    if *g != *default {
+        *g = default.clone();
+        drop(g);
+        THEME_REV.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 从 `<exe>/theme/<name>.ini` 加载配色并应用。
+///
+/// **深浅档完全由调用方 `set_theme` 决定**（现有下拉是唯一真值）；这里只覆盖色值。
+/// 主题文件里的 `base=` 是给"读文件的人"看的元信息，第一版不参与切换——
+/// 想让自定义主题是浅色，把 `rupix.ini` 的 `ui_theme` 也设成 `light` 即可。
+/// 文件不存在 / 解析失败 → 复位当前表到内置默认，界面始终有配色，不开天窗。
+///
+/// 返回 `(&'static str 描述, 色表是否真的变了)`。
+/// 主循环每帧调用，靠 `LAST_THEME_FILE` 做内容去重：同一份文件不反复解析/涨 rev，
+/// 改了存盘才在下一帧生效。
+pub fn apply_theme_file(name: &str) -> (&'static str, bool) {
+    let Some(dir) = crate::core::paths::theme_dir() else {
+        return ("无 exe 目录，用内置配色", false);
+    };
+    let path = dir.join(format!("{name}.ini"));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        let rev = theme_rev();
+        reset_theme_colors();
+        return ("主题文件缺失，用内置配色", theme_rev() != rev);
+    };
+    // 内容去重：记 (文件名, 全文)，只有变了才往下走——这也是"改文件下一帧生效"的判据。
+    let mut last = LAST_THEME_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() == Some(&(name.to_string(), text.clone())) {
+        return ("主题文件未变", false);
+    }
+    *last = Some((name.to_string(), text.clone()));
+    drop(last);
+    // 复位到当前深浅档的内置默认，再用文件覆盖：从干净默认出发，
+    // 避免"改了文件又改回去"时残留旧覆盖值。
+    reset_theme_colors();
+    let colors = crate::core::theme_file::parse(&text);
+    let n = apply_theme_colors(&colors);
+    (
+        if n > 0 {
+            "已加载主题文件"
+        } else {
+            "主题文件无有效色值"
+        },
+        n > 0,
+    )
 }
 
 // 访问函数：直接给 `Color`，省得每个绘制点在文件里再写一遍 `to_color(…)`。
@@ -454,6 +673,10 @@ pub fn slot_hover() -> Color {
 pub fn slot_cur() -> Color {
     to_color4(overlay().slot_cur)
 }
+/// 浮层外投影 / 外发光（右键菜单把面板托起来的那层）。深浅方向相反，见字段注释。
+pub fn shadow() -> Color {
+    to_color4(overlay().shadow)
+}
 /// 缩略图条滚动指示的轨道。
 /// 浮层正文。
 pub fn overlay_text() -> Color {
@@ -466,6 +689,37 @@ pub fn overlay_text_muted() -> Color {
 /// 浮层激活态。
 pub fn overlay_text_active() -> Color {
     to_color(overlay().text_active)
+}
+
+// ── 压在图片上的 7 项：2026-12-12 起随主题表、可被 ini 覆盖 ────────────
+// 曾经是 const。两套默认同值（出厂高对比），但用户可在配色文件里改。
+/// 双层描边外层（黑）。与 `stroke_light` 成对。
+pub fn stroke_dark() -> Color {
+    to_color(overlay().stroke_dark)
+}
+/// 双层描边内层（白）。与 `stroke_dark` 成对。
+pub fn stroke_light() -> Color {
+    to_color(overlay().stroke_light)
+}
+/// 鸟瞰框里"当前视口"高亮。
+pub fn nav_fill() -> Color {
+    to_color4(overlay().nav_fill)
+}
+/// 放映进度色。
+pub fn sliding_bg() -> Color {
+    to_color4(overlay().sliding_bg)
+}
+/// 危险（关闭）按钮悬停底色。
+pub fn btn_danger_hover() -> Color {
+    to_color4(overlay().btn_danger_hover)
+}
+/// 缩略图序号的字。与 `badge_halo` 成对。
+pub fn badge_text() -> Color {
+    to_color(overlay().badge_text)
+}
+/// 缩略图序号的白描边。与 `badge_text` 成对。
+pub fn badge_halo() -> Color {
+    to_color(overlay().badge_halo)
 }
 
 /// 信息面板的一套配色。两套在构建期各取一次，面板树建两份、按主题显隐。
@@ -518,56 +772,6 @@ impl PanelColors {
     }
 }
 
-// ── 浮层：恒定不跟主题的那一组 ───────────────────────────────────────
-//
-// 全部压在**用户图片的像素**上。它们的职责是"在任意图片上都看得见"，
-// 所以两套主题共用同一份值——跟着翻会让浅色主题在深色照片上失效。
-
-/// 双层高对比描边的**外黑**（鸟瞰框 / 视口框：先黑后白，黑图上白线可见）。
-const OVERLAY_STROKE_DARK: [u8; 3] = [0, 0, 0];
-/// 双层高对比描边的**内白**（白图上黑线可见——单色框在极端底色下会隐身）。
-const OVERLAY_STROKE_LIGHT: [u8; 3] = [255, 255, 255];
-/// 鸟瞰框里"当前视口"那块高亮（叠在缩略图上，缩略图内容任意）。
-const OVERLAY_NAV_FILL: [u8; 4] = [255, 255, 255, 30];
-/// **幻灯片放映的进度**色：右侧那颗翻页箭头的底色**自左向右**被这一档推满，推满即翻页。
-///
-/// ★ 用**色相**而不是灰阶：悬停 / 按下本来就是同一条灰阶上的亮度差，在深底上再叠
-///   一档窗口整体不透明度，那点差根本比不出来（用户 2026-10-31 原话"本来就黑乎乎的，
-///   感觉不明显"）。色相不吃明度，所以它在两套主题下都成立，不跟着翻。
-/// ★ 选珊瑚红而不是琥珀（同日再判："黄色其实不适合我们当前的 UI 色系"）。
-///   也**不是** [`BTN_DANGER_HOVER`] 那枚危险红（`232,17,35` 太饱和，语义是
-///   "关闭/删除"）——持续几分钟的运行状态借用它会把"在放"读成"出事了"。
-const OVERLAY_SLIDING_BG: [u8; 4] = [224, 86, 78, 215];
-/// 关闭按钮悬停：红底（唯一一枚"危险"底，与浅色系 `TEXT_ACCENT` 是两套语义）。
-/// 两套主题共用——危险色不该因为换了主题就换个红法。
-const OVERLAY_BTN_DANGER_HOVER: [u8; 4] = [232, 17, 35, 220];
-/// 缩略图**序号**的字：纯黑。
-///
-/// 压在缩略图的像素上（内容任意），所以归"恒定"这一组。用户 2026-11-08 两次口径合起来
-/// 才完整：「里面是黑色，外面要包裹 1px 的白色」「不是一整个矩形区域都是其它颜色背景」
-/// —— 所以要的是**描边文字**，不是色块标签。
-const OVERLAY_BADGE_TEXT: [u8; 3] = [0, 0, 0];
-/// 序号文字四周那 1px **白描边**（同一个字画八遍再压一遍黑字）。
-///
-/// 一黑一白互为退路：浅色照片上黑字自己就够，深色照片上黑字会融进背景、靠这圈白边
-/// 勾出字形轮廓。没有底色块，缩略图不会被遮掉一块。
-const OVERLAY_BADGE_HALO: [u8; 3] = [255, 255, 255];
-
-/// 双层框线的外层（黑）。绘制顺序恒为「先 `STROKE_DARK` 后 `STROKE_LIGHT`」。
-pub const STROKE_DARK: Color = to_color(OVERLAY_STROKE_DARK);
-/// 双层框线的内层（白）。
-pub const STROKE_LIGHT: Color = to_color(OVERLAY_STROKE_LIGHT);
-/// 鸟瞰框里的当前视口高亮。
-pub const NAV_FILL: Color = to_color4(OVERLAY_NAV_FILL);
-/// 放映进度色。
-pub const SLIDING_BG: Color = to_color4(OVERLAY_SLIDING_BG);
-/// 危险（关闭）按钮悬停底色。
-pub const BTN_DANGER_HOVER: Color = to_color4(OVERLAY_BTN_DANGER_HOVER);
-/// 缩略图序号的字（黑）。
-pub const BADGE_TEXT: Color = to_color(OVERLAY_BADGE_TEXT);
-/// 缩略图序号的白描边。
-pub const BADGE_HALO: Color = to_color(OVERLAY_BADGE_HALO);
-
 // ── 转换 ──────────────────────────────────────────────────────────────
 
 /// RGB → 不透明 `Color`（`const fn`：可直接用在 `const` 上，无运行期开销）。
@@ -583,6 +787,93 @@ pub const fn to_color4(rgba: [u8; 4]) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ 随包 ini 与内置表必须**逐字段相等**——方案内配色统一的机器门禁。
+    ///
+    /// 这次真的漂过：light 的 `checker_b` / `text_muted` 在 ini 与内置表差了 1~6 级。
+    /// 运行时 ini 覆盖内置表（用户看到 ini 值），而 CIELAB 那几条测试测的是内置表——
+    /// 两侧分家时门禁全绿、显示却不是被验证过的那套。这里把两份随包文件解析后与两张
+    /// 内置表逐字段对账，任一侧改了忘改另一侧就红灯。
+    ///
+    /// ★ 维护约束：以下是**手写**字段清单，新增/改名 Overlay 字段时须四处同步——
+    ///   struct 定义、`apply_theme_colors` 的 `apply3!`/`apply4!`、本测试的 `all_fields!`、
+    ///   `core/theme_file.rs` 的 `PARAMS`（随包 ini 完整性）。漏一处就回到"门禁看不见新字段"。
+    #[test]
+    fn shipped_ini_matches_builtin_tables() {
+        macro_rules! rgb {
+            ($colors:expr, $table:expr, $name:expr, $f:ident) => {{
+                let v = $colors
+                    .get(stringify!($f))
+                    .unwrap_or_else(|| panic!("{}: ini 缺 {}", $name, stringify!($f)));
+                assert_eq!(
+                    [v[0], v[1], v[2]],
+                    $table.$f,
+                    "{}: {} 与内置表不一致",
+                    $name,
+                    stringify!($f)
+                );
+                assert_eq!(
+                    v[3],
+                    255,
+                    "{}: {} 是 3 通道字段，不该带 alpha",
+                    $name,
+                    stringify!($f)
+                );
+            }};
+        }
+        macro_rules! rgba {
+            ($colors:expr, $table:expr, $name:expr, $f:ident) => {{
+                let v = $colors
+                    .get(stringify!($f))
+                    .unwrap_or_else(|| panic!("{}: ini 缺 {}", $name, stringify!($f)));
+                assert_eq!(
+                    *v,
+                    $table.$f,
+                    "{}: {} 与内置表不一致",
+                    $name,
+                    stringify!($f)
+                );
+            }};
+        }
+        macro_rules! all_fields {
+            ($colors:expr, $table:expr, $name:expr) => {{
+                rgb!($colors, $table, $name, empty_bg);
+                rgb!($colors, $table, $name, tree_bg);
+                rgb!($colors, $table, $name, tree_cur);
+                rgb!($colors, $table, $name, checker_a);
+                rgb!($colors, $table, $name, checker_b);
+                rgb!($colors, $table, $name, hint_text);
+                rgb!($colors, $table, $name, hint_invite);
+                rgb!($colors, $table, $name, error_text);
+                rgba!($colors, $table, $name, pill_bg);
+                rgba!($colors, $table, $name, pill_sep);
+                rgba!($colors, $table, $name, btn_hover);
+                rgba!($colors, $table, $name, btn_press);
+                rgba!($colors, $table, $name, arrow_hover);
+                rgba!($colors, $table, $name, arrow_press);
+                rgba!($colors, $table, $name, panel_bg);
+                rgba!($colors, $table, $name, panel_edge);
+                rgba!($colors, $table, $name, slot_bg);
+                rgba!($colors, $table, $name, slot_hover);
+                rgba!($colors, $table, $name, slot_cur);
+                rgba!($colors, $table, $name, shadow);
+                rgb!($colors, $table, $name, text);
+                rgb!($colors, $table, $name, text_muted);
+                rgb!($colors, $table, $name, text_active);
+                rgb!($colors, $table, $name, stroke_dark);
+                rgb!($colors, $table, $name, stroke_light);
+                rgba!($colors, $table, $name, nav_fill);
+                rgba!($colors, $table, $name, sliding_bg);
+                rgba!($colors, $table, $name, btn_danger_hover);
+                rgb!($colors, $table, $name, badge_text);
+                rgb!($colors, $table, $name, badge_halo);
+            }};
+        }
+        let dark = crate::core::theme_file::parse(include_str!("../../theme/dark.ini"));
+        all_fields!(&dark, DARK_OVERLAY, "dark");
+        let light = crate::core::theme_file::parse(include_str!("../../theme/light.ini"));
+        all_fields!(&light, LIGHT_OVERLAY, "light");
+    }
 
     /// 切换是幂等的、且"没变"要如实报 false——runtime 靠这个返回值决定要不要重绘，
     /// 恒报 true 会让静止画面每帧重画一次（省电设计的老规矩）。

@@ -37,7 +37,8 @@
 //! | `decoders_preferred`| 各扩展名的首选解码器 `扩展名=解码器id`（分号分隔）| 空  |
 //! | `raw_last`        | 裸数据参数窗的上次使用值 `宽x高:布局`       | 空   |
 //! | `download_source` | 联网来源（解码器清单 / 插件清单 / 将来的本体更新共用） | `gitee` |
-//! | `ui_theme`       | 看图窗口配色：`dark` / `light`（不碰设置页） | `dark` |
+//! | `ui_theme`       | 看图窗口深浅档：`dark` / `light`（不碰设置页） | `dark` |
+//! | `theme.name`     | 看图窗口配色文件名（`<exe>/theme/<name>.ini`）；手改 ini 选自定义方案 | `dark` |
 //! | `decoder_index_gitee` / `decoder_index_github` | 解码器清单地址（可改：镜像/自建） | 内置默认 |
 //! | `update_index_gitee` / `update_index_github` | 本体更新清单地址（可改） | 内置默认 |
 //! | `plugin_index_gitee` / `plugin_index_github`   | 插件清单地址（可改：镜像/自建）   | 内置默认 |
@@ -764,11 +765,6 @@ pub struct Config {
     /// 只要有条目就常驻，等于给每个普通目录强加一条侧栏。改为按需开：默认关，
     /// 右键「界面 ▸ 文件列表」勾选才出现，勾选态落盘。
     pub file_list: bool,
-    /// 缩略图条贴**左边**（m253；默认关 = 贴底）。
-    ///
-    /// 宽屏上竖排比横排划算：横排扣掉一整条高、竖排只扣 112 宽，画面高度全留
-    /// 给图。两个方向共用同一套格子与命中（`ui::filmstrip::Side`）。
-    pub filmstrip_left: bool,
     /// 标题栏锁定（m53 起落盘；默认关）。锁住后整窗交互封锁，只留锁钮解锁。
     pub locked: bool,
     /// 长图自动按宽适应、竖向可拖（菠萝 `autoLongImageMode`）。
@@ -918,6 +914,13 @@ pub struct Config {
     /// ★ 即时生效：`runtime` 每帧把它差分推给 [`crate::ui::tokens::set_theme`]，
     ///   变化即重绘——在设置页换个下拉，背后的看图窗口当场换色。
     pub ui_theme: UiTheme,
+    /// 看图窗口配色主题文件名（ini 键 `theme.name`，对应 `<exe>/theme/<name>.ini`）。
+    ///
+    /// ★ 与 `ui_theme` 分工：`ui_theme` 只管深浅档（兼容老配置与现有下拉），
+    ///   `theme.name` 管**用哪份文件覆盖色值**——用户复制一份 ini 改名就多一个方案。
+    ///   缺省 `dark` / `light`（与深浅档同名），此时用内置默认色；填自定义名则读那份文件。
+    ///   **只给手改 ini / 将来的主题菜单用**，设置页界面不改（ zij 小而美）。
+    pub theme_name: String,
     /// 解码器清单的 **Gitee / GitHub 地址**（`decoders.json` 的 raw 链接）。
     ///
     /// ★ 2026-10-28 用户口径：**联网更新的网址要记在配置文件里、允许用户改**——
@@ -1041,7 +1044,6 @@ impl Default for Config {
             checker: false,
             filmstrip: false,
             file_list: false,
-            filmstrip_left: false,
             locked: false,
             long_image_fit: false,
             wheel: WheelAction::Zoom,
@@ -1071,6 +1073,7 @@ impl Default for Config {
             raw_last: None,
             download_source: SourceId::Gitee,
             ui_theme: UiTheme::Dark,
+            theme_name: "dark".to_string(),
             decoder_index_gitee: SourceId::Gitee.index_url().to_string(),
             decoder_index_github: SourceId::Github.index_url().to_string(),
             plugin_index_gitee: SourceId::Gitee.plugin_index_url().to_string(),
@@ -1250,7 +1253,6 @@ impl Config {
                 "checker" => set_bool(&mut cfg.checker, v, "checker"),
                 "filmstrip" => set_bool(&mut cfg.filmstrip, v, "filmstrip"),
                 "file_list" => set_bool(&mut cfg.file_list, v, "file_list"),
-                "filmstrip_left" => set_bool(&mut cfg.filmstrip_left, v, "filmstrip_left"),
                 "locked" => set_bool(&mut cfg.locked, v, "locked"),
                 "long_image_fit" => set_bool(&mut cfg.long_image_fit, v, "long_image_fit"),
                 "wheel_behavior" => cfg.wheel = WheelAction::from_index(v.parse().unwrap_or(0)),
@@ -1459,6 +1461,18 @@ impl Config {
                 // 联网来源：gitee / github（未知值回落 gitee，见 `SourceId::from_id`）。
                 "download_source" => cfg.download_source = SourceId::from_id(v),
                 "ui_theme" => cfg.ui_theme = UiTheme::from_id(v),
+                "theme.name" => {
+                    // 只认安全文件名字符，挡住路径穿越；空值回落 dark。
+                    let t = v.trim();
+                    cfg.theme_name = if !t.is_empty()
+                        && t.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+                        }) {
+                        t.to_string()
+                    } else {
+                        "dark".to_string()
+                    };
+                }
                 // 清单地址（2026-10-28 落进 ini，用户可改）：空值回落内置默认。
                 "decoder_index_gitee" => {
                     cfg.decoder_index_gitee = url_or(v, SourceId::Gitee.index_url())
@@ -1548,10 +1562,10 @@ impl Config {
         let prefetch_depth = self.prefetch_depth.clamp(1, PREFETCH_DEPTH_MAX);
         let body = format!(
             "stay_on_top={}\ndouble_click={}\nslide_interval={}\nanim_speed={}\nanim_autoplay={}\nminimal_mode={}\n\
-             checker={}\nfilmstrip={}\nfile_list={}\nfilmstrip_left={}\nlocked={}\n\
+             checker={}\nfilmstrip={}\nfile_list={}\nlocked={}\n\
              long_image_fit={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
-             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
+             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ntheme.name={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
             self.stay_on_top as i32,
             self.dbl_click.index(),
             self.slide_interval,
@@ -1561,7 +1575,6 @@ impl Config {
             self.checker as i32,
             self.filmstrip as i32,
             self.file_list as i32,
-            self.filmstrip_left as i32,
             self.locked as i32,
             self.long_image_fit as i32,
             self.wheel.index(),
@@ -1591,6 +1604,7 @@ impl Config {
             raw_last,
             self.download_source.id(),
             self.ui_theme.id(),
+            self.theme_name,
             self.decoder_index_gitee,
             self.decoder_index_github,
             self.plugin_index_gitee,
@@ -1782,9 +1796,6 @@ filmstrip=0
 # 右键「界面 ▸ 文件列表」勾选切换；Alt+K 进入筛选（↑↓ 选、Enter 打开、Esc 退出）
 file_list=0
 
-# 缩略图条贴左边（1 左 / 0 底；宽屏竖排比横排省画面）
-filmstrip_left=0
-
 # 标题栏锁定（1 开 / 0 关；锁住后整窗交互封锁，只留锁钮解锁）
 locked=0
 
@@ -1924,6 +1935,11 @@ download_source=gitee
 # 在「选项」页换下拉当场生效，不必重启。
 ui_theme=dark
 
+# 配色主题文件名：对应 theme/名字.ini（放在 exe 旁 theme 目录）。
+# 想加配色方案：复制 theme/dark.ini 改名（如 mytheme.ini），这里写 mytheme 即可。
+# 只手改 ini，界面不出现；缺省 dark。改完下一帧生效，不必重启。
+theme.name=dark
+
 # 解码器清单地址：点「刷新」时按 `download_source` 选其中一条去拉 decoders.json。
 # 可改成镜像 / 自建转发；留空 = 内置默认（下面就是内置默认值）
 decoder_index_gitee={decoder_gitee}
@@ -1984,7 +2000,6 @@ pub const ALL_KEYS: [&str; 58] = [
     "checker",
     "filmstrip",
     "file_list",
-    "filmstrip_left",
     "locked",
     "long_image_fit",
     "wheel_behavior",
@@ -2014,6 +2029,7 @@ pub const ALL_KEYS: [&str; 58] = [
     "raw_last",
     "download_source",
     "ui_theme",
+    "theme.name",
     "decoder_index_gitee",
     "decoder_index_github",
     "plugin_index_gitee",
@@ -2306,7 +2322,6 @@ mod tests {
             minimal_mode: true,
             checker: true,
             filmstrip: true,
-            filmstrip_left: true,
             locked: true,
             long_image_fit: true,
             wheel: WheelAction::Navigate,
@@ -2346,7 +2361,6 @@ mod tests {
         assert!(back.minimal_mode, "minimal_mode 没存住");
         assert!(back.checker, "checker 没存住");
         assert!(back.filmstrip, "filmstrip 没存住");
-        assert!(back.filmstrip_left, "filmstrip_left 没存住");
         assert!(back.locked, "locked 没存住");
         assert!(back.long_image_fit);
         assert_eq!(back.wheel, WheelAction::Navigate);

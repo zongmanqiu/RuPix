@@ -291,6 +291,9 @@ pub(super) struct MenuLevel {
     pub(super) scroll: i32,
     /// 高精度滚轮 / 触控板的亚格零头（见 `WheelCarry`）。
     pub(super) wheel: crate::event::WheelCarry,
+    /// 指针是否停在本级的滚动滑块上（★ RuPix 补丁 032）：
+    /// 绘制据此把滑块换成 active 色，给出"可拖"的悬停反馈。
+    pub(super) scrollbar_hover: bool,
 }
 
 impl MenuLevel {
@@ -308,6 +311,21 @@ impl MenuLevel {
     /// 最大可滚动量（content_h 超出面板高时才有效）。
     fn max_scroll(&self) -> i32 {
         (self.content_h - self.rect.h).max(0)
+    }
+
+    /// 把面板高度钳到最多 `rows` 行（★ RuPix 补丁 032）。
+    ///
+    /// 子菜单展开后由父项的 `MenuItem::max_rows` 调用；只改**高度**、不动 y 与 rect.x
+    /// （子菜单贴父级顶边向下展开，收窄高度不影响锚点）。`MENU_VPAD` 上下各留一次，
+    /// 与 `build_level` 的 `content_h = body + 2*MENU_VPAD` 同一口径。滚动偏移随后按新
+    /// 高度重新夹取（几何 `scrollbar_geom` / `item_clip` 都读 rect.h，自动跟上）。
+    fn clamp_max_rows(&mut self, rows: usize) {
+        let cap = (rows as i32) * MENU_ITEM_H + 2 * MENU_VPAD;
+        if self.rect.h > cap {
+            self.rect.h = cap.max(MENU_ITEM_H);
+            let max_sc = self.max_scroll();
+            self.scroll = self.scroll.clamp(0, max_sc);
+        }
     }
     /// 条目的**可视带**：面板矩形上下各内缩 `MENU_VPAD`，使条目在触达圆角边框前
     /// 自然裁切。绘制的 `clip_rect` 与所有条目命中判据都取自这里——两边各写一份
@@ -708,6 +726,7 @@ impl UiHost {
             content_h,
             scroll: initial_scroll,
             wheel: Default::default(),
+            scrollbar_hover: false,
         }
     }
 
@@ -1213,6 +1232,26 @@ impl UiHost {
                     }
                     return true;
                 }
+                // ★ RuPix 补丁 032：滑块悬停反馈。逐级判定指针是否落在任一级的滚动
+                // 滑块轨道内；状态变化即请求重绘，绘制时据此换 active 色。先清后设，
+                // 保证从一个滑块移到菜单项、或移到别的滑块时旧高亮不会残留。
+                let mut bar_changed = false;
+                if let Some(m) = self.menu.active.as_mut() {
+                    // 从最深一级往前找指针所在面板（子菜单盖在父级上，命中优先给最深的）。
+                    for level in m.levels.iter_mut().rev() {
+                        let on = level
+                            .scrollbar_geom()
+                            .map(|(track, _, _)| track.contains(ev.pos))
+                            .unwrap_or(false);
+                        if level.scrollbar_hover != on {
+                            level.scrollbar_hover = on;
+                            bar_changed = true;
+                        }
+                        if on {
+                            break; // 落在这一级的滑块上就不再给父级
+                        }
+                    }
+                }
                 // 菜单栏联动：滑到相邻标题上即切到那个菜单（无需再点）。
                 if let Some(link) = self.menu.active.as_ref().and_then(|m| m.bar.clone()) {
                     if let Some(j) = link.slot_at(ev.pos) {
@@ -1222,7 +1261,8 @@ impl UiHost {
                         return true;
                     }
                 }
-                self.menu_hover_update(ev.pos)
+                let hover_changed = self.menu_hover_update(ev.pos);
+                bar_changed || hover_changed
             }
             PointerKind::Down => {
                 self.menu.held_open = None;
@@ -1454,6 +1494,9 @@ impl UiHost {
             return false;
         }
         let items = it.submenu.clone();
+        // ★ RuPix 补丁 032：先拷出 max_rows 再放掉对 active 的借用——下面要改
+        // self.menu.active（truncate）且调 &mut self 的 build_level，不能与 it 的借用重叠。
+        let max_rows = it.max_rows;
         let (top, _) = lvl.item_rows()[i];
         let (ax, ay, parent_left) = (lvl.rect.right(), top - MENU_VPAD, lvl.rect.x);
         let tall = m.bar.is_some();
@@ -1461,6 +1504,10 @@ impl UiHost {
             m.levels.truncate(k + 1);
         }
         let mut child = self.build_level(items, ax - 2, ay, 0, Some(parent_left + 2), None, tall);
+        // ★ RuPix 补丁 032：父项声明了 max_rows 就把展开的这一级钳到对应行数。
+        if let Some(rows) = max_rows {
+            child.clamp_max_rows(rows);
+        }
         child.spawn = Some(i);
         self.menu.active.as_mut().unwrap().levels.push(child);
         true
@@ -1941,14 +1988,19 @@ impl MenuHost {
             }
             canvas.restore();
             // 内容超高时绘制右侧滚动指示条（几何与命中同源，见 scrollbar_geom）。
+            // ★ RuPix 补丁 032：悬停滑块（或正在拖它）时换成强调色并加宽一档，给出
+            // "抓得住"的反馈——旧版恒用 border 灰，指针放上去毫无反应。
             if let Some((_, thumb_y, thumb_h)) = level.scrollbar_geom() {
+                let active = level.scrollbar_hover;
+                let bar = if active { pal.accent_text() } else { mt.border(pal) };
+                let bw = if active { 7.0 } else { 5.0 };
                 canvas.fill_round_rect(
-                    (r.right() - 8) as f32,
+                    (r.right() - 8 - (bw as i32 - 5) / 2) as f32,
                     thumb_y,
-                    5.0,
+                    bw,
                     thumb_h,
-                    2.5,
-                    &Paint::fill(mt.border(pal)),
+                    bw / 2.0,
+                    &Paint::fill(bar),
                 );
             }
         }
@@ -2110,6 +2162,7 @@ mod tests {
             content_h: 10 * MENU_ITEM_H + 2 * MENU_VPAD,
             scroll: 0,
             wheel: Default::default(),
+            scrollbar_hover: false,
         };
         let (track, _, _) = level.scrollbar_geom().expect("内容超高应有滚动条");
         let r = level.rect;
@@ -2157,6 +2210,7 @@ mod tests {
             // 滚半行：行边界落在边带内部，两条边带底下都确实压着行。
             scroll: MENU_ITEM_H / 2,
             wheel: Default::default(),
+            scrollbar_hover: false,
         };
         let (r, x) = (level.rect, level.rect.x + 20);
         let rows = level.item_rows();
@@ -2772,6 +2826,7 @@ mod tests {
             content_h: 0,
             scroll: 0,
             wheel: Default::default(),
+            scrollbar_hover: false,
         };
         let mut sub = build()[1].submenu.clone();
         normalize_separators(&mut sub);
@@ -4133,5 +4188,54 @@ mod tests {
             bare + MENU_CHECK_W + MENU_GAP,
             "保留的勾选列要算进宽度"
         );
+    }
+
+    // ★ RuPix 补丁 032 —— 菜单单级限高（「最近 ▸」7 行）。
+
+    /// max_rows setter 只影响本项、且只作用于它的子菜单声明。
+    #[test]
+    fn max_rows_setter_only_touches_the_item() {
+        let plain = MenuItem::submenu("最近", vec![MenuItem::run("a", |_| {}, false)]);
+        assert!(plain.max_rows.is_none());
+        let capped = plain.clone().max_rows(7);
+        assert_eq!(capped.max_rows, Some(7));
+        assert!(plain.max_rows.is_none(), "链式 setter 不改原值");
+        assert_eq!(capped.label, plain.label, "只加限高，不动其它字段");
+    }
+
+    /// 钳高能收面板高度到 rows 行、并把 scroll 夹回新范围；放得下时不动。
+    #[test]
+    fn clamp_max_rows_caps_height_and_scroll() {
+        let mk = |h: i32, ch: i32, scroll: i32| MenuLevel {
+            items: vec![],
+            rect: Rect::new(0, 0, 100, h),
+            hover: None,
+            has_icons: false,
+            has_checks: false,
+            spawn: None,
+            min_width: 0,
+            anchor: HAnchor::Left(0),
+            content_h: ch,
+            scroll,
+            wheel: Default::default(),
+            scrollbar_hover: false,
+        };
+
+        // 内容远超一屏：收到 7 行，scroll 夹进 [0, content_h - 7 行]。
+        let mut tall = mk(320, 3000, 2500);
+        tall.clamp_max_rows(7);
+        let cap = 7 * MENU_ITEM_H + 2 * MENU_VPAD;
+        assert_eq!(tall.rect.h, cap, "钳到 7 行");
+        // clamp(0, max_sc) 只向下夹：scroll 没超新上限就保持原值。
+        assert_eq!(tall.scroll, 2500, "未超新上限时 scroll 不动");
+        let mut over = mk(320, 3000, 2999);
+        over.clamp_max_rows(7);
+        assert_eq!(over.scroll, 3000 - cap, "超出新上限时夹到上限");
+
+        // 本就放得下：高度与 scroll 都不动。
+        let mut short = mk(200, 200, 0);
+        short.clamp_max_rows(7);
+        assert_eq!(short.rect.h, 200);
+        assert_eq!(short.scroll, 0);
     }
 }

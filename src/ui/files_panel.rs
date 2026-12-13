@@ -89,6 +89,29 @@ pub fn panel_px(avail_w: i32, share: f32) -> i32 {
     tree::width_for(avail_w.max(1) as f32, share) as i32
 }
 
+/// 画布 / 右栏两栏的权重（像素当权重，供 `Element::weight_when`）。
+///
+/// ★ m382 回归修复：`content_w` 是 runtime 传来的**整行宽扣掉左栏之后**的可用宽
+/// （见 `runtime::window_tick` 与 `InfoPanel::tick`）。画布与右栏两栏的权重之和
+/// 必须**正好等于 `content_w`**，这样「左栏权重(`left_px`) + 画布 + 右栏」= 整行宽，
+/// windui 按权重瓜分时不会放大，左栏右缘才紧贴分隔条。
+///
+/// 旧实现在这里又减了一次 `left_px`（`rest = content_w - left_px`），使三栏权重和
+/// 变成 `content_w`、比整行宽少了一个左栏宽，windui 于是在栏目之间按比例吐出空白——
+/// 真机症状是文件列表右缘到分隔蓝线之间露出的那几像素。
+pub fn pane_weights(content_w: i32, ratio: f32, right_visible: bool) -> (f32, f32) {
+    let base = content_w.max(1) as f32;
+    if right_visible {
+        (base * ratio, base * (1.0 - ratio))
+    } else {
+        // 右栏收起时它不参与布局（visible_when=false 的子类不进权重池）。画布必须
+        // 吃满整个 content_w；若仍只拿 base*ratio，权重池就少了右栏那份 (1-ratio)，
+        // windui 按比例把剩下的栏目放大 —— 左栏被撑宽、画布左缘右移，两者之间露出
+        // 一条随窗口变宽的空白（真机 m382 回归）。
+        (base, 0.0)
+    }
+}
+
 /// 左栏 widget：绘制转发给 `ui::tree`（文件列表 / 包层树），指针与键盘都在这里。
 ///
 /// 它不持有自己的状态——所有可变量都在共享的 [`FilePanelState`] 里（键盘仍由画布
@@ -582,6 +605,41 @@ impl FilePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ m382 回归：三栏权重和必须 = 整行宽，windui 才不放大、左栏右缘才贴分隔条。
+    ///
+    /// `content_w` 是整行宽扣掉左栏后的可用宽；左栏权重 = `left_px`；
+    /// 右栏可见时：画布 + 右栏权重 = `content_w`；三栏相加 = 整行宽。
+    #[test]
+    fn pane_weights_sum_to_content_w_no_double_deduct() {
+        let total_w = 231i32;
+        let left_px = panel_px(total_w - 60, 0.26);
+        let content_w = total_w - left_px; // runtime 传入的基准
+        let (canvas, right) = pane_weights(content_w, 0.72, true);
+
+        // 画布 + 右栏 = content_w（旧实现这里误减 left_px，会少一个左栏宽）。
+        assert!(
+            (canvas + right - content_w as f32).abs() < 0.01,
+            "画布+右栏权重必须等于 content_w"
+        );
+        // 三栏权重和 = 整行宽 —— windui 按权重瓜分时不放大的充要条件。
+        assert!(
+            (left_px as f32 + canvas + right - total_w as f32).abs() < 0.01,
+            "三栏权重和必须等于整行宽，否则栏目间露缝"
+        );
+    }
+
+    /// ★ m382 回归：右栏收起后它不进权重池，画布若仍只拿 ratio 那份，
+    ///   剩下的 (1-ratio) 没人分 → windui 把左栏和画布按比例放大 → 栏目间露缝。
+    ///   修法：右栏隐藏时画布吃满 content_w。
+    #[test]
+    fn pane_weights_canvas_takes_all_when_right_hidden() {
+        let content_w = 580i32;
+        let (canvas, right) = pane_weights(content_w, 0.72, false);
+        assert_eq!(right, 0.0, "右栏隐藏时权重为 0");
+        assert_eq!(canvas, content_w as f32, "右栏隐藏时画布吃满 content_w");
+        // 左栏权重(left_px) + 画布(content_w) = 整行宽，权重池不缺 → 不放大。
+    }
 
     /// 左栏像素与 `tree::width_for` 同一真源：比例 × 可用宽，夹在两个绝对限界之间。
     #[test]

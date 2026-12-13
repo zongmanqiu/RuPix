@@ -78,15 +78,9 @@ fn appearance_body(h: &Handles) -> Element {
         .child(check_row("极简模式", h.minimal_mode))
         // ini 键：checker（即时生效：runtime 每帧把配置推给当前窗口，m53-L）
         .child(check_row("棋盘格背景", h.checker))
-        // ini 键：filmstrip + filmstrip_left（m262 合成三选一：关闭 / 下方 / 左侧）。
-        // 选位置必然开条 ⇒「勾了左侧却没开条」这个死状态从入口上就产生不了；
-        // 两个 bool 仍由 Handles::sync 折写，配置正本没动。关条时选的边留着，
-        // 快捷键 T 再开会回到那边。标签与档位与右键共用 FILMSTRIP_POS。
-        .child(choice_row(
-            "缩略图条",
-            FILMSTRIP_POS.iter().map(|s| (*s).to_string()).collect(),
-            h.filmstrip_pos,
-        ))
+        // ini 键：filmstrip。位置固定贴底，只剩开/关两态 ⇒ 与右键同一颗勾选，
+        // 不再用三选一下拉（多一层选择却只换来一个固定值）。快捷键 T 切同一位。
+        .child(check_row("缩略图条", h.filmstrip))
         // ini 键：ui_theme（0 深色 / 1 浅色）。**只影响看图窗口**——浮层胶囊、
         // 缩略图条、棋盘格、空窗底与中央提示文字；设置页、对话框
         // 永远是浅底深字那一套（2026-11-02 用户口径）。标签 m223 起只写「主题色」，

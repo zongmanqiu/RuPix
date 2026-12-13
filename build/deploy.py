@@ -61,6 +61,9 @@ OUT_EXE = OUT_DIR / "rupix.exe"
 DECODER_DIR = OUT_DIR / "decoders"
 # 宿主进「解码器」页只读这一份（`core::paths::docs_dir`），刷新时才联网覆盖。
 DOCS_DIR = OUT_DIR / "docs"
+# 开放主题包：main/theme/*.ini + README → .build/theme/。用户可往这里丢自己的 ini。
+THEME_SRC = MAIN / "theme"
+THEME_DST = OUT_DIR / "theme"
 CATALOG_DST = DOCS_DIR / "decoders.json"
 CATALOG_SRC = ROOT / "RuPix-Decoder" / "decoders.json"
 # 插件的随包清单与它的下载物（`docs/<id>_<ver>.zip`）：清单只认一版，旧版 zip 要跟着清。
@@ -1108,6 +1111,24 @@ def main() -> int:
         print(f"            .temp is disposable; archive this pdb if you still want to read old dumps")
     else:
         print(f"  symbols : MISSING {src_pdb} - a .dmp then only resolves system dll frames; build first")
+
+    # ── 随包配色主题（.build\theme\*.ini + README）────────────────────
+    # 开放主题包：用户往 theme/ 丢一份 ini 就多一个方案。部署把内置的那几份带过去；
+    # 目标目录里**不在源清单**里的 .ini 不删——那是用户自己加的方案，部署不该替他清掉。
+    if THEME_SRC.is_dir():
+        THEME_DST.mkdir(parents=True, exist_ok=True)
+        shipped = 0
+        for src in sorted(THEME_SRC.iterdir()):
+            if not src.is_file() or src.suffix.lower() not in (".ini", ".txt"):
+                continue
+            dst = THEME_DST / src.name
+            tmp = dst.with_name(dst.name + ".tmp")
+            shutil.copy2(src, tmp)
+            _replace_with_retry(tmp, dst)
+            shipped += 1
+        print(f"  themes  : {THEME_DST} ({shipped} file(s), user-added ones kept)")
+    else:
+        print(f"  themes  : WARNING no theme dir at {THEME_SRC} - built-in colors still work")
 
     # ── 随包解码器清单（.build\docs\decoders.json）─────────────────────
     # 宿主进「解码器」页只读这份、不发网络（m148）。清单真源是解码器仓根的

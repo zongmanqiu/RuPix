@@ -286,11 +286,10 @@ fn apply_session_flags(chrome: &Chrome, cfg: &Config, seen_gen: &std::cell::Cell
         chrome.active_pane.set(Pane::Primary);
         changed = true;
     }
-    let was_strip = (chrome.filmstrip.get(), chrome.filmstrip_left.get());
+    let was_strip = chrome.filmstrip.get();
     for (slot, want) in [
         (&chrome.checker, cfg.checker),
         (&chrome.filmstrip, cfg.filmstrip),
-        (&chrome.filmstrip_left, cfg.filmstrip_left),
         (&chrome.locked, cfg.locked),
     ] {
         if slot.get() != want {
@@ -298,16 +297,15 @@ fn apply_session_flags(chrome: &Chrome, cfg: &Config, seen_gen: &std::cell::Cell
             changed = true;
         }
     }
-    // m254：条刚被打开 / 换了边，且现在是开着的 ⇒ 请 `paint` 检查一次
+    // m254：条刚被打开、且现在是开着的 ⇒ 请 `paint` 检查一次
     // 「放不下就先放大窗口」。只置一次，消费即清（见 `Chrome::strip_fit_request`）。
-    if chrome.filmstrip.get() && (chrome.filmstrip.get(), chrome.filmstrip_left.get()) != was_strip
-    {
+    if chrome.filmstrip.get() && !was_strip {
         chrome.strip_fit_request.set(true);
     }
     changed
 }
 
-/// 把配置里的看图窗口配色推给渲染令牌（全局 `AtomicU8`），返回**是否真的变了**。
+/// 把配置里的看图窗口配色推给渲染令牌（全局 `AtomicU8`）+ 框架主题源，返回**是否真的变了**。
 ///
 /// 与 [`apply_session_flags`] 分开成两个函数，因为它们的真值来源不同：那三个开关是
 /// 窗口自己的信号（有"只改窗口不落盘"的临时态需要小心），主题则**只有配置一个真值**，
@@ -316,8 +314,68 @@ fn apply_session_flags(chrome: &Chrome, cfg: &Config, seen_gen: &std::cell::Cell
 /// 每帧调它是有意的：`set_theme` 是"同值返回 false"的幂等写，一次 relaxed 原子操作，
 /// 比"记住上次推了什么"再比对省心，也不会漏掉任何一条改配置的路径（设置页下拉、
 /// 手改 ini 后重载、将来的命令行参数）。
-fn apply_theme(cfg: &Config) -> bool {
-    crate::ui::tokens::set_theme(crate::ui::tokens::Theme::from_config(cfg.ui_theme))
+///
+/// ★ m385：第二件事是把深浅档推给 **windui 框架主题源**（`ThemeHandle`）。
+/// 框架自绘的滚动条滑块 / 分隔条 / 菜单 / 复选框走 `theme::current()`，而它在每帧
+/// `begin_frame` 由这个句柄刷新——所以必须写句柄，直接写 `theme::set_current()` 会被
+/// 下一帧覆盖。tokens 令牌与框架主题**都从同一个 `cfg.ui_theme` 取深浅**，一处真值。
+/// 句柄用 `set()` 的幂等由调用方负责：这里只在 base 真变了时才 set，避免每帧跨窗重绘。
+fn apply_theme(
+    cfg: &Config,
+    theme_src: &ThemeHandle,
+    pushed: &mut Option<(crate::ui::tokens::Theme, String)>,
+) -> bool {
+    // 深浅档由 ui_theme（老配置/现有下拉）单点决定，色值由 theme.name 指向的文件覆盖。
+    // 文件只覆盖色值、不改深浅——下拉是深浅的唯一真值。
+    let base = crate::ui::tokens::Theme::from_config(cfg.ui_theme);
+    let base_changed = crate::ui::tokens::set_theme(base);
+    // 先设深浅再读文件：apply_theme_file 复位/覆盖的是**当前档**的表。
+    let (_note, colors_changed) = crate::ui::tokens::apply_theme_file(&cfg.theme_name);
+    // ★ m385：深浅档或 ini 色值任一变化，都要重建框架主题——菜单 / 滚动条的颜色
+    //   取自框架主题，而它的 MenuTheme 由 tokens 当前色灌入（见 framework_theme_for）。
+    //   旧版只在 base_changed 时 set，导致改 theme.ini 色值（未换深浅）菜单纹丝不动。
+    // ★ m385 续：**还差一路**——主题菜单的回调为"当帧就换色"会自己先 `set_theme`，
+    //   令牌增量因此被它吃掉（`base_changed == false`）；切口无 ini 覆盖时
+    //   `colors_changed` 也是 false，框架主题就一直停在旧档，菜单要重启才跟上。
+    //   所以再比一次"推过的是不是当前这一对"，这条与令牌 delta 无关。
+    let stale = !matches!(
+        pushed.as_ref(),
+        Some((b, n)) if *b == base && n == &cfg.theme_name
+    );
+    if base_changed || colors_changed || stale {
+        theme_src.set(framework_theme_for(base));
+        *pushed = Some((base, cfg.theme_name.clone()));
+    }
+    base_changed || colors_changed || stale
+}
+
+/// 由 tokens 深浅档构造对应的 windui 框架主题（m385）：深 → `Theme::dark()`，
+/// 浅 → 默认主题；保留应用级字体覆盖。
+///
+/// ★ m385 续：菜单浮层的颜色（`MenuTheme`）改用 tokens 的浮层色灌入，
+/// 让右键菜单和看图窗口的胶囊 / 浮层同源——此前菜单恒取 windui 内置 palette 的
+/// `surface`（深色档 = slate-800 `#1E293B` 深蓝灰），既不随 theme.ini 变，
+/// 切深/浅也只有内置两套，用户看着就是「一直深蓝」。
+/// 注意菜单底要**不透明**：`pill_bg` 带 alpha（深色 `#1C1C1EE1`），直接当菜单底会透出画面。
+fn framework_theme_for(base: crate::ui::tokens::Theme) -> windui::theme::Theme {
+    use crate::ui::tokens as tk;
+    let mut t = match base {
+        crate::ui::tokens::Theme::Dark => windui::theme::Theme::dark(),
+        crate::ui::tokens::Theme::Light => windui::theme::Theme::default(),
+    };
+    t.font_family = Some(tk::FAMILY_UI.to_string());
+    let opaque = |c: windui::geometry::Color| windui::geometry::Color::rgb(c.r, c.g, c.b);
+    t.menu.bg = Some(opaque(tk::pill_bg()));
+    t.menu.border = Some(tk::pill_sep());
+    t.menu.text = Some(tk::overlay_text());
+    t.menu.text_disabled = Some(tk::overlay_text_muted());
+    t.menu.hover = Some(tk::btn_hover());
+    t.menu.accent = Some(tk::overlay_text_active());
+    // ★ m385 续二：投影也要跟主题走。框架默认是**黑色 22%**，浅色档没问题，
+    //   深色档压在近黑的画面上等于没画——用户看到的就是"深色菜单贴在图上看不出边界"。
+    //   tokens 的 `shadow` 深浅方向相反（浅黑 / 深白），这里直接灌进去。
+    t.menu.shadow_color = Some(tk::shadow());
+    t
 }
 
 /// 收解码线程的两条回包通道（主画面结果 + 查询元信息），返回是否需要重绘。
@@ -372,6 +430,20 @@ fn advance(v: &mut Viewer, visible: bool) -> bool {
 struct Shared {
     config: Rc<RefCell<Config>>,
     hub: Hub,
+    /// 框架主题源（m385）：建 App 后从 `app.theme_handle()` 取，存这里供 `apply_theme`
+    /// 两处调用点（看图窗 tick / 零窗口轮询）共用。`ThemeHandle` 是可克隆的共享句柄，
+    /// `set()` 全场生效且下一帧刷进 `theme::current()`——所以框架自绘的滚动条、分隔条、
+    /// 菜单都跟着 `ui_theme` 走，不再固定在建 App 时那一份浅色。
+    /// 用 Option 因为 Shared 先于 App 构造，建好 App 后再填。
+    theme_handle: RefCell<Option<ThemeHandle>>,
+    /// 已经**推给框架主题源**的那一对 `(深浅档, 配色文件名)`（m385 续）。
+    ///
+    /// 为什么不能只看令牌增量：主题菜单的回调为了"当帧就换色"会**自己**先调
+    /// `tokens::set_theme`，等 tick 里 `apply_theme` 再跑时 `base_changed` 恒为 false；
+    /// 若该档没有 ini 覆盖，`apply_theme_file` 也报 false ⇒ 框架主题永远不 set，
+    /// 菜单 / 滚动条 / 分隔线要**重启**才跟上（用户实测就是这个）。
+    /// 判据改成"推过的是不是这一对"，与令牌那条 delta 解耦。
+    pushed_theme: RefCell<Option<(crate::ui::tokens::Theme, String)>>,
     /// 打开着的看图窗口。**弱引用**——注册表不能把窗口吊住：窗口关掉时它的控件树与
     /// 回调要随框架一起释放，解码线程才会跟着停（`Decoder::drop` 关队列）。
     wins: RefCell<Vec<Weak<WinRt>>>,
@@ -396,6 +468,18 @@ struct Shared {
 }
 
 impl Shared {
+    /// 框架主题源（m385）：返回克隆句柄给 `apply_theme`。
+    /// 真句柄在 run() 里建好 App 后装入，两处调用点（窗口 tick / 零窗口轮询）都在其后；
+    /// 万一更早被调到，给一枚游离句柄兜底——宁可这一次切换不影响框架主题，也不 panic。
+    fn theme_handle(&self) -> ThemeHandle {
+        self.theme_handle.borrow().clone().unwrap_or_else(|| {
+            ThemeHandle::detached(windui::theme::Theme {
+                font_family: Some(crate::ui::tokens::FAMILY_UI.to_string()),
+                ..Default::default()
+            })
+        })
+    }
+
     /// 清掉已经销毁的窗口，返回仍活着的数量。
     ///
     /// ★ 顺手把 `active` 复位：那个 id 指着的窗口要是正好被关掉了，全局段就再没人跑
@@ -514,7 +598,8 @@ struct WinRt {
     /// 上一次见到的全局主题令牌。主题是**全局原子**，而重绘是**按窗**的：
     /// 只靠“改令牌的那一帧”标脏，只会有第一扇窗变色，其余窗口要等下一次输入。
     /// 每窗各存一份“见过的值”，窗口段差分标整窗。
-    seen_theme: Cell<crate::ui::tokens::Theme>,
+    /// (深浅档, 浮层色表版本)：档位没变但主题文件改了色时，靠 rev 触发重绘。
+    seen_theme: Cell<(crate::ui::tokens::Theme, u64)>,
     /// 上一次见到的全局会话镜像代次（工具按钮 / 无边框）。多窗口下让每扇窗
     /// 都能对同一次切换重绘（M09）。
     session_flags_seen: Cell<u64>,
@@ -587,7 +672,6 @@ impl WinRt {
             let c = config.borrow();
             chrome.checker.set(c.checker);
             chrome.filmstrip.set(c.filmstrip);
-            chrome.filmstrip_left.set(c.filmstrip_left);
             chrome.locked.set(c.locked);
             chrome.info.init_from(&c);
             chrome.files.init_from(&c);
@@ -629,7 +713,7 @@ impl WinRt {
             applied_window,
             applied_opacity,
             applied_anim_autoplay: Cell::new(config.borrow().anim_autoplay),
-            seen_theme: Cell::new(crate::ui::tokens::theme()),
+            seen_theme: Cell::new((crate::ui::tokens::theme(), crate::ui::tokens::theme_rev())),
             session_flags_seen: Cell::new(crate::ui::chrome::session_flags_gen()),
             startup_ops,
             was_maximized: Cell::new(false),
@@ -1094,7 +1178,12 @@ impl WinRt {
         }
         // 看图窗口配色（m200）：设置页换下拉 → 配置变了 → 这里下一帧换令牌并重绘。
         // 只影响浮层那一组颜色；设置页自己的配色是另一个人写的常量，不经过这里。
-        if apply_theme(&config.borrow()) {
+        // m385：同时把深浅推给框架主题源（滚动条 / 分隔条 / 菜单不再固定浅色）。
+        if apply_theme(
+            &config.borrow(),
+            &shared.theme_handle(),
+            &mut shared.pushed_theme.borrow_mut(),
+        ) {
             // 主题令牌是整窗读者（背景 / 标题 / 浮条 / 状态文字），不是某个节点；
             // 标局部脏区会出现“菜单变了、主画面还旧色”的半截状态。
             ctx.mark_dirty_all();
@@ -1134,9 +1223,10 @@ impl WinRt {
 
     /// 窗口段：本窗口自己的一切。
     fn window_tick(&self, ctx: &mut EventCtx) {
-        // 主题色是全局令牌，任何一扇窗（设置页改了 / 菜单改了 / 手改 ini）
+        // 主题色是全局令牌，任何一扇窗（设置页改了 / 菜单改了 / 手改 ini / 主题文件改了色）
         // 改了它，本窗下一拍就整窗重绘；不能等下一次鼠标事件才刷。
-        let theme = crate::ui::tokens::theme();
+        // ★ 比 (档位, 色表版本)：档位不变但主题文件里的色值改了时，rev 会涨，这里照样重绘。
+        let theme = (crate::ui::tokens::theme(), crate::ui::tokens::theme_rev());
         if self.seen_theme.replace(theme) != theme {
             self.chrome.invalidate_theme_caches();
             ctx.mark_dirty_all();
@@ -1841,6 +1931,8 @@ pub fn run(initial: Option<PathBuf>) {
     let shared = Rc::new(Shared {
         config: config.clone(),
         hub: hub.clone(),
+        theme_handle: RefCell::new(None),
+        pushed_theme: RefCell::new(None),
         wins: RefCell::new(Vec::new()),
         next_id: Cell::new(1),
         active: Cell::new(0),
@@ -1898,6 +1990,18 @@ pub fn run(initial: Option<PathBuf>) {
             },
         ));
     let tray_handle = app.tray_handle();
+    // m385：取框架主题源存入 Shared。此后 apply_theme 的两处调用点都从这里拿句柄，
+    // 按 cfg.ui_theme 切深/浅——框架自绘的滚动条 / 分隔条 / 菜单不再固定浅色。
+    let theme_src = app.theme_handle();
+    // ★ 启动即对齐一次：apply_theme 只在 base_changed 时 set，而 tokens 默认档就是深色，
+    //   深色用户首帧 base_changed=false ⇒ 框架主题会停在 App 构建时那份浅色 default，
+    //   永远不被纠正。这里按配置强制 set 一次，堵住这个启动缺口（set 幂等、不会多刷）。
+    let base0 = crate::ui::tokens::Theme::from_config(config.borrow().ui_theme);
+    theme_src.set(framework_theme_for(base0));
+    // 刚才这一推要记账：不记，首帧 apply_theme 会把同一份当成"没推过"再推一次
+    // （无害但白刷一帧），记了才是真正的幂等。
+    *shared.pushed_theme.borrow_mut() = Some((base0, config.borrow().theme_name.clone()));
+    *shared.theme_handle.borrow_mut() = Some(theme_src);
 
     // 二次启动转发：与 `main` 的 `claim_instance` 用同一 `APP_ID`。
     // 常驻模式下没有主窗可激活（`activate(0)` 自行跳过），argv 转发与回调照常——
@@ -1967,8 +2071,12 @@ pub fn run(initial: Option<PathBuf>) {
                 drop(c);
             }
             crate::core::config::poll_save(&config.borrow());
-            // 主题令牌（零窗口时也要跟上，下一次开窗才是对的配色）。
-            let _ = apply_theme(&config.borrow());
+            // 主题令牌 + 框架主题源（零窗口时也要跟上，下一次开窗才是对的配色）。
+            let _ = apply_theme(
+                &config.borrow(),
+                &shared.theme_handle(),
+                &mut shared.pushed_theme.borrow_mut(),
+            );
             // 宿主更新（M08）：后台线程只投递结果，收事件与落地（弹说明窗 / 起脚本 /
             // 退出）都在这一拍。排在配置同步之后——「检查更新」的两个地址是从 ini 读的，
             // 要用刚同步完的那份；排在空进程兜底之前——Ready 自己会投退出，不必等下一拍。
@@ -2384,36 +2492,180 @@ mod tests {
         assert!(chrome.filmstrip.get(), "其余两位不该被顺手改掉");
     }
 
-    /// 看图窗口配色随配置推给渲染令牌：首次报重绘、同值不重复报、换档立刻生效。
+    /// 看图窗口配色随配置推给渲染令牌 + 框架主题源：首次报重绘、同值不重复报、换档立刻生效。
     ///
     /// ★ 令牌是**全局** `AtomicU8`，本用例一定把状态复原——单线程跑（仓规约
     ///   `--test-threads=1`）时它不会和别的用例交叉，但复原是不给别人留坑的底线。
+    /// ★ m385：框架主题用 detached 句柄验（真句柄只能从 App 取，测试里建不了 App）。
     #[test]
     fn theme_follows_config_and_reports_once() {
         // ★ 不假设"这台机器此刻是什么主题"：tokens 那边有它自己的用例，跑在前面的
         //   已经改过全局值。先把令牌钉到深色，后面的断言才与执行顺序无关。
         crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
+        let theme_src = ThemeHandle::detached(windui::theme::Theme::dark());
+        let dark_bg = windui::theme::Theme::dark().palette.bg;
+        let light_bg = windui::theme::Theme::default().palette.bg;
         let mut cfg = Config::default();
-        assert!(!apply_theme(&cfg), "已经一致时不该报重绘");
-        assert!(!apply_theme(&cfg), "同值不该反复重绘");
+        // 首次必须把框架主题推下去（否则框架停在内置浅色 default），此后同值不再推。
+        let mut pushed = None;
+        assert!(
+            apply_theme(&cfg, &theme_src, &mut pushed),
+            "首次调用必须推一次框架主题"
+        );
+        assert!(
+            !apply_theme(&cfg, &theme_src, &mut pushed),
+            "同值不该反复重绘"
+        );
         assert_eq!(
             crate::ui::tokens::theme(),
             crate::ui::tokens::Theme::Dark,
             "默认档必须是深色"
         );
+        assert_eq!(
+            theme_src.current().palette.bg,
+            dark_bg,
+            "框架主题初始应为深色"
+        );
 
         cfg.ui_theme = UiTheme::Light;
-        assert!(apply_theme(&cfg), "换主题要报重绘");
+        assert!(apply_theme(&cfg, &theme_src, &mut pushed), "换主题要报重绘");
         assert_eq!(
             crate::ui::tokens::theme(),
             crate::ui::tokens::Theme::Light,
             "下拉换成浅色后令牌必须跟着换"
         );
+        assert_eq!(
+            theme_src.current().palette.bg,
+            light_bg,
+            "m385：框架主题源必须跟着 ui_theme 翻浅，滚动条/分隔条才不会留在浅色套"
+        );
 
         // 复原：全局状态不留给后面的用例。
         cfg.ui_theme = UiTheme::Dark;
-        assert!(apply_theme(&cfg));
+        assert!(apply_theme(&cfg, &theme_src, &mut pushed));
         assert_eq!(crate::ui::tokens::theme(), crate::ui::tokens::Theme::Dark);
+        assert_eq!(
+            theme_src.current().palette.bg,
+            dark_bg,
+            "框架主题复原到深色"
+        );
+    }
+
+    /// m385 续：主题菜单回调会**自己**先 `tokens::set_theme`（为了当帧就换色），
+    /// 于是 tick 里 `apply_theme` 看到的 `base_changed` 恒为 false；内置档没有 ini
+    /// 覆盖时 `colors_changed` 也是 false ⇒ 框架主题不 set，右键菜单 / 滚动条要**重启**
+    /// 才跟上（用户实测报的就是这个）。这里把"回调已换令牌"的情形原样重放。
+    #[test]
+    fn framework_theme_follows_even_when_tokens_already_switched() {
+        let theme_src = ThemeHandle::detached(windui::theme::Theme::dark());
+        let dark_bg = windui::theme::Theme::dark().palette.bg;
+        let light_bg = windui::theme::Theme::default().palette.bg;
+        let mut cfg = Config::default();
+        let mut pushed = None;
+        assert!(apply_theme(&cfg, &theme_src, &mut pushed));
+        assert_eq!(theme_src.current().palette.bg, dark_bg);
+
+        // 重放菜单项回调：令牌当场先换，配置随后才被 tick 读到。
+        crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Light);
+        cfg.ui_theme = UiTheme::Light;
+        assert!(
+            apply_theme(&cfg, &theme_src, &mut pushed),
+            "令牌已被回调换过，框架主题仍必须推下去"
+        );
+        assert_eq!(
+            theme_src.current().palette.bg,
+            light_bg,
+            "菜单 / 滚动条必须当场翻浅，不该等重启"
+        );
+
+        // 复原：全局令牌不留给后面的用例。
+        crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
+    }
+
+    /// m385：右键菜单底色必须取 tokens 的浮层色（pill_bg，强制不透明），
+    /// 不能是 windui 内置 palette.surface（深色档 slate-800 `#1E293B` 深蓝）——
+    /// 后者正是用户报的「菜单一直深蓝，不跟主题」的病灶。
+    #[test]
+    fn context_menu_bg_uses_tokens_not_builtin_slate() {
+        for base in [
+            crate::ui::tokens::Theme::Dark,
+            crate::ui::tokens::Theme::Light,
+        ] {
+            // pill_bg() 读全局令牌，先把它钉到本轮档位，两轮才各自可比。
+            crate::ui::tokens::set_theme(base);
+            let t = framework_theme_for(base);
+            let menu_bg = t.menu.bg.expect("菜单底色应由 tokens 灌入");
+            // 不透明：pill_bg 自带 alpha，直接当菜单底会透出画面。
+            assert_eq!(menu_bg.a, 255, "{base:?}: 菜单底必须不透明");
+            let builtin = match base {
+                crate::ui::tokens::Theme::Dark => windui::theme::Theme::dark(),
+                crate::ui::tokens::Theme::Light => windui::theme::Theme::default(),
+            };
+            // 深色档才是病灶：内置 slate-800 深蓝 ≠ tokens 胶囊深灰。
+            // 浅色档恰好两者都是纯白，跳过这条比较（不是缺陷，只是同色巧合）。
+            if matches!(base, crate::ui::tokens::Theme::Dark) {
+                assert_ne!(
+                    (menu_bg.r, menu_bg.g, menu_bg.b),
+                    (
+                        builtin.palette.surface.r,
+                        builtin.palette.surface.g,
+                        builtin.palette.surface.b
+                    ),
+                    "深色菜单底不该是内置 slate surface（深蓝病灶）"
+                );
+            }
+            // 与同档 tokens 的 pill_bg 同 RGB（忽略其 alpha）。
+            let pill = crate::ui::tokens::pill_bg();
+            assert_eq!(
+                (menu_bg.r, menu_bg.g, menu_bg.b),
+                (pill.r, pill.g, pill.b),
+                "{base:?}: 菜单底必须与胶囊同色，才是同一套浮层配色"
+            );
+        }
+        // 复原全局令牌。
+        crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
+    }
+
+    /// m385 续二：菜单的**外投影**也要跟主题，且深浅方向相反。
+    ///
+    /// 框架内置默认恒为黑色 22%：浅色档正常，深色档压在近黑画面上等于没画——
+    /// 用户 2026-12-12 报的就是「浅色有暗影、深色看不到任何边界」。
+    /// 这里钉住三件事：取的是 tokens 的 `shadow`、深档必须是浅色、两档都带 alpha。
+    #[test]
+    fn context_menu_shadow_follows_tokens() {
+        for base in [
+            crate::ui::tokens::Theme::Dark,
+            crate::ui::tokens::Theme::Light,
+        ] {
+            // shadow() 读全局令牌，先钉到本轮档位。
+            crate::ui::tokens::set_theme(base);
+            let t = framework_theme_for(base);
+            let sh = t.menu.shadow_color.expect("菜单投影色应由 tokens 灌入");
+            let want = crate::ui::tokens::shadow();
+            assert_eq!(
+                (sh.r, sh.g, sh.b, sh.a),
+                (want.r, want.g, want.b, want.a),
+                "{base:?}: 投影色必须取自 tokens.shadow（否则改 ini 改不动它）"
+            );
+            assert!(
+                sh.a > 0 && sh.a < 255,
+                "{base:?}: 投影必须带部分透明，满不透明会变成一圈硬边"
+            );
+            match base {
+                crate::ui::tokens::Theme::Dark => assert_eq!(
+                    (sh.r, sh.g, sh.b),
+                    (255, 255, 255),
+                    "深色档投影必须是浅色：黑影子压在近黑底上等于没画"
+                ),
+                crate::ui::tokens::Theme::Light => assert_eq!(
+                    (sh.r, sh.g, sh.b),
+                    (0, 0, 0),
+                    "浅色档投影沿用黑：浮层比背景亮，要压一层暗影才立体"
+                ),
+            }
+        }
+        // 复原全局令牌。
+        crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
     }
 
     /// 页式文件 / 动图内部翻页必须只走 +1：辅图页已冻结，再 +2 会让主图跳过一页/帧。

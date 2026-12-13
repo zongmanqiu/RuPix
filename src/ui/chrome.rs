@@ -414,10 +414,7 @@ pub struct Chrome {
     ///
     /// 会话态但**落盘**（m53-L，ini 键 `filmstrip`）：开着关窗，下次启动照样开着。
     pub filmstrip: Cell<bool>,
-    /// 缩略图条贴左边（m253，ini 键 `filmstrip_left`）：会话镜像，
-    /// 唯一写点是 `runtime::apply_session_flags`（与 `filmstrip` 同一条通道）。
-    pub filmstrip_left: Cell<bool>,
-    /// 条**刚**被打开或换了边、但窗口放不下 ⇒ 请下一帧的 `paint` 算一次放大目标（m254）。
+    /// 条**刚**被打开、但窗口放不下 ⇒ 请下一帧的 `paint` 算一次放大目标（m254）。
     ///
     /// ★ 一次性旗：`apply_session_flags` 只在变化那一帧置位，`paint` 消费即清。
     ///   于是用户自己把窗口拉小（条自动隐藏）不会被反向顶大——那种拉不动的窗口很讨厌。
@@ -643,7 +640,6 @@ impl Chrome {
             companion_swap: Cell::new(false),
             companion_sync_view: Cell::new(false),
             filmstrip: Cell::new(false),
-            filmstrip_left: Cell::new(false),
             strip_fit_request: Cell::new(false),
             strip_resize: Cell::new(None),
             locked: Cell::new(false),
@@ -1858,7 +1854,7 @@ pub fn paint(
                     tk::btn_press()
                 } else if tb == TitleBtn::Close {
                     // 关闭按钮悬停时红色背景
-                    tk::BTN_DANGER_HOVER
+                    tk::btn_danger_hover()
                 } else {
                     tk::btn_hover()
                 };
@@ -1959,7 +1955,7 @@ pub fn paint(
                     x + ARROW_R,
                     y + ARROW_R,
                     ARROW_R,
-                    &Paint::fill(tk::SLIDING_BG),
+                    &Paint::fill(tk::sliding_bg()),
                 );
                 canvas.restore();
             }

@@ -88,10 +88,9 @@ use windui::render::image::Image;
 
 /// 棋盘格格子边长（逻辑 dp）。深浅两灰，与常见图像编辑器一致。
 const CHECKER: f32 = 12.0;
-// 底色 / 棋盘格 / 提示文字 / 错误文字都走主题访问函数（`tk::empty_bg()` 那一组）：
-// 它们是"压在我们自己的底上"的颜色，深色主题与浅色主题各有一套。
-// 只有双层描边是常量（`tk::tk::STROKE_DARK` / `tk::tk::STROKE_LIGHT`）——它压在用户图片上，
-// 职责是"任意图片上都看得见"，不跟主题翻。
+// 底 / 棋盘格 / 提示 / 错误 / 双层描边全部走主题访问函数（`tk::xxx()` 那一组）：
+// 都是 ini 可配色。描边曾经是常量（"压在图片上、不跟主题翻"），2026-12-12 起也纳入
+// 主题表——两套默认仍是高对比黑白（出厂观感不变），但用户可在配色文件里改。
 
 /// 鸟瞰缩略图盒（菠萝 NavigatorView setFixedSize(220, 160) 同尺寸），右上角。
 const NAV_W: f32 = 220.0;
@@ -214,7 +213,7 @@ pub struct ImageCanvas {
     /// 条的滚动锚点（m258）：`None` = 跟着当前图居中（老行为），
     /// `Some(first)` = 用户拖过/滚过这里，条不再自动回正。
     strip_first: Cell<Option<usize>>,
-    /// 条上正在进行的拖动：起点、起始首格、格距、主轴方向。`None` = 没在拖。
+    /// 条上正在进行的拖动：起点、起始首格、格距。`None` = 没在拖。
     strip_drag: Cell<Option<StripDrag>>,
     /// 本次拖动已越过阈值（[`DRAG_SLOP`]）⇒ 抬起时不再当"点格子"。
     strip_dragged: Cell<bool>,
@@ -232,8 +231,9 @@ pub struct ImageCanvas {
     ///   会落到画布上，而默认 `double_click=1` 是关窗——2026-11-14 用户报
     ///   「选直方图秒退」就是这条路径（日志 `[close] action=Quit`，无 panic）。
     menu_action_at: Rc<Cell<Option<std::time::Instant>>>,
-    /// 上一帧的边：换边（底 ↔ 左）时清锚点——两个方向格数不同，旧位置没有意义。
-    strip_side: Cell<Option<filmstrip::Side>>,
+    /// 上一帧条是否显示：关掉再打开时清锚点——没有人记得上次滚到哪，
+    /// 关掉再打开时"跟着当前图"才符合直觉。
+    strip_visible: Cell<bool>,
     /// 上一帧清单所属的目录（m260）：换目录时清锚点。同一目录内换图**不清**——
     /// 用户要的就是"滚到很远处再点一张"。
     strip_dir: RefCell<Option<PathBuf>>,
@@ -494,13 +494,11 @@ struct StripDrag {
     start: (f32, f32),
     first: usize,
     pitch: f32,
-    /// 底条看横位移、左条看纵位移（只沿主轴生效，另一维的抖动不算）。
-    horizontal: bool,
 }
 
 /// 拖动位移 → 新的窗口首格（纯函数，供单测）。
 ///
-/// 往左/往上拖 = 想看**后面**的图 ⇒ 首格减小；反向同理。按整格取整：半格以内不动，
+/// 往左拖 = 想看**后面**的图 ⇒ 首格减小；反向同理。按整格取整：半格以内不动，
 /// "拖一点点就窜一格"是错的手感。夹紧交给调用方给的 `max_first`（`len - n`）。
 fn strip_drag_first(start_first: usize, delta: f32, pitch: f32, max_first: usize) -> usize {
     let steps = (delta / pitch.max(1.0)).round() as isize;
@@ -518,8 +516,6 @@ struct StripScrub {
     /// 滑块能走的行程（轨道长 - 滑块长）；`0` = 滑块占满，拖不动。
     span: f32,
     max_first: usize,
-    /// 底条看横轴、左条看纵轴。
-    horizontal: bool,
 }
 
 /// 正在拖树滚动指示的滑块（m307）。与 [`StripScrub`] 同构，只是树只有纵向。
@@ -563,27 +559,18 @@ fn scrub_first(s: &StripScrub, pos: (f32, f32)) -> usize {
     if s.span <= 0.0 {
         return 0;
     }
-    let main = if s.horizontal { pos.0 } else { pos.1 };
-    let t = (main - s.grab_at + s.thumb0).clamp(0.0, s.span);
+    let t = (pos.0 - s.grab_at + s.thumb0).clamp(0.0, s.span);
     let ratio = t / s.span;
     (ratio * s.max_first as f32).round() as usize
 }
 
 /// 点轨道空白 → 首格：让**滑块中心**落到指针处（与拖动共用同一套行程映射，
 /// 所以"点一下再拖"不会先跳一截）。
-fn scrub_jump(
-    pos: (f32, f32),
-    track0: f32,
-    thumb_len: f32,
-    span: f32,
-    max_first: usize,
-    horizontal: bool,
-) -> usize {
+fn scrub_jump(pos: (f32, f32), track0: f32, thumb_len: f32, span: f32, max_first: usize) -> usize {
     if span <= 0.0 {
         return 0;
     }
-    let main = if horizontal { pos.0 } else { pos.1 };
-    let t = (main - track0 - thumb_len / 2.0).clamp(0.0, span);
+    let t = (pos.0 - track0 - thumb_len / 2.0).clamp(0.0, span);
     (t / span * max_first as f32).round() as usize
 }
 
@@ -708,8 +695,9 @@ pub(crate) struct ImageCache {
     img: Option<Image>,
     /// 放大超出位图像素时是否禁用插值（windui 补丁 011 的 `Image::with_pixelated`）。
     ///
-    /// 只有**主画布**该置：>100% 时上屏位图就是原图档位，1 源像素被拉成 N×N 设备像素，
-    /// 双线性会把像素格抹成糊面——用户报的"放大到最后全是马赛克、看不清像素格"正是这里。
+    /// **两个看图窗该置**（主画布 + 辅图）：>100% 时上屏位图就是原图档位，1 源像素被拉成
+    /// N×N 设备像素，双线性会把像素格抹成糊面——用户报的"放大到最后全是马赛克、看不清像素格"
+    /// 正是这里。辅图是"第二看图窗"（m380），同一张图在两窗放大的观感必须一致。
     /// 鸟瞰与缩略图条不置：那里的放大是"把小图塞进大框"的展示性拉伸，糊比锯齿不难看，
     /// 而且它们绝大多数时候走的是降采样方向，本标志对降采样无效。
     pixelated: bool,
@@ -724,7 +712,7 @@ impl ImageCache {
         }
     }
 
-    /// 声明"放大不得插值"（主画布专用，见 `pixelated` 字段）。
+    /// 声明"放大不得插值"（主画布与辅图两个看图窗用，见 `pixelated` 字段）。
     #[must_use]
     pub(crate) const fn pixelated(mut self) -> Self {
         self.pixelated = true;
@@ -755,6 +743,8 @@ impl ImageCache {
             match Image::from_rgba(src.width, src.height, &src.rgba)
                 // ★ 补丁 011：标志随本缓存实例，与位图内容无关——同一张图在鸟瞰里
                 // 仍走双线性，在主画布里才保持硬边。
+                // ★ 标志随本缓存实例：同一张图在主画布/辅图保持硬边，在鸟瞰/缩略图条
+                // 仍走双线性——所以是构造 ImageCache 时声明，不是位图内容自带的属性。
                 .map(|img| img.with_pixelated(self.pixelated))
             {
                 Ok(img) => {
@@ -897,7 +887,7 @@ fn paint_nav(
         box_r.h as f32 + 2.0,
         0.0,
         1.0,
-        &Paint::fill(tk::STROKE_DARK),
+        &Paint::fill(tk::stroke_dark()),
     );
     canvas.stroke_round_rect(
         box_r.x as f32,
@@ -906,7 +896,7 @@ fn paint_nav(
         box_r.h as f32,
         0.0,
         1.0,
-        &Paint::fill(tk::STROKE_LIGHT),
+        &Paint::fill(tk::stroke_light()),
     );
     let inner = if thumb.w >= 3 && thumb.h >= 3 {
         Rect::new(thumb.x + 1, thumb.y + 1, thumb.w - 2, thumb.h - 2)
@@ -925,7 +915,7 @@ fn paint_nav(
     let fy = inner.y as f32 + v0 * inner.h as f32;
     let fw = ((u1 - u0) * inner.w as f32).max(4.0);
     let fh = ((v1 - v0) * inner.h as f32).max(4.0);
-    canvas.fill_rect(fx, fy, fw, fh, &Paint::fill(tk::NAV_FILL));
+    canvas.fill_rect(fx, fy, fw, fh, &Paint::fill(tk::nav_fill()));
     canvas.stroke_round_rect(
         fx - 1.0,
         fy - 1.0,
@@ -933,9 +923,9 @@ fn paint_nav(
         fh + 2.0,
         0.0,
         1.0,
-        &Paint::fill(tk::STROKE_DARK),
+        &Paint::fill(tk::stroke_dark()),
     );
-    canvas.stroke_round_rect(fx, fy, fw, fh, 0.0, 1.0, &Paint::fill(tk::STROKE_LIGHT));
+    canvas.stroke_round_rect(fx, fy, fw, fh, 0.0, 1.0, &Paint::fill(tk::stroke_light()));
 }
 
 /// 「另存为…」的默认文件名：原图主名 + `.png`。
@@ -1233,7 +1223,8 @@ impl ImageCanvas {
             wheel_acc: Cell::new(0),
             main_img: RefCell::new(ImageCache::new().pixelated()),
             companion: Rc::new(RefCell::new(CompanionPane::new())),
-            comp_img: RefCell::new(ImageCache::new()),
+            // m380：辅图是"第二看图窗"，与主图同口径——>100% 放大保持硬边。
+            comp_img: RefCell::new(ImageCache::new().pixelated()),
             primary_work: Cell::new(Rect::new(0, 0, 1, 1)),
             comp_work: Cell::new(Rect::new(0, 0, 0, 0)),
             comp_zoom: Rc::new(Cell::new(1.0)),
@@ -1262,7 +1253,7 @@ impl ImageCanvas {
             strip_scrub: Cell::new(None),
             strip_cap: Cell::new(1),
             strip_len: Cell::new(0),
-            strip_side: Cell::new(None),
+            strip_visible: Cell::new(false),
             strip_dir: RefCell::new(None),
             strip_sort: Cell::new(0),
             last_work: Cell::new(Rect::new(0, 0, 1, 1)),
@@ -1634,7 +1625,7 @@ impl ImageCanvas {
     /// 本图 ▸      RAW 参数… / 跳转到…帧/页 / 旋转角度… / 图片信息 / 取色器
     /// 插件 ▸      外部进程命令
     /// ─────
-    /// 界面 ▸      显示操作按钮 / 极简模式 / 棋盘格背景 / 缩略图条 ▸ / 信息面板 /
+    /// 界面 ▸      显示操作按钮 / 极简模式 / 棋盘格背景 / 缩略图条 / 信息面板 /
     ///            主题色 ▸ / 不透明度 ▸
     /// 主辅视图 ▸  开关 / 来源 / 联动（无边框形态不出现）
     /// ─────
@@ -1991,7 +1982,10 @@ impl ImageCanvas {
                 false,
             ));
         }
-        MenuItem::submenu("最近", sub).enabled(!recent.is_empty())
+        // ★ RuPix 补丁 032：最多列 7 行，其余滚动——上百条时不再撑满整窗。
+        MenuItem::submenu("最近", sub)
+            .max_rows(7)
+            .enabled(!recent.is_empty())
     }
 
     /// 「排序 ▸」（m275；m327 从「文件 ▸」里独立出来，紧跟「最近 ▸」）。
@@ -2366,41 +2360,28 @@ impl ImageCanvas {
             it
         });
 
-        // ── 缩略图条：关 / 下方 / 左侧（m254 三态，m262 与设置页共用一根轴）──
+        // ── 缩略图条：开关（ini 键 `filmstrip`，m53 起落盘）──
         //
-        // ★ m254 之前这里是两个并列勾选，于是"勾了左侧却没开条"是个能点出来的死状态。
-        //   位置是**属性**不是第二个开关 ⇒ 三态收进一个子菜单，勾当前项。
-        //   m262 起设置页也改成同一个三选一下拉，档位 / 标签 / 翻译全走
-        //   `settings::{FILMSTRIP_POS, filmstrip_index, filmstrip_bools}`，不再各写一套。
-        //   快捷键 T 仍只切开关（只翻 `filmstrip`），挂在父项上。
+        // 贴左方案撤掉后位置不再是属性，只是开/关两态 ⇒ 直接给可勾选项，
+        // 不再套一层「关 / 下方 / 左侧」子菜单。快捷键 T 切的是同一位。
         out.push({
-            let cur = settings::filmstrip_index(&self.config.borrow());
-            let mut items = Vec::new();
-            for (idx, label) in settings::FILMSTRIP_POS.iter().enumerate() {
-                let chrome = self.chrome.clone();
-                let cfg = self.config.clone();
-                let hub = self.hub.clone();
-                items.push(
-                    MenuItem::run(
-                        *label,
-                        move |ctx| {
-                            // 选位置必然把条打开（idx 0 才是关）——死状态从入口上就没法产生。
-                            let (film, left) = settings::filmstrip_bools(idx);
-                            chrome.filmstrip.set(film);
-                            chrome.filmstrip_left.set(left);
-                            persist_session(&cfg, &hub, |c| {
-                                c.filmstrip = film;
-                                c.filmstrip_left = left;
-                            });
-                            // 不提示：条当场出现/消失/挪边，屏幕自己已经说了。
-                            ctx.mark_dirty();
-                        },
-                        cur == idx,
-                    )
-                    .check(cur == idx),
-                );
-            }
-            let mut it = MenuItem::submenu("缩略图条", items);
+            let on = self.config.borrow().filmstrip;
+            let chrome = self.chrome.clone();
+            let cfg = self.config.clone();
+            let hub = self.hub.clone();
+            let mut it = MenuItem::run(
+                "缩略图条",
+                move |ctx| {
+                    let on = !cfg.borrow().filmstrip;
+                    chrome.filmstrip.set(on);
+                    persist_session(&cfg, &hub, |c| c.filmstrip = on);
+                    // 不提示：条当场出现/消失，屏幕自己已经说了。
+                    ctx.mark_dirty();
+                },
+                on,
+            );
+            it.checkable = true;
+            it.checked = on;
             it.shortcut = self.config.borrow().hotkeys.display(Action::Filmstrip);
             it
         });
@@ -2456,35 +2437,61 @@ impl ImageCanvas {
             });
         }
 
-        // ── 主题色（m247，ini 键 ui_theme）：与设置页下拉同一份 Config ──
-        // runtime::apply_theme 每帧幂等推令牌，写完配置下一帧就换色；
-        // persist_session 里 push_to_hub 把设置页下拉同步过来，不需要第二条通道。
-        let cur_theme = self.config.borrow().ui_theme;
-        let theme_hub = self.hub.clone();
+        // ── 主题色：扫 theme/*.ini 动态生成，丢一份文件就多一个方案 ──
+        // 内置 dark/light 恒在列（无文件时也用内置配色）；自定义主题按文件名 stem 显示。
+        // 选中 = 设 theme.name + 按文件 base/文件名定深浅档；runtime 下一帧推令牌并重绘。
+        let cur_name = self.config.borrow().theme_name.clone();
         let mut theme_items = Vec::new();
-        for t in crate::core::config::UiTheme::ALL {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(dir) = crate::core::paths::theme_dir() {
+            names.extend(
+                crate::core::theme_file::discover(&dir)
+                    .into_iter()
+                    .map(|(stem, _)| stem),
+            );
+        }
+        for builtin in ["dark", "light"] {
+            if !names.iter().any(|n| n == builtin) {
+                names.push(builtin.to_string());
+            }
+        }
+        for name in names {
+            let is_current = name == cur_name;
+            let label = match name.as_str() {
+                "dark" => "深色（dark）".to_string(),
+                "light" => "浅色（light）".to_string(),
+                other => other.to_string(),
+            };
             theme_items.push(
                 MenuItem::run(
-                    t.label(),
+                    label,
                     {
                         let cfg = self.config.clone();
-                        let hub = theme_hub.clone();
+                        let hub = self.hub.clone();
                         let chrome = self.chrome.clone();
+                        let name = name.clone();
                         move |ctx| {
-                            persist_session(&cfg, &hub, |c| c.ui_theme = t);
-                            // 令牌必须在这里就换：菜单动作的 ctx 属于“借来的”目标控件，
-                            // 菜单关闭那一帧是整窗重绘，若等 16ms 定时器再推令牌，
-                            // 用户看到的就是“点完没变、下一次右键才变”。
-                            tk::set_theme(tk::Theme::from_config(t));
-                            // 按旧主题色预渲染的位图（标题栏图钉）不能跟着换。
+                            // 深浅档：读文件 base，缺省按文件名（light → 浅色）。
+                            let base = theme_base_for(&name);
+                            let base_cfg = match base {
+                                tk::Theme::Light => crate::core::config::UiTheme::Light,
+                                tk::Theme::Dark => crate::core::config::UiTheme::Dark,
+                            };
+                            persist_session(&cfg, &hub, |c| {
+                                c.theme_name = name.clone();
+                                c.ui_theme = base_cfg;
+                            });
+                            // 令牌当场换：菜单关闭那一帧是整窗重绘，等 16ms 定时器会看到
+                            // “点完没变、下一次右键才变”。
+                            tk::set_theme(base);
                             chrome.invalidate_theme_caches();
                             windui::anim::request_repaint();
                             ctx.mark_dirty_all();
                         }
                     },
-                    cur_theme == t,
+                    is_current,
                 )
-                .check(cur_theme == t),
+                .check(is_current),
             );
         }
         out.push(MenuItem::submenu("主题色", theme_items));
@@ -3273,6 +3280,20 @@ fn persist_session(cfg: &Rc<RefCell<Config>>, hub: &Hub, apply: impl FnOnce(&mut
     settings::push_to_hub(hub, &cfg.borrow());
 }
 
+/// 主题文件的深浅档：读 `base=dark|light`，缺省按文件名（light 开头视为浅色）。
+/// 菜单选中主题时据此同步 `ui_theme`，让下拉与菜单始终同档。
+fn theme_base_for(name: &str) -> tk::Theme {
+    let base = crate::core::paths::theme_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(format!("{name}.ini"))).ok())
+        .and_then(|s| crate::core::theme_file::parse_base(&s));
+    match base {
+        Some(true) => tk::Theme::Light,
+        Some(false) => tk::Theme::Dark,
+        None if name.to_ascii_lowercase().starts_with("light") => tk::Theme::Light,
+        None => tk::Theme::Dark,
+    }
+}
+
 fn exec_btn(_ctx: &mut EventCtx, viewer: &Rc<RefCell<Viewer>>, chrome: &Rc<Chrome>, b: Btn) {
     // 手动按浮条任何一颗都算"用户插手了画面"，幻灯片当场让位（见 `Chrome::slide_stop`）。
     chrome.slide_stop();
@@ -3390,24 +3411,16 @@ fn exec_title_btn(
     }
 }
 
-/// 缩略图条占掉一条边之后留给画面的那块地（`last_work` 的正本）。
+/// 缩略图条占掉下缘之后留给画面的那块地（`last_work` 的正本）。
 ///
 /// ★ 与 `filmstrip::layout` 的 `Placement.view` 是**同一份 `content` 的两种推导**：
-/// 这里减掉条、那里画条。贴左时两边都必须从 `content.x` 起算——若一边拿 `work`
-/// 再扣一次，条就会画进画面里、或者画面被扣掉两条宽。
-///
-/// m300：左边又多了一条文件树。★ 树在**最外侧**（`content.x` 起），条在树右边，
-/// 所以两者共用 [`strip_area`] 作起点——谁再各自从 `content` 扣一遍，条就会压到树上。
-fn work_of(content: Rect, side: Option<filmstrip::Side>, tree_w: i32) -> Rect {
+/// 这里减掉条、那里画条。两者都从 [`strip_area`] 起算——若一边拿 `work` 再扣一次，
+/// 条就会画进画面里、或者画面被扣掉两条高。
+fn work_of(content: Rect, strip_on: bool, tree_w: i32) -> Rect {
     let area = strip_area(content, tree_w);
-    let (mut x, y, mut w, mut h) = (area.x, area.y, area.w, area.h);
-    match side {
-        Some(filmstrip::Side::Bottom) => h = (h as f32 - filmstrip::STRIP_H).max(1.0) as i32,
-        Some(filmstrip::Side::Left) => {
-            x += filmstrip::STRIP_W as i32;
-            w = (w as f32 - filmstrip::STRIP_W).max(1.0) as i32;
-        }
-        None => {}
+    let (x, y, w, mut h) = (area.x, area.y, area.w, area.h);
+    if strip_on {
+        h = (h as f32 - filmstrip::STRIP_H).max(1.0) as i32;
     }
     Rect::new(x, y, w, h)
 }
@@ -3448,6 +3461,44 @@ fn strip_area(content: Rect, tree_w: i32) -> Rect {
     )
 }
 
+/// 棋盘格平铺的逐格矩形 `(x, y, w, h, is_a)`，相位锚在**视口左上角**。
+///
+/// ★ 修复：旧写法用 `x = vx - (vx % CHECKER)` 把起点按 12dp 网格向下对齐。
+/// 当视口左缘 `vx` 不是 12 的整数倍（左栏 + 1px 分隔条之后的画布左缘几乎总是如此），
+/// 首格 `x < vx`，而画布底是直接画到整窗 pixmap、`fill_rect` 不按 widget 裁剪，
+/// 于是首格越出画布左缘、压在分隔条左缘（文件列表右侧）形成一条棋盘格带——
+/// 用户报的"竖线左侧有间隔"就是这个。
+///
+/// 两处细节都要钉住：
+/// 1. 逐格矩形一律夹到 `[vx, vx+vw] × [vy, vy+vh]`，绝不越出视口；
+/// 2. 列号用 `(x - vx) / CHECKER` 且 x 从 `vx` 起（非负），不用向下对齐的网格坐标——
+///    否则 `x < vx` 时整数除法向零截断（`-4/12 == 0`）会让溢出格与邻格同色，更难发现。
+///
+/// 相位从视口左上角起算，视觉上与旧版仅整体平移整数格，交替关系不变。
+fn checker_cells(work: Rect) -> Vec<(f32, f32, f32, f32, bool)> {
+    let vx = work.x as f32;
+    let vy = work.y as f32;
+    let right = vx + work.w as f32;
+    let bottom = vy + work.h as f32;
+    let mut cells = Vec::new();
+    let mut y = vy;
+    let mut row = 0i32;
+    while y < bottom {
+        let mut x = vx;
+        let mut col = 0i32;
+        while x < right {
+            let cw = CHECKER.min(right - x);
+            let ch = CHECKER.min(bottom - y);
+            cells.push((x, y, cw, ch, (row + col) % 2 == 0));
+            x += CHECKER;
+            col += 1;
+        }
+        y += CHECKER;
+        row += 1;
+    }
+    cells
+}
+
 impl Widget for ImageCanvas {
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         // 由父容器的 `fill()` 决定尺寸，控件本身不贡献固有尺寸。
@@ -3474,7 +3525,7 @@ impl Widget for ImageCanvas {
         self.pane_geom.companion.set(Rect::new(0, 0, 0, 0));
         // 缩略图条占掉一条边（它是常驻的地，不是浮层）：摆图、悬浮层、命中测试
         // 一律用扣掉之后的 `work`——**画在哪就要点在哪**，三者共用一份几何。
-        // m253：贴底扣高、贴左扣宽（`filmstrip_left`），两根主轴共用一套格子。
+        // 条只贴底：扣高，摆图 / 命中 / 悬浮层共用同一份 `work`。
         // ── 文件树（m300）：只在压缩包层里出现，永远贴最外侧 ──
         //
         // 树是**整包一棵**（一次建全，见 `core::archive`），同一包的任意层共用 ⇒ 只有
@@ -3626,26 +3677,17 @@ impl Widget for ImageCanvas {
         //   `work_of` 自然退化成整块 `content`。`file_list_on` / `tree_on` 已随左栏一起
         //   搬走，画布这边不再判它们。
         let tree_w = 0;
-        // ★ 条占的是**树的右边**，所以"放不放得下"要按扣掉树之后的宽算——拿整块
-        //   `content.w` 去判会得出"放得下"，然后条压到树上。
         let body = strip_area(content, tree_w);
 
-        let strip_side = filmstrip::Side::from_left(self.chrome.filmstrip_left.get());
         // m269：无边框形态下 chrome 全隐，条画出来就是一块多余的浮层 ⇒ 不显示
-        // （不改配置，关掉形态后条照原样回来）。判据在 `fits` 之前，换边归零逻辑照旧走。
-        let strip_on = self.strip_on()
-            && !chrome::borderless()
-            && filmstrip::fits(strip_side, body.w as f32, content.h as f32);
-        // 条的主轴长度：底条按宽度、左条按高度——都用**扣掉树之后**那块，
-        // 因为条画的就是 [`strip_area`] 的那一条（不是 `work`，也不是整块 `content`）。
-        let strip_axis = match strip_side {
-            filmstrip::Side::Bottom => body.w as f32,
-            filmstrip::Side::Left => content.h as f32,
-        };
-        // 换边 / 关条 ⇒ 锚点归零（m258）：两个方向每屏格数不同，旧首格没有意义；
-        // 关掉再打开时"跟着当前图"才符合直觉（没人会记得上次滚到哪）。
-        let side_now = if strip_on { Some(strip_side) } else { None };
-        if self.strip_side.replace(side_now) != side_now {
+        // （不改配置，关掉形态后条照原样回来）。判据在 `fits` 之前。
+        let strip_on =
+            self.strip_on() && !chrome::borderless() && filmstrip::fits(content.h as f32);
+        // 条的主轴长度是宽度（贴左方案撤掉后不再换轴）。
+        let strip_axis = body.w as f32;
+        // 关条 ⇒ 锚点归零（m258）：关掉再打开时"跟着当前图"才符合直觉
+        // （没人会记得上次滚到哪）。
+        if self.strip_visible.replace(strip_on) != strip_on {
             self.strip_first.set(None);
             self.strip_drag.set(None);
             self.strip_dragged.set(false);
@@ -3681,8 +3723,8 @@ impl Widget for ImageCanvas {
             self.strip_drag.set(None);
             self.strip_dragged.set(false);
         }
-        let work = work_of(content, strip_on.then_some(strip_side), tree_w);
-        // m254：用户**刚**打开条 / 换了边，但窗口放不下 ⇒ 先把窗口放大到刚好放得下，
+        let work = work_of(content, strip_on, tree_w);
+        // m254：用户**刚**打开条，但窗口放不下 ⇒ 先把窗口放大到刚好放得下，
         // 下一帧条自然出现（`apply_session_flags` 只置一次请求，这里消费即清）。
         // ★ 用户自己把窗口拉小（条自动隐藏）不会被反向顶大——那种"拉不动"的窗口很讨厌。
         // 最大化时 `set_window_size` 由框架自行忽略，条先不显示，还原后自动出现。
@@ -3694,7 +3736,7 @@ impl Widget for ImageCanvas {
                 let dpi = canvas.dpi_scale().max(0.5);
                 // 要放得下的是「树 + 条 + 一点画面」，所以按扣掉树之后那块去算，
                 // 再把树宽加回来——否则窗口刚好放得下条时树又把画面挤回去。
-                let (tw, th) = filmstrip::grow_to_fit(strip_side, body.w as f32, content.h as f32);
+                let (tw, th) = filmstrip::grow_to_fit(body.w as f32, content.h as f32);
                 let tw = tw + tree_w as f32;
                 self.chrome
                     .strip_resize
@@ -3732,23 +3774,17 @@ impl Widget for ImageCanvas {
         // 逐像素合成 + alpha 下限 1），图片透明区因此透出桌面。
         if !chrome::borderless() {
             if checker_on {
-                let mut y = vy - (vy % CHECKER);
-                while y < vy + vh {
-                    let mut x = vx - (vx % CHECKER);
-                    let row = ((y - vy) / CHECKER) as i32;
-                    while x < vx + vw {
-                        let col = ((x - vx) / CHECKER) as i32;
-                        let c = if (row + col) % 2 == 0 {
-                            checker_a
-                        } else {
-                            checker_b
-                        };
-                        let w = CHECKER.min(vx + vw - x);
-                        let h = CHECKER.min(vy + vh - y);
-                        canvas.fill_rect(x, y, w, h, &Paint::fill(c));
-                        x += CHECKER;
-                    }
-                    y += CHECKER;
+                // 逐格裁剪到 work 内（见 checker_cells）：起点绝不能按 12dp 网格
+                // 向下对齐——视口左缘不是整数倍时首格会越出左边界，画到左栏右缘
+                // （竖线左侧的一条棋盘格带），实测反馈正是这条缝。
+                for (x, y, w, h, is_a) in checker_cells(work) {
+                    canvas.fill_rect(
+                        x,
+                        y,
+                        w,
+                        h,
+                        &Paint::fill(if is_a { checker_a } else { checker_b }),
+                    );
                 }
             } else {
                 canvas.fill_rect(vx, vy, vw, vh, &Paint::fill(tk::empty_bg()));
@@ -4018,7 +4054,7 @@ impl Widget for ImageCanvas {
                 work.y as f32,
                 companion_gap as f32,
                 work.h as f32,
-                &Paint::fill(tk::STROKE_DARK),
+                &Paint::fill(tk::stroke_dark()),
             );
             // ★ 不 clone 位图：这里每帧都会走到，整张 RgbaImage 深拷一次
             //   （百万像素级就是几 MB/帧）正是辅图缩放卡顿的主因。
@@ -4140,7 +4176,7 @@ impl Widget for ImageCanvas {
                 (active_rect.h - 1).max(1) as f32,
                 0.0,
                 1.0,
-                &Paint::fill(tk::STROKE_LIGHT),
+                &Paint::fill(tk::stroke_light()),
             );
         }
 
@@ -4243,7 +4279,7 @@ impl Widget for ImageCanvas {
         *self.strip_items.borrow_mut() = if strip_on {
             // 先向状态机要"这一屏该显示哪几张"（顺带为缺图的发起后台解码），
             // 再把格子摆开。m100：路径全程按引用走，一帧一个 `PathBuf` 都不克隆。
-            let cap = filmstrip::capacity(strip_side, strip_axis);
+            let cap = filmstrip::capacity(strip_axis);
             // m258：条是**独立滚动的列表**。锚点由拖动/滚轮写入；`None` 时保持老行为
             // （当前图居中，见 `strip_window_first`）。★ m260：`Some` 时条完全听用户的——
             // 当前图可以不在视野里（用户要的正是"拖到很远再点一张"）。
@@ -4256,15 +4292,14 @@ impl Widget for ImageCanvas {
             self.strip_len.set(len);
             // gallery_pos() 返回 1-based，filmstrip 内部用 0-based 索引比较，需减 1
             let cur = self.viewer.borrow().gallery_pos().saturating_sub(1);
-            // 条画在**完整 content** 的那一条上（扣掉的那条正是它占的地，用 work 就
-            // 叠回画面上了）。★ 贴左时 `work.x` 已经右移了一条宽 ⇒ 这里必须重新取
-            // `content.x` / `content.w`，不能拿上面那组 `vx`/`vw`（那是 work 的）。
-            // ★ m300：条画在 [`strip_area`] 那一块（= `content` 扣掉左边的文件树），
-            //   不是整块 `content`——否则条会压到树上、而画面又被扣掉两条宽。
-            let at = filmstrip::Placement::new(
-                strip_side,
-                (body.x as f32, body.y as f32, body.w as f32, body.h as f32),
-            )
+            // 条画在 [`strip_area`] 的那一条上（不是 `work`——用 work 就叠回画面了）。
+            // 绘制与命中共用这一份 `Placement`，两边都从同一块 `body` 推出来。
+            let at = filmstrip::Placement::new((
+                body.x as f32,
+                body.y as f32,
+                body.w as f32,
+                body.h as f32,
+            ))
             .with_tree(tree_w > 0);
             let rects = filmstrip::layout(at, n);
             // 事件回调（命中 / 拖动 / 滚轮 / 滚动指示 / 光标）要判断"指针在不在条上"：
@@ -4286,9 +4321,9 @@ impl Widget for ImageCanvas {
                 .paint(canvas, at, &slots, cur, self.strip_hover.get(), |p| {
                     v.thumb(p)
                 });
-            // 滚动指示（m258，m261 改位）：目录长于一屏才出现。底条压**条上缘**
-            // （缩略图之上，避开窗口底部那圈缩放边框）、左条压靠画面的右缘；
-            // 视觉 6dp、命中热区 16dp，不加按钮（按钮会吃掉一格且要维护四个态）。
+            // 滚动指示（m258，m261 改位）：目录长于一屏才出现。压在**条上缘**
+            // （缩略图之上，避开窗口底部那圈缩放边框）；视觉 6dp、命中热区 16dp，
+            // 不加按钮（按钮会吃掉一格且要维护四个态）。
             if let Some((track, thumb)) = filmstrip::scroll_bar(at, first, n, len) {
                 // ★ m384：与左栏文件列表、右栏信息面板**同一支画笔**（框架主题那一套）。
                 //   旧版这里用 `tk::strip_track/strip_thumb`——一套半透明白/黑的浮层色，
@@ -4356,7 +4391,7 @@ impl Widget for ImageCanvas {
                     box_h + 2.0,
                     6.0,
                     1.0,
-                    &Paint::fill(tk::STROKE_DARK),
+                    &Paint::fill(tk::stroke_dark()),
                 );
                 canvas.fill_rect(
                     x + pad,
@@ -5131,11 +5166,7 @@ impl ImageCanvas {
                 // ★ 必须排在拖图/拖窗之前：条上那一拖的语义是"翻列表"，而
                 //   `press_left` 会把它判成 PanImage（拖条却动图，老行为）。
                 if let Some(d) = self.strip_drag.get() {
-                    let delta = if d.horizontal {
-                        pos.0 - d.start.0
-                    } else {
-                        pos.1 - d.start.1
-                    };
+                    let delta = pos.0 - d.start.0;
                     if self.strip_dragged.get() || beyond_slop(d.start, pos) {
                         self.strip_dragged.set(true);
                         let max_first = self.strip_len.get().saturating_sub(self.strip_cap.get());
@@ -5397,28 +5428,21 @@ impl ImageCanvas {
                     //    用户实测的原始报障是"2dp 太细，鼠标对不准，而且滚轮也不动它"——
                     //    所以热区放到 16dp，并支持"点在轨道空白处直接跳过去"。
                     if let Some((track, thumb)) = self.strip_scroll_hit(pos) {
-                        let side = self.strip_side.get().unwrap_or(filmstrip::Side::Bottom);
-                        let horizontal = side == filmstrip::Side::Bottom;
-                        let (t0, tlen, thlen) = if horizontal {
-                            (track.x as f32, track.w as f32, thumb.w as f32)
-                        } else {
-                            (track.y as f32, track.h as f32, thumb.h as f32)
-                        };
+                        let t0 = track.x as f32;
+                        let tlen = track.w as f32;
+                        let thlen = thumb.w as f32;
                         let max_first = self.strip_len.get().saturating_sub(self.strip_cap.get());
                         let span = (tlen - thlen).max(0.0);
-                        let on_thumb = if horizontal {
-                            pos.0 >= thumb.x as f32 && pos.0 < (thumb.x + thumb.w) as f32
-                        } else {
-                            pos.1 >= thumb.y as f32 && pos.1 < (thumb.y + thumb.h) as f32
-                        };
+                        let on_thumb =
+                            pos.0 >= thumb.x as f32 && pos.0 < (thumb.x + thumb.w) as f32;
                         let first = if on_thumb {
                             self.strip_shown_first()
                         } else {
-                            scrub_jump(pos, t0, thlen, span, max_first, horizontal)
+                            scrub_jump(pos, t0, thlen, span, max_first)
                         };
                         self.strip_first.set(Some(first));
                         // 跳转之后滑块在新位置 ⇒ `thumb0` 也要跟着换，否则再拖会先弹回。
-                        // ★ 存**相对轨道原点**的偏移：`scrub_first` 按 `main - grab + thumb0`
+                        // ★ 存**相对轨道原点**的偏移：`scrub_first` 按 `x - grab + thumb0`
                         //   算行程，带绝对原点会一抓就跳十几张（2026-11-24 审计 H15）。
                         let thumb0 = if max_first > 0 && span > 0.0 {
                             (first as f32 / max_first as f32) * span
@@ -5426,11 +5450,10 @@ impl ImageCanvas {
                             0.0
                         };
                         self.strip_scrub.set(Some(StripScrub {
-                            grab_at: if horizontal { pos.0 } else { pos.1 },
+                            grab_at: pos.0,
                             thumb0,
                             span,
                             max_first,
-                            horizontal,
                         }));
                         self.strip_pressed.set(None);
                         ctx.mark_dirty();
@@ -5440,12 +5463,10 @@ impl ImageCanvas {
                     self.strip_pressed
                         .set(filmstrip::hit(&self.strip_items.borrow(), pos));
                     if self.strip_scrollable() {
-                        let side = self.strip_side.get().unwrap_or(filmstrip::Side::Bottom);
                         self.strip_drag.set(Some(StripDrag {
                             start: pos,
                             first: self.strip_shown_first(),
-                            pitch: filmstrip::pitch(side, &self.strip_items.borrow()[..]),
-                            horizontal: side == filmstrip::Side::Bottom,
+                            pitch: filmstrip::pitch(&self.strip_items.borrow()[..]),
                         }));
                         self.strip_dragged.set(false);
                     }
@@ -5907,6 +5928,38 @@ fn exec_action(
             }
             true
         }
+        // WASD 平移（m387 / C1）：sy=+1 是「看上方」（图像下移），sx 左/右为 -1/+1。
+        // 平移是唯一平移入口，夹取、边界比较与重渲标记都收在 viewer 的 pan_nudge 里；
+        // 其返回值「画面是否真的变了」已在内部按 must_use 规则处理（变化时 mark_region_need），
+        // 这里用 `_` 接住，不吞语义也不留未用变量。
+        Action::PanUp => {
+            let _ = viewer.borrow_mut().pan_nudge(0.0, 1.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanDown => {
+            let _ = viewer.borrow_mut().pan_nudge(0.0, -1.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanLeft => {
+            let _ = viewer.borrow_mut().pan_nudge(-1.0, 0.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
+        Action::PanRight => {
+            let _ = viewer.borrow_mut().pan_nudge(1.0, 0.0);
+            if let Some(ctx) = ctx {
+                ctx.mark_dirty();
+            }
+            true
+        }
         Action::First => {
             viewer.borrow_mut().jump(Jump::First);
             true
@@ -6000,15 +6053,6 @@ fn exec_action(
             viewer
                 .borrow_mut()
                 .step_anim(if paired { pair as i32 } else { 1 });
-            true
-        }
-        // WASD 平移（m216）：一记一步，范围与拖动共用同一份钳位（`pan_limits`）。
-        // 连按到边随做随撤（用户实测不好用，m216 同日），不再有状态机与轮询兜底。
-        // 返回 `true` = 已消费，画布不再让 `App::on_shortcut` 重复走一遍——透传
-        // 返回值的历史教训见 FramePrev 上方。
-        Action::PanUp | Action::PanLeft | Action::PanDown | Action::PanRight => {
-            let (sx, sy) = Chrome::wasd_signs(wasd_dir(a));
-            let _ = viewer.borrow_mut().pan_nudge(sx, sy);
             true
         }
         // 缩略图条：会话态开关（m53 起落盘，见 `persist_session`）。
@@ -6606,7 +6650,8 @@ fn system_body(h: &Handles) -> Element {
     }
 
     /// m262 / m327：界面七项自己是一条轴、不画分隔线；「画面 ▸」把浮条九颗与
-    /// 拖图/放映分成两段，中间**只许一条线**。三态档位必须走共用轴，不许就地硬编码。
+    /// 拖图/放映分成两段，中间**只许一条线**。缩略图条撤掉三态后必须是直接勾选，
+    /// 不许再冒出子菜单。
     #[test]
     fn view_and_ops_groups_keep_one_separator_each() {
         let src = production_src();
@@ -6627,18 +6672,14 @@ fn system_body(h: &Handles) -> Element {
             1,
             "「画面 ▸」只许一条线：浮条九颗 ── 拖图/放映"
         );
-        assert!(body.contains("settings::FILMSTRIP_POS"), "标签要取共用表");
+        assert!(body.contains("\"缩略图条\""), "界面组里要有缩略图条");
         assert!(
-            body.contains("settings::filmstrip_index"),
-            "当前档要取共用翻译"
+            body.contains("it.checkable = true"),
+            "开关两态直接用勾选，不再套子菜单"
         );
         assert!(
-            body.contains("settings::filmstrip_bools"),
-            "写回要取共用翻译"
-        );
-        assert!(
-            !body.contains("(0usize, \"关闭\")"),
-            "不许在菜单里再硬编码一份三态表"
+            !body.contains("MenuItem::submenu(\"缩略图条\""),
+            "三态子菜单已经撤掉，不许回来"
         );
     }
 
@@ -6988,7 +7029,6 @@ fn system_body(h: &Handles) -> Element {
             thumb0: 40.0,
             span: 300.0,
             max_first: 90,
-            horizontal: true,
         };
         // 指针不动 ⇒ 滑块不动（40/300×90 = 12）。
         assert_eq!(scrub_first(&s, (100.0, 0.0)), 12);
@@ -6998,25 +7038,17 @@ fn system_body(h: &Handles) -> Element {
         // 行程为 0（滑块占满轨道）⇒ 恒 0，不除零。
         let zero = StripScrub { span: 0.0, ..s };
         assert_eq!(scrub_first(&zero, (500.0, 0.0)), 0);
-        // 竖排看纵轴。
-        let v = StripScrub {
-            horizontal: false,
-            ..s
-        };
-        assert_eq!(scrub_first(&v, (0.0, 400.0)), 90);
     }
 
     /// ★ m259：点轨道空白 —— 滑块中心落到指针处（与拖动共用同一套行程映射）。
     #[test]
     fn clicking_the_track_jumps_to_that_spot() {
         // 轨道从 100 起、长 300，滑块宽 60 ⇒ 行程 240。
-        assert_eq!(scrub_jump((100.0, 0.0), 100.0, 60.0, 240.0, 90, true), 0);
-        assert_eq!(scrub_jump((400.0, 0.0), 100.0, 60.0, 240.0, 90, true), 90);
+        assert_eq!(scrub_jump((100.0, 0.0), 100.0, 60.0, 240.0, 90), 0);
+        assert_eq!(scrub_jump((400.0, 0.0), 100.0, 60.0, 240.0, 90), 90);
         // 中点 ⇒ 一半（浮点取整容 1 格）。
-        let mid = scrub_jump((250.0, 0.0), 100.0, 60.0, 240.0, 90, true);
+        let mid = scrub_jump((250.0, 0.0), 100.0, 60.0, 240.0, 90);
         assert!((44..=46).contains(&mid), "中点应在 45 附近，实际 {mid}");
-        // 竖排看纵轴。
-        assert_eq!(scrub_jump((0.0, 400.0), 100.0, 60.0, 240.0, 90, false), 90);
     }
 
     /// ★ m258 接线钉子：条内左键必须**先**被条接管，不许落到 `press_left`。
@@ -7494,6 +7526,56 @@ fn system_body(h: &Handles) -> Element {
             sub.iter().filter(|it| !it.separator).all(|it| it.checkable),
             "五项都要留勾选列"
         );
+    }
+
+    /// 棋盘格逐格必须严格落在视口内——视口左缘不是 12dp 整数倍时，
+    /// 旧写法 `x = vx - vx % CHECKER` 的首格会越出左边界压到分隔条上，
+    /// 表现就是文件列表与看图区之间那条"竖线左侧的棋盘格带"。
+    #[test]
+    fn checker_cells_never_bleed_outside_viewport() {
+        // 覆盖报障形状（左侧有栏、vx 非 12 倍数）与整窗情形（vx=0）。
+        for (x, y, w, h) in [(166, 30, 470, 500), (1, 1, 319, 257), (0, 0, 800, 600)] {
+            let work = Rect::new(x, y, w, h);
+            let cells = checker_cells(work);
+            assert!(!cells.is_empty(), "{work:?}: 空视口不该有格子");
+            for (cx, cy, cw, ch, _) in &cells {
+                assert!(*cx >= x as f32, "{work:?}: 格子 {cx},{cy} 越过左边界");
+                assert!(*cy >= y as f32, "{work:?}: 格子 {cx},{cy} 越过上边界");
+                assert!(
+                    *cx + *cw <= (x + w) as f32 + 0.001,
+                    "{work:?}: 格子右缘出界"
+                );
+                assert!(
+                    *cy + *ch <= (y + h) as f32 + 0.001,
+                    "{work:?}: 格子上/下缘出界"
+                );
+            }
+            // 首格必须正好贴视口左上角，不能向下对齐到网格而偏移出去。
+            let (fx, fy, _, _, is_a) = cells[0];
+            assert_eq!((fx, fy), (x as f32, y as f32), "首格必须锚在视口左上角");
+            assert!(is_a, "首格恒为 checker_a，保证相位稳定");
+        }
+    }
+
+    /// 相邻格深浅交替：同一行左右相邻、同一列上下相邻都必须异色。
+    /// 钉住相位——避免哪天又把列号改成向下对齐网格坐标，让负数截断破坏交替。
+    #[test]
+    fn checker_cells_alternate_in_both_axes() {
+        let cells = checker_cells(Rect::new(166, 30, 470, 500));
+        for (x, y, _, _, is_a) in &cells {
+            if let Some((_, _, _, _, right_a)) = cells
+                .iter()
+                .find(|(nx, ny, _, _, _)| (*nx - *x - CHECKER).abs() < 0.01 && ny == y)
+            {
+                assert_ne!(is_a, right_a, "({x},{y}) 的右邻应异色");
+            }
+            if let Some((_, _, _, _, down_a)) = cells
+                .iter()
+                .find(|(nx, ny, _, _, _)| (*ny - *y - CHECKER).abs() < 0.01 && nx == x)
+            {
+                assert_ne!(is_a, down_a, "({x},{y}) 的下邻应异色");
+            }
+        }
     }
 
     /// 鸟瞰盒必须在**右下角**，且始终整个落在视口内。
@@ -8652,39 +8734,29 @@ fn system_body(h: &Handles) -> Element {
         );
     }
 
-    /// ★ m253：条换边之后，「扣哪一维」只许由 `work_of` 一处分派。
-    ///
-    /// 两边都必须从**完整 content** 推导：底条占满宽、左条占满高。这条钉子盯的是
-    /// "拿 work 再扣一次"那类错——那种错在底条上看不出来（work 宽 == content 宽），
-    /// 一贴左就立刻把画面扣窄两条。
+    /// ★ 条只扣高，不扣宽。钉子盯的是"拿 work 再扣一次"那类错——那样画面会被
+    /// 扣掉两条高，条也画不进自己那块地。
     #[test]
-    fn strip_side_decides_which_dimension_is_taken() {
+    fn strip_takes_height_only() {
         let c = Rect::new(10, 20, 900, 700);
 
-        let b = work_of(c, Some(filmstrip::Side::Bottom), 0);
-        assert_eq!((b.x, b.y, b.w), (10, 20, 900), "底条只扣高，宽度原样");
+        let b = work_of(c, true, 0);
+        assert_eq!((b.x, b.y, b.w), (10, 20, 900), "条只扣高，宽度原样");
         assert_eq!(b.h, 700 - filmstrip::STRIP_H as i32);
         assert_eq!(b.x + b.w, c.x + c.w);
 
-        let l = work_of(c, Some(filmstrip::Side::Left), 0);
-        assert_eq!((l.y, l.h), (20, 700), "左条只扣宽，高度原样");
-        assert_eq!(l.x, 10 + filmstrip::STRIP_W as i32, "画面要让出左边一条");
-        assert_eq!(l.w, 900 - filmstrip::STRIP_W as i32);
-        assert_eq!(l.y + l.h, c.y + c.h);
-
         // 没有条时原样还回去。
-        let none = work_of(c, None, 0);
+        let none = work_of(c, false, 0);
         assert_eq!((none.x, none.y, none.w, none.h), (10, 20, 900, 700));
 
-        // 极端窄窗：扣到最后不许出现 0 宽/0 高（除零会造出 NaN 坐标）。
+        // 极端矮窗：扣到最后不许出现 0 高（除零会造出 NaN 坐标）。
         let tiny = Rect::new(0, 0, 10, 10);
-        assert!(work_of(tiny, Some(filmstrip::Side::Left), 0).w >= 1);
-        assert!(work_of(tiny, Some(filmstrip::Side::Bottom), 0).h >= 1);
-        assert!(work_of(tiny, None, 0).w >= 1);
+        assert!(work_of(tiny, true, 0).h >= 1);
+        assert!(work_of(tiny, false, 0).h >= 1);
     }
 
-    /// m300：文件树在**最外侧**，条在它右边。树和条同时开时必须各扣一条、互不重叠
-    /// ——早先两边各自从 `content` 扣一遍，条就会压在树上、而画面被扣掉两条宽。
+    /// m300：文件树在**最外侧**，条和画面从它右边那块地推导。两者只扣各自的轴，
+    /// 早先两边各自从 `content` 扣一遍时，条会压到树上。
     #[test]
     fn tree_sits_outside_the_strip_and_both_are_taken_out() {
         let c = Rect::new(10, 20, 900, 700);
@@ -8692,32 +8764,14 @@ fn system_body(h: &Handles) -> Element {
         let body = strip_area(c, tw);
         assert_eq!((body.x, body.w), (10 + 180, 900 - 180), "树占最外侧那一条");
 
-        // 条贴左：条在树右边，画面再往右让一条 —— 两条互不重叠。
-        let w = work_of(c, Some(filmstrip::Side::Left), tw);
-        assert_eq!(w.x, 10 + 180 + filmstrip::STRIP_W as i32);
-        assert_eq!(w.w, 900 - 180 - filmstrip::STRIP_W as i32);
-        assert_eq!(w.h, 700, "左条不扣高");
-        assert!(
-            w.x >= body.x + filmstrip::STRIP_W as i32,
-            "条的右缘必须已经越过树"
-        );
-
-        // 条贴底：两者正交，画面只扣宽（树）和高（条）。
-        let w = work_of(c, Some(filmstrip::Side::Bottom), tw);
-        assert_eq!(w.x, 10 + 180);
-        assert_eq!(w.w, 900 - 180);
+        let w = work_of(c, true, tw);
+        assert_eq!(w.x, body.x, "底条不动画面左缘");
+        assert_eq!(w.w, body.w);
         assert_eq!(w.h, 700 - filmstrip::STRIP_H as i32);
         assert_eq!(w.y, 20);
-
-        // 没有树时逐字节等于 m300 之前的行为。
-        assert_eq!(
-            work_of(c, Some(filmstrip::Side::Left), 0),
-            filmstrip_work_of_old(c, filmstrip::Side::Left)
-        );
     }
 
     /// 树必须整体待在画面左缘之外：它和画面、缩略图条三者不许有任何一个像素重叠。
-    /// 这条是 m300 布局的负向臂——早先两边各自从 `content` 扣一遍时，条会压到树上。
     #[test]
     fn the_tree_panel_never_overlaps_the_view_or_the_strip() {
         let c = Rect::new(0, 0, 900, 700);
@@ -8725,33 +8779,12 @@ fn system_body(h: &Handles) -> Element {
         let p = tree::panel(c, tw as f32);
         let area = strip_area(c, tw);
         assert_eq!(p.right(), area.x, "树的右缘正好是「条 + 画面」那条的起点");
-        let w = work_of(c, Some(filmstrip::Side::Left), tw);
-        assert!(p.right() <= w.x, "树必须整体在画面左缘之外");
-        // 底条时画面起点紧贴树右缘（正交，不额外让宽）。
-        let wb = work_of(c, Some(filmstrip::Side::Bottom), tw);
-        assert_eq!(wb.x, p.right());
+        let wb = work_of(c, true, tw);
+        assert_eq!(wb.x, p.right(), "画面起点紧贴树右缘，不额外让宽");
     }
 
     // m382：树 / 文件列表的点击与锁定行为已搬进 `ui::files_panel::FilePanel`，对应的
     // 两条用例随之迁到那里（`tree_click_is_swallowed` / `reset_interaction_clears_hover`）。
-
-    /// m300 之前的算式原样抄一份：树宽为 0 时新实现必须与它完全一致。
-    fn filmstrip_work_of_old(content: Rect, side: filmstrip::Side) -> Rect {
-        match side {
-            filmstrip::Side::Bottom => Rect::new(
-                content.x,
-                content.y,
-                content.w,
-                (content.h as f32 - filmstrip::STRIP_H).max(1.0) as i32,
-            ),
-            filmstrip::Side::Left => Rect::new(
-                content.x + filmstrip::STRIP_W as i32,
-                content.y,
-                (content.w as f32 - filmstrip::STRIP_W).max(1.0) as i32,
-                content.h,
-            ),
-        }
-    }
 
     /// 缩略图格里的任何一点都不许被当成工具栏按钮——条开着时命中区下沉 96px
     /// 正好压进格子里（报障：点缩略图反而触发工具栏按钮，chrome 命中抢先于条）。
@@ -8760,8 +8793,8 @@ fn system_body(h: &Handles) -> Element {
         let canvas = strip_canvas();
         // `paint` 把格子摆在「完整视口」底部：与它同一份 view。
         let items = filmstrip::layout(
-            filmstrip::Placement::new(filmstrip::Side::Bottom, (0.0, 0.0, 800.0, 600.0)),
-            filmstrip::capacity(filmstrip::Side::Bottom, 800.0),
+            filmstrip::Placement::new((0.0, 0.0, 800.0, 600.0)),
+            filmstrip::capacity(800.0),
         );
         assert!(!items.is_empty());
         for (i, r) in items.iter().enumerate() {
@@ -9012,6 +9045,45 @@ fn system_body(h: &Handles) -> Element {
         assert!(w >= 1 && h >= 1, "极小 pane 不许算出 0×0");
     }
 
+    /// m380：辅图 = "第二看图窗"，放大 >100% 时与主图同口径保持硬边。
+    ///
+    /// 源码级接线钉子：两个看图窗（main_img / comp_img）必须都声明 `pixelated`，
+    /// 鸟瞰（nav_img）与缩略图条必须都不声明——漏加辅图会重演"同一张图两窗观感不一"，
+    /// 顺手给鸟瞰加上则会把展示性拉伸变成锯齿。两个方向都钉，改一行就红。
+    /// 走源码文本而非构造 `ImageCanvas`：后者要拽起 viewer/chrome 一整套，
+    /// 而这里要钉的正是"构造语句里有没有那个方法调用"本身。
+    #[test]
+    fn companion_uses_pixelated_like_main_and_birdseye_does_not() {
+        let src = code_lines(production_src());
+        // 只取 `RefCell::new(` 那条构造语句：字段声明行（`main_img: RefCell<ImageCache>,`）
+        // 同名但不含标志，取错就成假绿。
+        let ctor = |field: &str| -> String {
+            src.lines()
+                .find(|l| l.trim_start().starts_with(field) && l.contains("RefCell::new("))
+                .unwrap_or_else(|| panic!("找不到 {field} 的构造语句"))
+                .to_string()
+        };
+        for field in ["main_img:", "comp_img:"] {
+            let line = ctor(field);
+            assert!(
+                line.contains(".pixelated()"),
+                "{field} 是看图窗的纹理缓存，必须声明 .pixelated()：{line}"
+            );
+        }
+        let nav = ctor("nav_img:");
+        assert!(
+            !nav.contains(".pixelated()"),
+            "nav_img 是展示性拉伸，不该声明 .pixelated()：{nav}"
+        );
+        // filmstrip 走的是 `ImageCache::new()`，同属"不该置"的一档；钉住它用的构造器
+        // 没被连坐改掉（全仓把 new() 一刀切成 pixelated() 时上面两条仍绿，这里会红）。
+        let strip = code_lines(include_str!("filmstrip.rs"));
+        assert!(
+            strip.contains("(ImageCache::new(), 0)"),
+            "缩略图条仍是展示性拉伸，不该改用 pixelated"
+        );
+    }
+
     // m374：浏览目录回退优先级 —— 当前图目录 > 最近文件目录 > exe 目录。
     #[test]
     fn browse_dir_priority() {
@@ -9072,5 +9144,41 @@ fn system_body(h: &Handles) -> Element {
         assert_eq!(follow_cursor(3, 5, 10), 3);
         // cap=0 视作 1，不 panic。
         assert_eq!(follow_cursor(4, 0, 0), 4);
+    }
+
+    // m387：WASD 平移接线 —— `exec_action` 是键与菜单的唯一分发入口，四个 Pan* 分支必须
+    // 存在、各调 viewer 的 pan_nudge，且顺序在 Slideshow 之后、First 之前（避免分支被删或顺序错）。
+    #[test]
+    fn wasd_pan_wiring_is_present_in_exec_action() {
+        let src = production_src();
+        let slideshow = src
+            .find("Action::Slideshow =>")
+            .unwrap_or_else(|| panic!("Slideshow 分支"));
+        let first = src
+            .find("Action::First =>")
+            .unwrap_or_else(|| panic!("First 分支"));
+        for sym in [
+            "Action::PanUp",
+            "Action::PanLeft",
+            "Action::PanDown",
+            "Action::PanRight",
+        ] {
+            // 在 [Slideshow, First] 区间内定位分支起始：`Action::X =>` 子串也可能出现在其它
+            // pipe 行（如工具栏动作列表），必须在区间内取，才指向 exec_action 的 Pan* 分支。
+            let rel = src
+                [slideshow..first]
+                .find(&format!("{sym} =>"))
+                .unwrap_or_else(|| panic!("exec_action 缺 {sym} 分支"));
+            let at = slideshow + rel;
+            // pan_nudge 必须出现在该分支之后（分支内调用）。
+            let rel = src[at..].find("pan_nudge").unwrap_or_else(|| panic!("{sym} 分支没有调用 pan_nudge"));
+            let after = at + rel;
+            assert!(after > at, "{sym} 分支里没有调用 pan_nudge");
+            // 顺序：Slideshow 之后、First 之前。
+            assert!(
+                slideshow < at && at < first,
+                "{sym} 分支顺序应在 Slideshow 与 First 之间"
+            );
+        }
     }
 }

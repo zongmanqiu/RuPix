@@ -18,7 +18,6 @@ param(
     [string]$Tag = 'badge',
     [int]$WindowW = 800,
     [int]$WindowH = 600,
-    [int]$Left = 1,
     [int]$WheelSteps = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -51,7 +50,7 @@ $env:RUPIX_DECODERS_DIR = Join-Path $build 'decoders'
     'decoders_preferred=', 'decoders_disabled=',
     ('window_w={0}' -f $WindowW), ('window_h={0}' -f $WindowH), 'init_window=0',
     'opacity=100', 'checker=0', 'stay_on_top=0',
-    'filmstrip=1', ('filmstrip_left={0}' -f $Left)
+    'filmstrip=1'
 ) | Set-Content -Path (Join-Path $exeRoot 'rupix.ini') -Encoding ascii
 
 $pre = @(Get-Process -Name rupix -ErrorAction SilentlyContinue)
@@ -111,18 +110,12 @@ try {
     $out = "E:\tmp\AI.Agent\RuPix\.temp\strip_{0}.png" -f $Tag
     $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
     # The digit is about 10dp tall - unreadable at 1:1 in any screenshot review, so
-    # dump a 4x nearest-neighbour zoom of the strip as well. Follow the strip side:
-    # bottom strip -> bottom band, left strip -> left column (m261).
+    # dump a 4x nearest-neighbour zoom of the strip's bottom band as well.
+    # Left-side placement was retired in 2026-12-12; the strip always hugs the bottom.
     [int]$cropX = 0
-    [int]$cropY = 0
-    if ($Left -eq 0) {
-        [int]$cropW = [Math]::Min(600, $w)
-        [int]$cropH = [Math]::Min(120, $ht)
-        $cropY = $ht - $cropH
-    } else {
-        [int]$cropW = [Math]::Min(130, $w)
-        [int]$cropH = [Math]::Min(320, $ht)
-    }
+    [int]$cropW = [Math]::Min(600, $w)
+    [int]$cropH = [Math]::Min(120, $ht)
+    [int]$cropY = $ht - $cropH
     $zoom = New-Object System.Drawing.Bitmap ($cropW * 4), ($cropH * 4)
     $zg = [System.Drawing.Graphics]::FromImage($zoom)
     $zg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor

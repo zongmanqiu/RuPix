@@ -151,31 +151,6 @@ impl Card {
     }
 }
 
-/// 缩略图条三态的标签（m262）：设置页下拉与右键「界面 ▸ → 缩略图条」**共用这一根轴**，
-/// 下标就是档位。配置层仍是 `filmstrip` + `filmstrip_left` 两个 bool ini 键，
-/// 翻译只在这两个函数里发生一次，两处 UI 不许各写一套。
-pub(crate) const FILMSTRIP_POS: [&str; 3] = ["关闭", "下方", "左侧"];
-
-/// 两个 ini 键 → 三态下标。关条时 `filmstrip_left` 留着上次选的边。
-pub(crate) fn filmstrip_index(c: &Config) -> usize {
-    if !c.filmstrip {
-        0
-    } else if c.filmstrip_left {
-        2
-    } else {
-        1
-    }
-}
-
-/// 三态下标 → 两个 ini 键。选位置必然把条打开（0 才关）。
-pub(crate) fn filmstrip_bools(idx: usize) -> (bool, bool) {
-    match idx {
-        0 => (false, false),
-        2 => (true, true),
-        _ => (true, false),
-    }
-}
-
 /// 设置窗全部控件信号的句柄。
 #[derive(Clone, Copy)]
 pub struct Handles {
@@ -183,13 +158,9 @@ pub struct Handles {
     pub minimal_mode: Signal<bool>,
     /// 棋盘格透明背景（ini 键 checker；m53 起落盘，勾选即时作用于当前窗口）。
     pub checker: Signal<bool>,
-    /// 缩略图条**三态**（m262：0 = 关闭 / 1 = 下方 / 2 = 左侧）。
-    ///
-    /// 下标即 [`FILMSTRIP_POS`] 的项序；设置页下拉与右键子菜单共用，不再各写一套枚举。
-    /// 写盘仍折成 `filmstrip` + `filmstrip_left` 两个 bool（[`filmstrip_index`] /
-    /// [`filmstrip_bools`]），配置层与 `runtime::apply_session_flags` 一个字没改。
-    /// 关条时 `filmstrip_left` 留着上次选的边，快捷键 T 再开就回到那边。
-    pub filmstrip_pos: Signal<usize>,
+    /// 缩略图条开关（ini 键 `filmstrip`）。设置页勾选与右键同一位，
+    /// 快捷键 T 也切这一位；位置固定贴底，不再有第二档。
+    pub filmstrip: Signal<bool>,
     pub long_fit: Signal<bool>,
     pub dcb: Signal<usize>,
     /// 「幻灯片间隔（秒）」文本框（ini 键 slide_interval）。
@@ -373,10 +344,7 @@ impl Handles {
         set(&mut dirty, &mut c.stay_on_top, self.stay.get());
         set(&mut dirty, &mut c.minimal_mode, self.minimal_mode.get());
         set(&mut dirty, &mut c.checker, self.checker.get());
-        // m262：三选一一根轴折成两个 ini 键；选位置必然把条打开。
-        let (film, left) = filmstrip_bools(self.filmstrip_pos.get());
-        set(&mut dirty, &mut c.filmstrip, film);
-        set(&mut dirty, &mut c.filmstrip_left, left);
+        set(&mut dirty, &mut c.filmstrip, self.filmstrip.get());
         set(&mut dirty, &mut c.long_image_fit, self.long_fit.get());
         let dcb = DblClick::from_index(self.dcb.get() as i64);
         if c.dbl_click != dcb {
@@ -510,6 +478,9 @@ impl Handles {
         let th = UiTheme::from_ui_index(self.ui_theme.get());
         if c.ui_theme != th {
             c.ui_theme = th;
+            // 下拉切深浅 = 切到对应内置方案：同步 theme.name，避免停在自定义文件名上
+            // 却用了另一档的深浅（菜单选的自定义方案仍以菜单为准）。
+            c.theme_name = th.id().to_string();
             dirty = true;
         }
         // ini 键：download_source（选项页「下载源」，0 = Gitee / 1 = GitHub）。
@@ -594,7 +565,7 @@ impl Handles {
                 slot.set(v);
             }
         };
-        put_u(&self.filmstrip_pos, filmstrip_index(c));
+        put_b(&self.filmstrip, c.filmstrip);
         put_u(&self.dcb, c.dbl_click.index() as usize);
         put_u(&self.anim_speed, c.anim_speed.ui_index());
         put_u(&self.wheel, c.wheel.index() as usize);
@@ -903,7 +874,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             stay: sig(c.stay_on_top),
             minimal_mode: sig(c.minimal_mode),
             checker: sig(c.checker),
-            filmstrip_pos: signal(filmstrip_index(&c)),
+            filmstrip: sig(c.filmstrip),
             long_fit: sig(c.long_image_fit),
             dcb: signal(c.dbl_click.index() as usize),
             slide_secs: signal(c.slide_interval.to_string()),
@@ -1263,48 +1234,25 @@ pub fn open_settings(ctx: &mut EventCtx, config: &Rc<RefCell<Config>>, hub: &Hub
 pub(crate) mod tests {
     use super::*;
 
-    /// m262：缩略图条三选一是**一根轴**，两个 ini 键与两处 UI 之间只许有一份翻译。
-    ///
-    /// 负向验证：把 0 当「下方」、1 当「左侧」的旧二选一写法，第 0 档就红；
-    /// 把 push 写回 `c.filmstrip_left as usize`，左侧那档也红。
+    /// 缩略图条是**一根 bool**：设置页勾选、右键勾选、快捷键 T 与 ini 都写同一位。
+    /// 从反着的初值出发验证 sync 真的翻过来，再验证 push 把配置原样填回信号。
     #[test]
-    fn filmstrip_tristate_roundtrips_through_two_ini_keys() {
-        for idx in 0..3 {
-            let (film, left) = filmstrip_bools(idx);
+    fn filmstrip_toggle_roundtrips_through_the_ini_key() {
+        for film in [false, true] {
             let mut c = Config {
                 filmstrip: !film,
-                filmstrip_left: !left,
                 ..Default::default()
             };
-
-            // sync：UI 信号 → 配置（从反着的初值出发，必须真的翻过来）
             let h = test_handles();
-            h.filmstrip_pos.set(idx);
+            h.filmstrip.set(film);
             let _ = h.sync(&mut c);
-            assert_eq!(
-                (c.filmstrip, c.filmstrip_left),
-                (film, left),
-                "sync 档位 {idx}"
-            );
+            assert_eq!(c.filmstrip, film, "sync 勾选态 {film}");
 
-            // 配置 → 档位 → push 回 UI 信号，三处同值
-            assert_eq!(filmstrip_index(&c), idx, "两个 ini 键 → 档位 {idx}");
             let h2 = test_handles();
-            h2.filmstrip_pos.set(99);
+            h2.filmstrip.set(!film);
             h2.push(&c);
-            assert_eq!(h2.filmstrip_pos.get(), idx, "push 档位 {idx}");
+            assert_eq!(h2.filmstrip.get(), film, "push 勾选态 {film}");
         }
-        // 快捷键 T 只翻 filmstrip：关掉再开必须回到原来那一侧，不许掉回「下方」。
-        let mut c = Config {
-            filmstrip: true,
-            filmstrip_left: true,
-            ..Default::default()
-        };
-        assert_eq!(filmstrip_index(&c), 2);
-        c.filmstrip = false;
-        assert_eq!(filmstrip_index(&c), 0);
-        c.filmstrip = true;
-        assert_eq!(filmstrip_index(&c), 2, "关了再开要回到左侧");
     }
 
     /// 布局用例共用的一套信号：取值与真实配置无关，只用来把整页的 widget 树建出来。
@@ -1317,7 +1265,7 @@ pub(crate) mod tests {
             stay: sig(false),
             minimal_mode: sig(false),
             checker: sig(false),
-            filmstrip_pos: signal(0),
+            filmstrip: sig(false),
             long_fit: sig(false),
             dcb: signal(0),
             slide_secs: signal("3".into()),
@@ -1607,6 +1555,7 @@ pub(crate) mod tests {
         //   整页 20→21 行。
         // m334：看图卡 5→6（新增「动图/文档自动播放」），整页 21→22 行。
         // m335：速度行与「幻灯片间隔」交换，行数不变。
+        // 2026-12-12：撤掉贴左方案，缩略图条三选一改回勾选——仍是同一行，行数不变。
         let want = [6, 6, 8, 2];
         let mut rows = 0;
         for (i, (card, n)) in cards.iter().zip(want).enumerate() {

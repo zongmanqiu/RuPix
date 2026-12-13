@@ -164,7 +164,7 @@ fn checker_base_plus_half(c: &mut SkiaCanvas<'_>, vx: f32, vy: f32, vw: f32, vh:
 /// ★ 不含 `viewer.thumb_window()` 与 `viewer.thumb()`（那要活的 Gallery 状态机，探针够不着），
 /// 所以这条读数是**下界**，不是这段代码的全部代价。
 fn strip_rebuild(vw: f32, paths: &[PathBuf]) -> (Vec<(usize, Rect)>, usize) {
-    let cap = rupix_lib::ui::filmstrip::capacity(rupix_lib::ui::filmstrip::Side::Bottom, vw);
+    let cap = rupix_lib::ui::filmstrip::capacity(vw);
     let picked: Vec<(usize, PathBuf)> = paths
         .iter()
         .take(cap)
@@ -177,10 +177,7 @@ fn strip_rebuild(vw: f32, paths: &[PathBuf]) -> (Vec<(usize, Rect)>, usize) {
     // 这份克隆在后面确实没人读——不钉住它，优化器把整段循环当死码删掉，臂就空跑了。
     std::hint::black_box(&owned);
     let rects = rupix_lib::ui::filmstrip::layout(
-        rupix_lib::ui::filmstrip::Placement::new(
-            rupix_lib::ui::filmstrip::Side::Bottom,
-            (0.0, 0.0, vw, 600.0),
-        ),
+        rupix_lib::ui::filmstrip::Placement::new((0.0, 0.0, vw, 600.0)),
         picked.len(),
     );
     let items: Vec<(usize, Rect)> = picked
@@ -196,13 +193,10 @@ fn strip_rebuild(vw: f32, paths: &[PathBuf]) -> (Vec<(usize, Rect)>, usize) {
 /// 留着旧形状不是怀旧——两臂之差才是本轮删掉的那笔；而且 `strip_items`（命中测试的
 /// 账本）在两臂里都照建，这条臂没有靠"少做别的事"充数。
 fn strip_rebuild_by_ref(vw: f32, paths: &[PathBuf]) -> (Vec<(usize, Rect)>, usize) {
-    let cap = rupix_lib::ui::filmstrip::capacity(rupix_lib::ui::filmstrip::Side::Bottom, vw);
+    let cap = rupix_lib::ui::filmstrip::capacity(vw);
     let n = cap.min(paths.len());
     let rects = rupix_lib::ui::filmstrip::layout(
-        rupix_lib::ui::filmstrip::Placement::new(
-            rupix_lib::ui::filmstrip::Side::Bottom,
-            (0.0, 0.0, vw, 600.0),
-        ),
+        rupix_lib::ui::filmstrip::Placement::new((0.0, 0.0, vw, 600.0)),
         n,
     );
     let slots: Vec<rupix_lib::ui::filmstrip::Slot<'_>> = (0..n)

@@ -1162,6 +1162,12 @@ pub struct MenuItem {
     /// 标签里首个匹配的字符画下划线；标签里没有这个字母（中文标签常见）就只响应按键、
     /// 不画线——习惯写法是 `"复制(C)"` 配 `.mnemonic('C')`，括号里的字母自然被画上线。
     pub mnemonic: Option<char>,
+    /// 本项子菜单展开后的**最大可视行数**（超出滚动）。
+    ///
+    /// ★ RuPix 补丁 032：全局 `MENU_MAX_H` 管所有菜单，但「最近 ▸」这类可能上百条的
+    /// 子菜单需要单独限高（用户口径：只显示 7 行、其余滚动）。`None` = 沿用全局上限。
+    /// 只作用于**本项展开的那一子级**，不影响父级与更深层的菜单。
+    pub max_rows: Option<usize>,
 }
 
 /// 把标签按助记字母切成 `(前缀, 该字符, 后缀)`：首个不分大小写匹配的字符处。
@@ -1203,6 +1209,7 @@ impl MenuItem {
             stay_open: false,
             intent: None,
             mnemonic: None,
+            max_rows: None,
         }
     }
     /// 便捷构造：标签 + 合成按键。
@@ -1244,6 +1251,12 @@ impl MenuItem {
             submenu: items,
             ..Self::base(noop_action())
         }
+    }
+    /// 限制**本项子菜单**展开后的最大可视行数（超出部分滚动）。
+    /// 见字段 [`MenuItem::max_rows`]；★ RuPix 补丁 032。
+    pub fn max_rows(mut self, rows: usize) -> Self {
+        self.max_rows = Some(rows);
+        self
     }
     /// 设置语义色（字段见 [`MenuItem::intent`] 的文档）。
     pub fn intent(mut self, intent: crate::theme::Intent) -> Self {

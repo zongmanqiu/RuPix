@@ -53,7 +53,6 @@ use super::tokens::{
     to_color, BG, DIALOG_PAD, GAP, PAGE_TOP_MARGIN, ROW_H, TEXT_ACCENT, TEXT_SECONDARY,
 };
 use crate::core::config::Config;
-use crate::core::formats;
 use crate::platform::association;
 
 /// 网格一列的格宽：后缀名 ≤5 字符，130 px 富余；620 窗宽 − 16 左衬 ≈ 4 列整。
@@ -63,19 +62,31 @@ const GRID_ROW_H: i32 = 30;
 /// 列数（4 = 一屏 30 行 × 4 ≈ 120 项，余下靠搜索与滚动）。
 const COLS: usize = 4;
 
+/// 关联窗的后缀全集：内置矢量（svg/svgz）∪ 解码器自述，规范化后排序去重。
+///
+/// ★ 曾只取 `formats::declared_exts()`（解码器自述并集），而内置 resvg 认领的
+///   `svg`/`svgz` 不在那份清单里——结果关联窗里根本没有 svg 可勾，用户没法把
+///   `.svg` 关联到 RuPix。这与 K39（空格预览只查 declared_exts 漏掉内置 SVG）
+///   是同一族缺口，`gallery::known_exts()` 才是「内置 ∪ 解码器」的唯一真源。
+fn assoc_exts() -> Vec<String> {
+    let mut v: Vec<String> = crate::core::gallery::known_exts()
+        .into_iter()
+        .filter_map(|e| association::normalize(&e))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// 打开文件关联窗。入口唯一：选项页「系统」卡的管理按钮。
 ///
 /// `config` 用来读写勾选表（`assoc_exts`）：开窗按它预勾选，应用时写回并落盘。
 pub(crate) fn show(ctx: &mut EventCtx, config: Rc<RefCell<Config>>) {
-    // 后缀全集 = 解码器自述并集（与解码器页同一来源）；排序保证每次开窗顺序稳定。
+    // 后缀全集 = 内置 ∪ 解码器自述（见 `assoc_exts`）。
     // 注意这里**已经**过滤掉被关闭与已卸载的解码器（`registry::declared_cached`），
     // 所以勾选表里那些暂时不可用的后缀在本窗根本不显示——但它们仍留在 ini 里，
     // 解码器重开就自动回来（见 `Config::assoc_exts` 的第 2 条不变式）。
-    let mut exts: Vec<String> = formats::declared_exts()
-        .into_iter()
-        .filter_map(|e| association::normalize(&e))
-        .collect();
-    exts.sort();
+    let exts = assoc_exts();
     // 预勾选：勾过哪些就勾哪些（m314）。这是"勾选态持久"的唯一实现——
     // 不复位、不存第二份，勾选的真身就是 ini 里那串后缀。
     let subs: std::collections::HashSet<String> =
@@ -377,6 +388,19 @@ mod tests {
     use windui::geometry::Rect;
 
     use super::*;
+
+    /// 内置 svg/svgz 必须出现在关联窗的后缀全集里（否则用户无从关联 .svg）。
+    /// 单测进程没有解码器 DLL，`declared_exts()` 为空，所以这条只靠内置表也能成立。
+    #[test]
+    fn assoc_exts_includes_builtin_vector_formats() {
+        let v = assoc_exts();
+        assert!(v.contains(&"svg".to_string()), "内置 svg 必须可关联");
+        assert!(v.contains(&"svgz".to_string()), "内置 svgz 必须可关联");
+        assert!(
+            v.windows(2).all(|w| w[0] < w[1]),
+            "后缀全集须排序去重，不能重复或乱序"
+        );
+    }
 
     /// 过滤取数口径：去点、不区分大小写、空词 = 全显；命中下标按 4 个一组切行。
     #[test]
