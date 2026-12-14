@@ -773,6 +773,10 @@ pub struct Config {
     /// （结果窗显示、不自动打开）；开 = 对带 `open.url` / `open.file` 输出的插件结果按配置
     /// 打开，与 `scan` 现有 open.url 同一口径（默认只列出）。
     pub plugin_result_open: bool,
+    /// 大文件首屏「预览先出」开关（m393 / C9）：打开**大图**时首屏先显示适应窗口的降采样
+    /// 预览（预览位图），整图解码完成（现有 install 落地）后再原子替换为完整图（补档）；
+    /// 默认开 = 大图首屏不空等全量解码。非大图行为不变。开关关闭则回到现状（等整图落地）。
+    pub long_image_preview: bool,
     /// 滚轮行为。
     pub wheel: Wheel,
     /// Ctrl+滚轮行为（与 `wheel` 同族，独立一档）。
@@ -1051,6 +1055,7 @@ impl Default for Config {
             locked: false,
             long_image_fit: false,
             plugin_result_open: false,
+            long_image_preview: true,
             wheel: WheelAction::Zoom,
             ctrl_wheel: WheelAction::Navigate,
             alt_wheel: WheelAction::None,
@@ -1262,6 +1267,9 @@ impl Config {
                 "long_image_fit" => set_bool(&mut cfg.long_image_fit, v, "long_image_fit"),
                 "plugin_result_open" => {
                     set_bool(&mut cfg.plugin_result_open, v, "plugin_result_open")
+                }
+                "long_image_preview" => {
+                    set_bool(&mut cfg.long_image_preview, v, "long_image_preview")
                 }
                 "wheel_behavior" => cfg.wheel = WheelAction::from_index(v.parse().unwrap_or(0)),
                 "ctrl_wheel" => cfg.ctrl_wheel = WheelAction::from_index(v.parse().unwrap_or(1)),
@@ -1571,7 +1579,7 @@ impl Config {
         let body = format!(
             "stay_on_top={}\ndouble_click={}\nslide_interval={}\nanim_speed={}\nanim_autoplay={}\nminimal_mode={}\n\
              checker={}\nfilmstrip={}\nfile_list={}\nlocked={}\n\
-             long_image_fit={}\nplugin_result_open={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
+             long_image_fit={}\nplugin_result_open={}\nlong_image_preview={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
              assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ntheme.name={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
             self.stay_on_top as i32,
@@ -1586,6 +1594,7 @@ impl Config {
             self.locked as i32,
             self.long_image_fit as i32,
             self.plugin_result_open as i32,
+            self.long_image_preview as i32,
             self.wheel.index(),
             self.ctrl_wheel.index(),
             self.alt_wheel.index(),
@@ -1814,6 +1823,9 @@ long_image_fit=0
 # 插件识别 / 扫码结果「结果动作」（1 开 / 0 关；默认关 = 只列出、不自动打开）
 plugin_result_open=0
 
+# 大文件首屏「预览先出」（1 开 / 0 关；默认开 = 大图首屏先显示降采样预览，解码完成再补全图）
+long_image_preview=1
+
 # 滚轮：0 放大/缩小 / 1 下一张·上一张 / 2 不透明度± / 3 无
 wheel_behavior=0
 
@@ -2002,7 +2014,7 @@ info_cards_collapsed=
 ///   ★ 写在 UI 写点处的 `ini 键：<名>` 注释是**给人导航的约定，没有测试读它**（2026-10-24 实测：
 ///   20 个键里 13 个标了，没标的是 `double_click`、`filmstrip`、`locked`、`long_image_fit`、
 ///   `decoders_disabled`、`window_w`、`window_h`）——别把它当成门禁。
-pub const ALL_KEYS: [&str; 59] = [
+pub const ALL_KEYS: [&str; 60] = [
     "stay_on_top",
     "double_click",
     "slide_interval",
@@ -2015,6 +2027,7 @@ pub const ALL_KEYS: [&str; 59] = [
     "locked",
     "long_image_fit",
     "plugin_result_open",
+    "long_image_preview",
     "wheel_behavior",
     "ctrl_wheel",
     "alt_wheel",

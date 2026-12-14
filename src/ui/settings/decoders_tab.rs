@@ -553,6 +553,7 @@ pub mod tests {
             checker: sig(false),
             long_fit: sig(false),
             plugin_result_open: sig(false),
+            long_image_preview: sig(false),
             dcb: signal(0),
             slide_secs: signal("3".into()),
             anim_speed: signal(2),

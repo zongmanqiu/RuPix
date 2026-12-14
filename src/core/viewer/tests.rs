@@ -345,6 +345,50 @@ fn viewer_with_image() -> Viewer {
     v
 }
 
+/// C9（m394）：长图预览开关按「大图判定」生效——大图给预览档、普通图给视口档、
+/// 开关关则不启用（都不乱送预览档）。
+#[test]
+fn long_image_preview_only_for_large_images() {
+    use crate::core::decode::Meta;
+    let path = std::path::PathBuf::from("a.png");
+    // 大图（4000×3000 ≥ 5MP）。
+    let mut v_large = viewer_with_image();
+    v_large.meta_cache.insert(
+        path.clone(),
+        Meta {
+            natural: (4000, 3000),
+            ..Default::default()
+        },
+    );
+    let (w, h) = v_large.preview_box(&path.clone()).expect("大图应给预览档");
+    assert!(w <= 640 && h <= 480, "预览档不能超过预览上限");
+    assert!(w * h > 0, "预览档必须是正尺寸");
+    // 普通图（800×600）：不给预览档，走视口首解。
+    let mut v_normal = viewer_with_image();
+    v_normal.meta_cache.insert(
+        path.clone(),
+        Meta {
+            natural: (800, 600),
+            ..Default::default()
+        },
+    );
+    assert!(v_normal.preview_box(&path).is_none(), "普通图不应给预览档");
+    // 开关关：即使大图也不启用预览档。
+    let mut v_off = viewer_with_image();
+    {
+        let mut cfg = v_off.config.borrow_mut();
+        cfg.long_image_preview = false;
+    }
+    v_off.meta_cache.insert(
+        path.clone(),
+        Meta {
+            natural: (4000, 3000),
+            ..Default::default()
+        },
+    );
+    assert!(v_off.preview_box(&path).is_none(), "开关关不应启用预览档");
+}
+
 /// 造一个装上**指定尺寸**合成位图的 Viewer（离屏，不碰 WIC）。
 ///
 /// m290 的几何用例要一张真的比视口大的图：4×4 那枚太小，`overscroll` 的退化分支

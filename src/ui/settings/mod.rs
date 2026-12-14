@@ -165,6 +165,9 @@ pub struct Handles {
     /// 插件识别 / 扫码结果「结果动作」开关（ini 键 `plugin_result_open`；m392 / C7）。
     /// 默认关 = 插件结果只列出、不自动打开；开 = 按配置打开插件结果（与 scan open.url 同口径）。
     pub plugin_result_open: Signal<bool>,
+    /// 大文件首屏「预览先出」开关（ini 键 `long_image_preview`；m393 / C9）。
+    /// 默认开 = 大图首屏先显示降采样预览，解码完成再补全图。
+    pub long_image_preview: Signal<bool>,
     pub dcb: Signal<usize>,
     /// 「幻灯片间隔（秒）」文本框（ini 键 slide_interval）。
     ///
@@ -886,6 +889,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             filmstrip: sig(c.filmstrip),
             long_fit: sig(c.long_image_fit),
             plugin_result_open: sig(c.plugin_result_open),
+            long_image_preview: sig(c.long_image_preview),
             dcb: signal(c.dbl_click.index() as usize),
             slide_secs: signal(c.slide_interval.to_string()),
             anim_speed: signal(c.anim_speed.ui_index()),
@@ -1278,6 +1282,7 @@ pub(crate) mod tests {
             filmstrip: sig(false),
             long_fit: sig(false),
             plugin_result_open: sig(false),
+            long_image_preview: sig(false),
             dcb: signal(0),
             slide_secs: signal("3".into()),
             anim_speed: signal(2),
@@ -1568,7 +1573,8 @@ pub(crate) mod tests {
         // m335：速度行与「幻灯片间隔」交换，行数不变。
         // 2026-12-12：撤掉贴左方案，缩略图条三选一改回勾选——仍是同一行，行数不变。
         // m392：看图卡 +1（新增「插件结果自动打开」勾选，与 scan open.url 同口径的开关），整页 22→23 行。
-        let want = [7, 6, 8, 2];
+        // m393（C9）：看图卡再 +1（新增「大图预览先出」开关），整页 23→24 行。
+        let want = [8, 6, 8, 2];
         let mut rows = 0;
         for (i, (card, n)) in cards.iter().zip(want).enumerate() {
             let node = tree.get(*card).expect("卡");
@@ -1582,7 +1588,7 @@ pub(crate) mod tests {
             assert_eq!(got, n, "卡 {i} 行数不对（分组串位了？）");
             rows += got;
         }
-        assert_eq!(rows, 23, "23 项一项都不能在分组里丢");
+        assert_eq!(rows, 24, "24 项一项都不能在分组里丢");
 
         // m328：卡序变成 看图 / 界面 / 窗口 / 系统，窗口卡是第 3 张。
         let expanded_card_h = tree.get(cards[2]).expect("窗口卡").bounds.h;

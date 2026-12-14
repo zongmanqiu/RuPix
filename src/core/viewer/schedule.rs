@@ -6,6 +6,16 @@
 use super::transform::*;
 use super::*;
 
+/// C9（m394）「大图」判定的自然尺寸阈值（三取并：自然像素 / 单边）。
+/// 只有明显大于首屏视口的图才值得先给预览档——普通看图图反而多一次解码。
+pub const LARGE_NATIAL_PIXELS: u64 = 5_000_000;
+pub const LARGE_NATIAL_W: u64 = 1_920;
+pub const LARGE_NATIAL_H: u64 = 1_080;
+
+/// C9（m394）预览降采样档上限（等比缩到这个框）。
+pub const PREVIEW_MAX_W: u32 = 640;
+pub const PREVIEW_MAX_H: u32 = 480;
+
 impl Viewer {
     // ── 解码调度 ────────────────────────────────────────────────
 
@@ -249,7 +259,13 @@ impl Viewer {
             self.mark_need();
             return;
         }
-        let (w, h) = self.desired_pixels();
+        // C9（m394）首屏预览「预览先出」——点亮长图预览开关且能据元信息判定为
+        // 大图时，首解用降采样预览档，整图解码完成后由现有升级路径（box=0 原图档）
+        // 落地整图、自然替换上屏位图（`install` 直接覆盖 `loaded.image`）。
+        let (w, h) = match self.preview_box(path) {
+            Some((w, h)) => (w, h),
+            None => self.desired_pixels(),
+        };
         self.need_at = None;
         // 换图首解恒第 0 帧：此刻 loaded 还是旧图（防闪不提前清，见 reset_view），
         // 拿旧图的动画帧号去解新图——播放中翻 GIF 页可能以中帧起解甚至越界。
@@ -258,6 +274,35 @@ impl Viewer {
         //   省掉"整解一遍再缩到视口"里那次完整整解（JPEG 实测 1.5× 上下，m35）。
         //   清晰度不受损：`natural` 仍是原图尺寸，`tick` 照旧会补一次原图档升级。
         self.want_seq = self.send_decode(path, w, h, 0, ReqKind::Main, true);
+    }
+
+    /// C9（m394）首屏预览档位：点亮长图预览开关且能据元信息判定为「大图」时，返回
+    /// 降采样预览框 `(w, h)`；否则返回 `None`（走原视口首解）。预览位图落地后由整图
+    /// 升级路径（box=0 原图档）替换上屏位图，无需额外交换逻辑。
+    pub(super) fn preview_box(&self, path: &Path) -> Option<(u32, u32)> {
+        let config = self.config.borrow();
+        if !config.long_image_preview {
+            return None;
+        }
+        let meta = self.meta_cache.get(path)?;
+        let (nw, nh) = (meta.natural.0 as u64, meta.natural.1 as u64);
+        if nw * nh < LARGE_NATIAL_PIXELS && nw < LARGE_NATIAL_W && nh < LARGE_NATIAL_H {
+            return None;
+        }
+        Some(Self::preview_pixels(nw, nh))
+    }
+
+    /// C9（m394）预览降采样档位：把大图自然尺寸按固定预览上限等比缩到
+    /// `(PREVIEW_MAX_W, PREVIEW_MAX_H)`（最小边保 100 防 1×1 崩），保留等比
+    /// （解码器按框解、`fit_to` 上屏，不拉伸变形）。预览位图落地后由整图升级档替换。
+    fn preview_pixels(nw: u64, nh: u64) -> (u32, u32) {
+        let (max_w, max_h) = (PREVIEW_MAX_W, PREVIEW_MAX_H);
+        let fw = nw.max(1) as f64;
+        let fh = nh.max(1) as f64;
+        let s = ((max_w as f64 / fw).min(max_h as f64 / fh)).min(1.0);
+        let (cw, ch) = (fw * s, fh * s);
+        let (cw, ch) = (cw.max(100.0).round(), ch.max(100.0).round());
+        (cw.max(1.0) as u32, ch.max(1.0) as u32)
     }
 
     /// 一发主画面请求出门：重置"等了多久"的时钟与"已报卡住"位（m71）。
