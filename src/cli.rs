@@ -36,6 +36,10 @@ pub enum HeadlessCmd {
     /// UI 自测通道的白名单事件注入（m353 / E01 阶段③）：`--ui-input <json>`。
     /// 同样走命名管道，只接受 `core::ui_probe::parse_event` 认得的事件。
     UiInput,
+    /// UI 自测通道的**序列注入**（m393 / C10）：AI 自动驱动多步 UI 自测时一次送一条
+    /// 动作序列。边界与 `UiInput` 同口径——序列里每个元素仍必须过
+    /// `core::ui_probe::parse_event` 的白名单精确键校验，绝不额外放宽字段。
+    UiDrive,
 }
 
 impl HeadlessCmd {
@@ -49,6 +53,7 @@ impl HeadlessCmd {
             Self::ListFormats => "list-formats",
             Self::UiState => "ui-state",
             Self::UiInput => "ui-input",
+            Self::UiDrive => "ui-drive",
         }
     }
 
@@ -62,14 +67,19 @@ impl HeadlessCmd {
             "--list-formats" => Some(Self::ListFormats),
             "--ui-state" => Some(Self::UiState),
             "--ui-input" => Some(Self::UiInput),
+            "--ui-drive" => Some(Self::UiDrive),
             _ => None,
         }
     }
 
-    /// 这条动词是否必须带路径。`list-formats` 是唯一例外：它读的是解码器目录，
-    /// 不是某个文件；把「没给路径」判成参数错会把一条合法命令变成 GUI。
+    /// 这条动词是否必须带路径。`list-formats` / `--ui-state` / `--ui-input` /
+    /// `--ui-drive` 都不带路径：它们吃 JSON 参数（列表格式 / 状态 / 事件 / 动作序列），
+    /// 把「没给 JSON」判成参数错会把合法命令变成 GUI。
     pub const fn needs_path(self) -> bool {
-        !matches!(self, Self::ListFormats | Self::UiState | Self::UiInput)
+        !matches!(
+            self,
+            Self::ListFormats | Self::UiState | Self::UiInput | Self::UiDrive
+        )
     }
 }
 
@@ -85,6 +95,9 @@ pub struct Headless {
     /// 存原文而不是解析后的结构：白名单校验在 `core::ui_probe::parse_event`，
     /// CLI 层只负责把它原样送到管道，不在这里提前判成败。
     pub input_json: Option<String>,
+    /// `--ui-drive <json>` 的**动作序列** JSON 原文（m393 / C10）。序列元素仍需过
+    /// `core::ui_probe::parse_event` 白名单，CLI 层只原样送到管道。
+    pub drive_json: Option<String>,
 }
 
 /// 解析结果。字段彼此独立，调用方按用途各取所需。
@@ -160,17 +173,19 @@ pub fn parse(argv: &[String]) -> Args {
             if !cmd.needs_path() {
                 // `--list-formats` / `--ui-state` 不吃参数：紧跟其后的留给
                 // `initial_path`（它们本来就不建窗，不会被当成要打开的文件消费）。
-                // `--ui-input` 是例外：它吃一个事件 JSON 参数。
-                let input_json = if cmd == HeadlessCmd::UiInput {
-                    it.next().cloned()
-                } else {
-                    None
+                // `--ui-input` 是例外：它吃一个事件 JSON 参数；`--ui-drive` 吃一个
+                // 动作序列 JSON 参数（序列元素仍走同一白名单）。两路各取一个 JSON 参数。
+                let (input_json, drive_json) = match cmd {
+                    HeadlessCmd::UiInput => (it.next().cloned(), None),
+                    HeadlessCmd::UiDrive => (None, it.next().cloned()),
+                    _ => (None, None),
                 };
                 out.headless = Some(Headless {
                     cmd,
                     path: PathBuf::new(),
                     target: None,
                     input_json,
+                    drive_json,
                 });
                 continue;
             }
@@ -202,6 +217,7 @@ pub fn parse(argv: &[String]) -> Args {
                     path: p,
                     target,
                     input_json: None,
+                    drive_json: None,
                 });
             }
         } else if a.starts_with("--") {
@@ -346,6 +362,39 @@ mod tests {
         assert!(u.headless.as_ref().unwrap().path.as_os_str().is_empty());
         assert!(u.headless_flag);
 
+        // --ui-drive（m393 / C10）：序列注入动词，吃动作序列 JSON，不吃路径。
+        let d = parse(&argv(&[
+            "rupix.exe",
+            "--ui-drive",
+            r#"{"actions":[{"kind":"wheel","dx":0,"dy":1}]}"#,
+        ]));
+        assert_eq!(d.unknown, Vec::<String>::new(), "--ui-drive 不许自报未知项");
+        assert_eq!(
+            d.headless.as_ref().map(|h| h.cmd),
+            Some(HeadlessCmd::UiDrive)
+        );
+        assert_eq!(
+            d.headless.as_ref().unwrap().drive_json,
+            Some(r#"{"actions":[{"kind":"wheel","dx":0,"dy":1}]}"#.to_string())
+        );
+        assert!(d.headless.as_ref().unwrap().path.as_os_str().is_empty());
+        assert!(d.headless_flag);
+        // --ui-input 与 --ui-drive 的 JSON 字段互不串台：各走各自的通道。
+        let i = parse(&argv(&[
+            "rupix.exe",
+            "--ui-input",
+            r#"{"kind":"wheel","dx":1,"dy":2}"#,
+        ]));
+        assert_eq!(
+            i.headless.as_ref().unwrap().input_json,
+            Some(r#"{"kind":"wheel","dx":1,"dy":2}"#.to_string())
+        );
+        assert!(
+            i.headless.as_ref().unwrap().drive_json.is_none(),
+            "--ui-input 不应带 drive_json"
+        );
+        assert!(i.headless_flag);
+
         let r = parse(&argv(&["rupix.exe", "--render", "D:\\a.png", "800", "600"]));
         assert_eq!(r.headless.as_ref().unwrap().target, Some((800, 600)));
         // 只给一个数 / 给了 0：不吃成目标框，按原尺寸解；真选项仍留在循环里。
@@ -395,6 +444,7 @@ mod tests {
                     path: PathBuf::from("a.png"),
                     target: None,
                     input_json: None,
+                    drive_json: None,
                 }),
                 ..Default::default()
             };

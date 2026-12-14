@@ -1872,6 +1872,79 @@ fn handle_ui_probe(body: &[u8], shared: &Shared) -> Vec<u8> {
             )
             .into_bytes()
         }
+        "ui-drive" => {
+            // 动作序列：每个元素仍逐元素过 core::ui_probe::parse_event 的白名单
+            // 精确键校验（与 --ui-input 同口径，序列只是按序投递容器，不放宽字段）；
+            // 非法元素回 code=2，绝不把任意输入合成到 UI 线程。
+            let Some(actions) = req.get("actions") else {
+                return headless::format_response_named(
+                    Some("ui-drive"),
+                    headless::EXIT_ARG,
+                    ",\"error\":\"请求缺少 actions 数组\",\"required\":true",
+                )
+                .into_bytes();
+            };
+            let items = match actions {
+                crate::core::json::Value::Arr(it) => it,
+                _ => {
+                    return headless::format_response_named(
+                        Some("ui-drive"),
+                        headless::EXIT_ARG,
+                        ",\"error\":\"actions 必须是 JSON 数组\",\"required\":true",
+                    )
+                    .into_bytes()
+                }
+            };
+            let mut events: Vec<_> = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                match crate::core::ui_probe::parse_event(item) {
+                    Some(ev) => events.push(ev),
+                    None => {
+                        let fields = format!(",\"error\":\"actions[{i}] 不在白名单或字段非法\",");
+                        return headless::format_response_named(
+                            Some("ui-drive"),
+                            headless::EXIT_ARG,
+                            &fields,
+                        )
+                        .into_bytes();
+                    }
+                }
+            }
+            let Some(w) = shared.newest() else {
+                return headless::format_response_named(
+                    Some("ui-drive"),
+                    headless::EXIT_FAIL,
+                    ",\"error\":\"没有活动看图窗\"",
+                )
+                .into_bytes();
+            };
+            let hwnd = w.wake_hwnd.load(Ordering::Relaxed);
+            for ev in &events {
+                if let Err(e) = crate::platform::ui_probe::post_event(hwnd, ev) {
+                    return headless::format_response_named(
+                        Some("ui-drive"),
+                        headless::EXIT_FAIL,
+                        &format!(",\"error\":{}", headless::quote(&e)),
+                    )
+                    .into_bytes();
+                }
+            }
+            let injected: Vec<&str> = events
+                .iter()
+                .map(|ev| match ev {
+                    crate::core::ui_probe::UiEvent::Wheel { .. } => "wheel",
+                    crate::core::ui_probe::UiEvent::PointerDown { .. } => "pointer_down",
+                    crate::core::ui_probe::UiEvent::PointerUp { .. } => "pointer_up",
+                    crate::core::ui_probe::UiEvent::PointerMove { .. } => "pointer_move",
+                })
+                .collect();
+            headless::format_response_named(
+                Some("ui-drive"),
+                headless::EXIT_OK,
+                &format!(",\"injected\":[{}]", injected.join(",")),
+            )
+            .into_bytes()
+        }
         // 未知动词一律回参数错，绝不静默成功。
         _ => headless::format_response_named(
             Some(cmd),

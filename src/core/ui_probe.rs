@@ -281,6 +281,34 @@ pub fn parse_event(v: &Value) -> Option<UiEvent> {
     }
 }
 
+/// 解析 UI 自测动作**序列**（m393 / C10）：动作序列必须是对象，`actions` 是
+/// 对象数组，**每个元素都必须单独过 `parse_event` 的白名单精确键校验**——序列本身
+/// 只是分发容器，不额外放宽元素字段；序列顺序原样保留，驱动侧按序投递。
+///
+/// 返回 `(动作序列, 任何一个元素非法时的原因)`；合法则第二个为 `None`。
+pub fn parse_actions(v: &Value) -> Option<(Vec<UiEvent>, Option<String>)> {
+    let actions = v.get("actions")?;
+    let actions = match actions {
+        Value::Arr(items) => items,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(actions.len());
+    let mut bad: Option<String> = None;
+    for item in actions {
+        match parse_event(item) {
+            Some(ev) => out.push(ev),
+            None => {
+                bad = Some(format!("actions[{}] 不在白名单或字段非法", out.len()));
+                break;
+            }
+        }
+    }
+    if bad.is_some() {
+        return None;
+    }
+    Some((out, None))
+}
+
 fn json_i32(v: &Value) -> Option<i32> {
     match v {
         Value::Num(n) if n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64 => {
@@ -441,5 +469,50 @@ mod tests {
         assert_eq!(parse_event(&v), None, "非整数滚轮增量应拒绝");
         let v = crate::core::json::parse(r#"{"kind":"wheel","dx":"1","dy":2}"#).unwrap();
         assert_eq!(parse_event(&v), None);
+    }
+
+    /// m393 / C10：动作序列是分发容器，不放宽元素白名单——每个元素仍必须过
+    /// `parse_event` 精确键校验，多余字段 / 非法键一律拒。
+    #[test]
+    fn parse_actions_rejects_bad_elements_and_extra_fields() {
+        let ok = crate::core::json::parse(
+            r#"{"actions":[{"kind":"wheel","dx":0,"dy":10},{"kind":"pointer_down","x":1,"y":2,"button":"left"}]}"#,
+        )
+        .unwrap();
+        let parsed = parse_actions(&ok).expect("合法序列应解析成功");
+        let (evs, bad) = parsed;
+        assert_eq!(bad, None, "合法序列不该有错误");
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(evs[0], UiEvent::Wheel { dx: 0, dy: 10 }));
+        assert!(matches!(
+            evs[1],
+            UiEvent::PointerDown {
+                x: 1.0,
+                y: 2.0,
+                button: Button::Left
+            }
+        ));
+
+        // 元素多塞一个字段：序列容器不帮它放宽。
+        let extra = crate::core::json::parse(
+            r#"{"actions":[{"kind":"wheel","dx":0,"dy":10,"extra":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_actions(&extra), None, "元素多余字段必须拒");
+        // 元素非法键：拒。
+        let badkey =
+            crate::core::json::parse(r#"{"actions":[{"kind":"text","value":"x"}]}"#).unwrap();
+        assert_eq!(parse_actions(&badkey), None, "text 不在白名单必须拒");
+        // 形状不对：非对象 / 缺 actions / actions 不是数组。
+        let shape = crate::core::json::parse(r#"{"foo":1}"#).unwrap();
+        assert_eq!(parse_actions(&shape), None);
+        let noactions = crate::core::json::parse(r#"{"actions":[]}"#).unwrap();
+        assert_eq!(
+            parse_actions(&noactions),
+            Some((Vec::new(), None)),
+            "空序列应合法"
+        );
+        let notarray = crate::core::json::parse(r#"{"actions":{}}"#).unwrap();
+        assert_eq!(parse_actions(&notarray), None);
     }
 }

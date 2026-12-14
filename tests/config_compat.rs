@@ -37,6 +37,8 @@ fn legacy_ini_loads_without_loss() {
         // 旧 fixture 的 double_click=3 原是「切换全屏」；2026-11-15 全屏退役后
         // 兼容臂把它读成「切换最大化」（写回恒 0/1/2，见 config.rs 的 from_index）。
         dbl_click: DblClick::Maximize,
+        // 旧 fixture 不含 long_image_preview → 回默认（默认开 = 大图首屏先出预览档）。
+        long_image_preview: true,
         // 旧版 fixture 不含 decode_timeout_s（2026-11-04 挂死恢复新增）→ 回默认 20 秒。
         decode_timeout_s: 20,
         // 旧 fixture 不含两个后台车道键（m349 T1 新增）→ 回默认（prefetch=4 / thumb=1；

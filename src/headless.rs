@@ -56,6 +56,7 @@ pub fn run(req: &Headless) -> (i32, String) {
     match req.cmd {
         HeadlessCmd::UiState => return cmd_ui_state(),
         HeadlessCmd::UiInput => return cmd_ui_input(req),
+        HeadlessCmd::UiDrive => return cmd_ui_drive(req),
         _ => {}
     }
     match execute(req) {
@@ -103,6 +104,50 @@ fn cmd_ui_input(req: &Headless) -> (i32, String) {
     }
     let request = format!("{{\"cmd\":\"ui-input\",\"event\":{event_json}}}");
     probe_roundtrip(HeadlessCmd::UiInput, request.as_bytes())
+}
+
+/// `--ui-drive <json>`：把**动作序列**送进活动看图窗（m393 / C10）。
+///
+/// 序列元素仍逐元素过 `core::ui_probe::parse_event` 的白名单精确键校验（与
+/// `--ui-input` 同口径，不额外放宽字段）——序列只是「按序投递一批事件」的容器，
+/// 白名单边界在宿主侧 `handle_ui_probe` 的 `cmd:"ui-drive"` 分支里，由
+/// [`crate::core::ui_probe::parse_actions`] 统一校验，非法元素回 code=2。
+fn cmd_ui_drive(req: &Headless) -> (i32, String) {
+    let Some(seq_json) = req.drive_json.as_deref() else {
+        return (
+            EXIT_ARG,
+            format_response(
+                Some(HeadlessCmd::UiDrive),
+                EXIT_ARG,
+                ",\"error\":\"用法：rupix.exe --ui-drive <动作序列 JSON>\",\"required\":true",
+            ),
+        );
+    };
+    // 与 --ui-input 同口径：CLI 只做「合法 JSON 对象」校验，白名单在宿主逐元素校验。
+    let v =
+        match crate::core::json::parse(seq_json) {
+            Ok(v) => v,
+            Err(_) => return (
+                EXIT_ARG,
+                format_response(
+                    Some(HeadlessCmd::UiDrive),
+                    EXIT_ARG,
+                    ",\"error\":\"动作序列必须是 JSON 对象（含 actions 数组）\",\"required\":true",
+                ),
+            ),
+        };
+    if !matches!(v, crate::core::json::Value::Obj(_)) {
+        return (
+            EXIT_ARG,
+            format_response(
+                Some(HeadlessCmd::UiDrive),
+                EXIT_ARG,
+                ",\"error\":\"动作序列必须是 JSON 对象（含 actions 数组）\",\"required\":true",
+            ),
+        );
+    }
+    let request = format!("{{\"cmd\":\"ui-drive\",\"actions\":{seq_json}}}");
+    probe_roundtrip(HeadlessCmd::UiDrive, request.as_bytes())
 }
 
 /// UI 自测通道的一次请求-响应往返。
@@ -258,9 +303,9 @@ fn execute(req: &Headless) -> Result<String, (i32, String)> {
         HeadlessCmd::Thumbnail => cmd_pixels(&req.path, None, true),
         HeadlessCmd::Render => cmd_pixels(&req.path, req.target, false),
         HeadlessCmd::ListFormats => cmd_list_formats(),
-        // ui-state / ui-input 在 run() 里已走管道客户端；execute() 是纯本地解码路径，
+        // ui-state / ui-input / ui-drive 在 run() 里已走管道客户端；execute() 是纯本地解码路径，
         // 到这里只可能是内部误用——明确报错，绝不静默回空。
-        HeadlessCmd::UiState | HeadlessCmd::UiInput => {
+        HeadlessCmd::UiState | HeadlessCmd::UiInput | HeadlessCmd::UiDrive => {
             Err((EXIT_FAIL, "UI 自测动词必须走管道客户端".to_string()))
         }
     }
@@ -525,6 +570,7 @@ mod tests {
             path: std::path::PathBuf::new(),
             target: None,
             input_json: None,
+            drive_json: None,
         };
         let (code, line) = run(&req);
         assert_eq!(code, EXIT_OK, "没有解码器目录不是错误：{line}");
@@ -600,6 +646,7 @@ mod tests {
             path: dir,
             target: None,
             input_json: None,
+            drive_json: None,
         };
         let fields = cmd_list(&req.path).expect("空目录不该报错");
         let line = format_response(Some(HeadlessCmd::List), EXIT_OK, &fields);
@@ -615,6 +662,7 @@ mod tests {
             path: std::path::PathBuf::from("definitely-not-here-9f3a.png"),
             target: None,
             input_json: None,
+            drive_json: None,
         };
         let (code, msg) = execute(&req).unwrap_err();
         assert_eq!(code, EXIT_FAIL);
@@ -700,5 +748,32 @@ mod tests {
         let prod = &all[..all.find("\n#[cfg(test)]").unwrap_or(all.len())];
         assert!(!prod.contains("cleanup_all("), "无头不许调全局清理");
         assert!(!prod.contains("remove_dir_all("), "无头不许删包会话目录");
+    }
+
+    /// `--ui-drive` 缺动作序列 JSON：回 code 2 的 `required` 错误，不静默成功。
+    #[test]
+    fn ui_drive_without_drive_json_returns_arg_code() {
+        let req = Headless {
+            cmd: HeadlessCmd::UiDrive,
+            path: std::path::PathBuf::new(),
+            target: None,
+            input_json: None,
+            drive_json: None,
+        };
+        let (code, line) = run(&req);
+        assert_eq!(code, EXIT_ARG);
+        let v = crate::core::json::parse(&line).expect("必须是一行合法 JSON");
+        assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(v.get("cmd").and_then(|x| x.as_str()), Some("ui-drive"));
+        assert_eq!(v.get("code").and_then(|x| x.as_i64()), Some(2));
+    }
+
+    /// ui-drive 序列注入动词同样不许把会话目录清理或删目录（跨进程自测链路要活到后续步骤）。
+    #[test]
+    fn ui_drive_still_never_cleans_archive_sessions() {
+        let all = include_str!("headless.rs");
+        let prod = &all[..all.find("\n#[cfg(test)]").unwrap_or(all.len())];
+        assert!(!prod.contains("cleanup_all("), "UI 自测动词不许调全局清理");
+        assert!(!prod.contains("remove_dir_all("), "UI 自测动词不许删目录");
     }
 }

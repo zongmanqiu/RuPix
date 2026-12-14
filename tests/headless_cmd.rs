@@ -77,6 +77,7 @@ fn response_is_one_line_and_lib_never_prints() {
         path: PathBuf::from("no-such-file-7b2.png"),
         target: None,
         input_json: None,
+        drive_json: None,
     };
     let (code, line) = rupix_lib::headless::run(&req);
     assert_eq!(code, 3, "文件不存在回 code 3");
@@ -136,6 +137,7 @@ fn every_headless_verb_bypasses_the_gate() {
                 path: PathBuf::from("a.png"),
                 target: None,
                 input_json: None,
+                drive_json: None,
             }),
             ..Default::default()
         };
