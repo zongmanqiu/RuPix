@@ -28,7 +28,7 @@
 //! [`cmd_list`] 的注释——这是唯一写盘的一条路，其余三动词仍然零临时文件。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{Headless, HeadlessCmd};
 use crate::decoders::Health;
@@ -418,8 +418,25 @@ fn cmd_list(dir: &Path) -> Result<String, (i32, String)> {
     if !actual.is_dir() {
         return Err((EXIT_FAIL, format!("不是目录：{}", dir.display())));
     }
-    let files = crate::core::gallery::listing(actual, crate::core::gallery::SortSpec::DEFAULT)
-        .map_err(|e| (EXIT_FAIL, format!("读目录失败：{e:?}")))?;
+    // CBZ 是漫画容器：页序按「零填充数字段数值序」给（漫画阅读序），并排除 ComicInfo.xml
+    // 元数据条目——与通用 ZIP 的「全条目按名字排」不同，这是 CBZ 的专用阅读面。
+    let is_comic_cbz = dir.extension() == Some(std::ffi::OsStr::new("cbz"));
+    let files: Vec<(PathBuf, u64, u64)> = if is_comic_cbz {
+        crate::core::archive::comic_image_entries(actual)
+    } else {
+        let listing =
+            crate::core::gallery::listing(actual, crate::core::gallery::SortSpec::DEFAULT);
+        let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
+        match listing {
+            Ok(v) => {
+                for p in v {
+                    files.push((p, 0, 0));
+                }
+            }
+            Err(err) => return Err((EXIT_FAIL, format!("读目录失败：{err:?}"))),
+        }
+        files
+    };
     if files.len() > MAX_LIST_ENTRIES {
         return Err((
             EXIT_LIMIT,
@@ -431,7 +448,7 @@ fn cmd_list(dir: &Path) -> Result<String, (i32, String)> {
         quote(&actual.display().to_string()),
         files.len()
     );
-    for (i, p) in files.iter().enumerate() {
+    for (i, (p, _size, _mtime)) in files.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
@@ -652,6 +669,81 @@ mod tests {
         let line = format_response(Some(HeadlessCmd::List), EXIT_OK, &fields);
         let v = crate::core::json::parse(&line).expect("合法 JSON");
         assert_eq!(v.get("count").and_then(|x| x.as_u64()), Some(0));
+    }
+
+    /// m395 / C12：CBZ 目录（经 resolve 落盘后）按零填充页序列出、排除 ComicInfo.xml 元数据。
+    /// 钉住两件事：页面顺序是漫画阅读序（数值 1 < 2 < 3 < 10，即
+    /// page-001 < page-02 < page-003 < page-010），且 ComicInfo.xml 不进阅读页清单。
+    #[test]
+    fn list_comic_cbz_orders_pages_zero_padded_and_excludes_meta() {
+        use std::io::Write;
+        let root = crate::core::paths::test_scratch_root();
+        let cbz_path = root.join("headless-m395.cbz");
+        let f = std::fs::File::create(&cbz_path).expect("造 CBZ 样本");
+        let mut w = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for name in [
+            "ComicInfo.xml",
+            "page-001.jpg",
+            "page-010.png",
+            "page-003.jpg",
+            "page-02.gif",
+        ] {
+            w.start_file(name, opts).expect("条目");
+            w.write_all(b"comic").expect("写条目");
+        }
+        w.finish().expect("收尾");
+
+        let fields = cmd_list(&cbz_path).expect("CBZ 目录该被认出来");
+        let line = format_response(Some(HeadlessCmd::List), EXIT_OK, &fields);
+        let v = crate::core::json::parse(&line).expect("合法 JSON");
+        let entries = v
+            .get("entries")
+            .and_then(|x| x.as_array())
+            .expect("entries 数组");
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                e.get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .map(|p| {
+                let n = Path::new(&p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                // 落盘条目带解壳展平前缀 `NNNN__`（archive 层内命名）；断言只比页名，
+                // 前缀序号随容器内条目登记序走，写进期望值会脆。
+                match n.split_once("__") {
+                    Some((pre, rest))
+                        if pre.len() == 4 && pre.chars().all(|c| c.is_ascii_digit()) =>
+                    {
+                        rest.to_string()
+                    }
+                    _ => n,
+                }
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "page-001.jpg".to_string(),
+                "page-02.gif".to_string(),
+                "page-003.jpg".to_string(),
+                "page-010.png".to_string(),
+            ],
+            "CBZ 阅读页序＝零填充数字段数值序（1<2<3<10），ComicInfo.xml 必须排除"
+        );
+        assert_eq!(
+            v.get("count").and_then(|x| x.as_u64()),
+            Some(4),
+            "ComicInfo.xml 不许进 count"
+        );
+        let _ = std::fs::remove_file(&cbz_path).ok();
     }
 
     /// `metadata` 对不存在的文件回 code 3，且原因里不夹换行（否则 stdout 会多一行）。

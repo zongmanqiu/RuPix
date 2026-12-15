@@ -113,6 +113,93 @@ const MAX_SEGS: usize = 32;
 const MAX_RAR_ONE: u64 = MAX_NEST;
 const NAME_CHARS: usize = 150;
 
+/// CBZ（漫画容器，本质是 ZIP）的**阅读页序**判据。
+///
+/// 漫画读者按**文件名字面顺序**取页序，惯例是零填充序号（`page-001`、`page-010`），
+/// 这样字母序天然等于阅读序。非零填充的 `page1` / `page10` 会字母序错位，是存量现状
+/// （阅读器按名字排序的既定行为，本功能不改写法、只保证「约定写法按阅读序排」）。
+///
+/// 本函数只做两件事：`1` 只认图片条目（`.jpg`/`.jpeg`/`.png`/`.gif`/`.webp`/`.bmp`/`.tif`/`.tiff`），
+/// 排除 `ComicInfo.xml` 这类元数据（它是容器元数据，不是页）；`2` 按零填充数字段数值排序。
+pub(crate) fn comic_image_entries(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
+    let mut found: Vec<(PathBuf, u64, u64)> = Vec::new();
+    // 目录不存在 = 没有页，返回空序列（CBZ 页列表以目录存在为前提，缺失不报错）。
+    if let Ok(r) = fs::read_dir(dir) {
+        for e in r {
+            let Ok(e) = e else { continue };
+            let path = e.path();
+            let Ok(m) = fs::metadata(&path) else { continue };
+            if !m.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_comic_meta_entry(&name) {
+                continue;
+            }
+            if !is_comic_image_entry(&name) {
+                continue;
+            }
+            found.push((path, m.len(), unix_secs(m.modified().ok())));
+        }
+    }
+    found.sort_by(|a, b| {
+        cmp_zero_padded(
+            &a.0.file_name().unwrap_or_default().to_string_lossy(),
+            &b.0.file_name().unwrap_or_default().to_string_lossy(),
+        )
+        .then_with(|| a.0.cmp(&b.0))
+    });
+    found
+}
+
+/// 判断条目名是不是漫画元数据（`ComicInfo.xml` 及带 ComicInfo 的变体）。
+fn is_comic_meta_entry(name: &str) -> bool {
+    name.eq_ignore_ascii_case("comicinfo.xml") || name.to_ascii_lowercase().starts_with("comicinfo")
+}
+
+/// 判断条目名是不是漫画页图片后缀。
+fn is_comic_image_entry(name: &str) -> bool {
+    name.ends_with(".jpeg")
+        || name.ends_with(".jpg")
+        || name.ends_with(".png")
+        || name.ends_with(".gif")
+        || name.ends_with(".webp")
+        || name.ends_with(".bmp")
+        || name.ends_with(".tif")
+        || name.ends_with(".tiff")
+}
+
+/// 零填充数字段的数值比较：取文件名**最后**一个数字段（漫画页号＝文件名里的
+/// 零填充序号，如 `page-001` 的 `001`；展平层前缀 `0002__` 的前导数字不算页号），
+/// 没有数字段时退到码点序（与名字排序一致）。
+fn cmp_zero_padded(a: &str, b: &str) -> std::cmp::Ordering {
+    fn num_seg(s: &str) -> Option<u64> {
+        let mut last: Option<u64> = None;
+        for part in s.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(n) = part.parse::<u64>() {
+                last = Some(n);
+            }
+        }
+        last
+    }
+    match (num_seg(a), num_seg(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+fn unix_secs(t: Option<std::time::SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// 当前层里可以直接进下去的下一层。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubEntry {
@@ -1757,5 +1844,47 @@ mod tests {
         //   `#[cfg(test)]` 切「生产段」——那样只会拿到卷首 143 行。钉全文即可。
         let all = include_str!("archive.rs");
         assert!(all.contains("ctx.want_tree && ctx.budget.packs_left == 0"));
+    }
+
+    /// m395 / C12：CBZ 漫画页序——只认图片条目、排除 ComicInfo.xml、按零填充数字段数值序排。
+    #[test]
+    fn comic_image_entries_sorts_by_zero_padded_number_excludes_meta() {
+        let dir = paths::test_scratch_root().join("comic-pages");
+        fs::create_dir_all(&dir).unwrap();
+        // 顺序故意写成 001 / 010 / 003 / 02（字母序会排成 001/003/010/02）。
+        for name in [
+            "ComicInfo.xml",
+            "page-001.jpg",
+            "page-010.png",
+            "page-003.jpg",
+            "page-02.gif",
+        ] {
+            fs::write(dir.join(name), format!("comic:{name}")).unwrap();
+        }
+        let entries = comic_image_entries(&dir);
+        let names: Vec<String> = entries
+            .iter()
+            .map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // ComicInfo.xml 必须被排除。
+        assert!(
+            !names.iter().any(|s: &String| s == "ComicInfo.xml"),
+            "元数据页不许进阅读页"
+        );
+        assert_eq!(
+            names,
+            vec![
+                "page-001.jpg".to_string(),
+                "page-02.gif".to_string(),
+                "page-003.jpg".to_string(),
+                "page-010.png".to_string(),
+            ],
+            "按零填充数字段数值序：001 < 02 < 003 < 010"
+        );
+        // 每项都要带真实 size 与 mtime，供适配器直接拿去渲染/走 EXIF。
+        assert!(entries
+            .iter()
+            .all(|(_, size, mtime)| *size > 0 && *mtime > 0));
+        let _ = fs::remove_dir_all(&dir).ok();
     }
 }
