@@ -92,7 +92,8 @@ png = "0.18.1"
 flate2 = "1"
 
 # ZIP decoder package: download ZIP, verify/extract DLL + versioned license folder.
-zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
+# `lzma`（纯 Rust lzma-rust2，m203 方案 C）：读得动发布包的 ZIP 方法号 14（7za -mm=LZMA）。
+zip = { version = "8", default-features = false, features = ["deflate-flate2", "lzma"] }
 
 # ── 压缩包容器（m297）：一种容器一个库，全部**编进 exe**，不随包 DLL ──
 # ★ 为什么不是 DLL：容器解析要的是「列条目 + 按条取字节」，与解码器 ABI

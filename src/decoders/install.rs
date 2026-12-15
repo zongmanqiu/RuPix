@@ -657,6 +657,21 @@ mod tests {
         assert!(unpack_zip(bytes.get_ref(), "common", "0.2.0", "common_0.2.0.dll").is_err());
     }
 
+    /// E23（m203 方案 C）：发布 ZIP 改 7-Zip 的 LZMA 方法号 14 后，解包链路必须照常。
+    /// 夹具 = `tests/fixtures/lzma_sample.zip`（7za `-tzip -mm=LZMA -mx=5 -mtm=off`
+    /// 离线造的固定字节，条目与本文件上一条用例同构）；zip crate 的**写端**不支持
+    /// LZMA（实测 `UnsupportedArchive("LZMA isn't supported for compression")`），
+    /// 所以夹具必须离线造。对真发布包的互操作由 `examples/zip_lzma_probe` 另证。
+    #[test]
+    fn zip_package_unpacks_lzma_entries() {
+        let bytes: &[u8] = include_bytes!("../../tests/fixtures/lzma_sample.zip");
+        let got =
+            unpack_zip(bytes, "common", "0.2.0", "common_0.2.0.dll").expect("LZMA 发布包必须可解");
+        assert_eq!(got.dll, b"dll");
+        assert_eq!(got.docs.len(), 1);
+        assert_eq!(got.docs[0].0, PathBuf::from("LICENSE"));
+    }
+
     /// 百分比：0 起、100 止，超收夹住，`total == 0` 不除零。
     #[test]
     fn progress_percent_clamps_and_survives_zero_total() {
