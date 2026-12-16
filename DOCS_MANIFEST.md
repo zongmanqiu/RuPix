@@ -30,6 +30,8 @@
 | `docs/排版规范.md` | **字体/字号/字重正本**（2026-11-14 建）：换字体、换字号、加字重、新增字号档位时；新元素取排版参数的规则也写在这里。例外（图标字形 / 展示性大标题）必须先在 §3 登记 | `src/ui/tokens.rs` 的 `FAMILY_UI` / `SIZE_BODY` / `FAMILY_ICON` / `SIZE_ICON` / `WEIGHT_EMPHASIS` + `python build/hygiene_scan.py`（第十六查 `literal_font`）+ 自检 |
 | `docs/扩展体系.md` | 扩展 manifest / 能力 / 目录约定 / 分层 / 安全底线变化时；未落地项随 P0.1b 更新 | `cargo test --release --lib core::ext -- --test-threads=1` + `python build/layering_scan.py` + 自检 |
 | `docs/架构总览.md` | 五层分层、§三关键类型（`DecodeBackend` / `Fail` / `ImageCache` 等）、§五解码路由与清单规则（**只写动态并集，不登记具体 DLL**）、§七性能红线、§八改动影响面任一变化；「明确不做」清单（§九）变化 | `python build/layering_scan.py` + `hygiene_scan.py` 均 `violations: 0` |
+| `docs/功能设计/README.md` | 新增 / 删除功能设计文档、四节写法、与 AGENTS/架构总览/HISTORY 的分工变化时 | 自检（表内链接可达）+ `cargo test --release --test docs_consistency -- --test-threads=1`（j1/j4/j5） |
+| `docs/功能设计/解码设计.md` | 解码真源表、跨库契约、改动同步矩阵、机器判据任一变化（改 ABI / 能力位 / 路由 / 首屏 / 打包器前先读它） | `cargo test --release --lib core::abi` + `cargo test --release --test docs_consistency` + 文中第五节各命令 |
 | `docs/解码器开发规范.md`（**宿主侧 ABI 对接说明**，自包含） | 宿主看到的 ABI 版本、导出、结构体、错误码、缓冲所有权、能力路由变化时更新；契约结构体以 `vendor/rupix-abi` 为准 | 宿主 `cargo test --release --lib core::abi -- --test-threads=1` 全绿 + `cargo test --release --test docs_consistency -- --test-threads=1` |
 | `docs/图片格式与后缀名.md` | 宿主内置路径（只有 resvg 一枚，管 svg/svgz）与「动态并集」规则变化；**具体解码器清单不写在这里**（清单真源在解码器侧，运行时用 `--list-formats`；生成视图见 `docs/格式覆盖.md`；发布包不附快照，按需 `--list-formats`） | `ext` 组测试（`python build/gate.py run ext`）+ 真实文件冒烟 |
 | `docs/格式覆盖.md` | **生成物，勿手改**：解码器仓 `decoders.json` 或 `BUILTIN_DECODERS` 变化时重跑 `python build/gen_formats.py` | `python build/gen_formats.py --check` + 自检 |
