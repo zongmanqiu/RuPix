@@ -146,13 +146,28 @@ pub(crate) fn comic_image_entries(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
         }
     }
     found.sort_by(|a, b| {
-        cmp_zero_padded(
-            &a.0.file_name().unwrap_or_default().to_string_lossy(),
-            &b.0.file_name().unwrap_or_default().to_string_lossy(),
+        cmp_natural(
+            &strip_flat_prefix(&a.0.file_name().unwrap_or_default().to_string_lossy()),
+            &strip_flat_prefix(&b.0.file_name().unwrap_or_default().to_string_lossy()),
         )
         .then_with(|| a.0.cmp(&b.0))
     });
     found
+}
+
+/// 剥掉展平层的 `NNNN__` 前缀（4 位数字 + 双下划线）。
+///
+/// ★ m406：这层前缀是 archive 展平时按**容器内条目登记序**加的壳，不是页号——
+/// 旧算法"取最后一个数字段"恰好无视它，换成全名自然排序后它就成了第一排序块
+/// （前缀序 = 登记序压过页号序，headless 页序测试当场抓包）。页序判据必须
+/// 显式剥掉它；前缀形状与 `headless.rs` 断言用的同一判据（4 位全数字 + `__`）。
+fn strip_flat_prefix(name: &str) -> &str {
+    let b = name.as_bytes();
+    if b.len() > 6 && b[..4].iter().all(|c| c.is_ascii_digit()) && &b[4..6] == b"__" {
+        &name[6..]
+    } else {
+        name
+    }
 }
 
 /// 判断条目名是不是漫画元数据（`ComicInfo.xml` 及带 ComicInfo 的变体）。
@@ -172,26 +187,47 @@ fn is_comic_image_entry(name: &str) -> bool {
         || name.ends_with(".tiff")
 }
 
-/// 零填充数字段的数值比较：取文件名**最后**一个数字段（漫画页号＝文件名里的
-/// 零填充序号，如 `page-001` 的 `001`；展平层前缀 `0002__` 的前导数字不算页号），
-/// 没有数字段时退到码点序（与名字排序一致）。
-fn cmp_zero_padded(a: &str, b: &str) -> std::cmp::Ordering {
-    fn num_seg(s: &str) -> Option<u64> {
-        let mut last: Option<u64> = None;
-        for part in s.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() {
-                continue;
+/// 文件名**全名自然排序**（m406 / 轮 3 B3 拍板，替代 m395 的「取最后一个数字段」）：
+/// 把名字切成「非数字 / 数字」交替的块，非数字块逐字节码点比、数字块剥前导零后
+/// 按"位数 → 逐位"比数值（`page2` < `page10`）；一侧耗尽者小。逐字节 UTF-8 比较
+/// 与按字符码点比较同序（UTF-8 保序），零分配。
+///
+/// 为什么不用「最后一个数字段」：多话包（`ch1_p01` / `ch2_p01`）页号跨前缀重复，
+/// 数值序会排成 `[ch1_p01, ch2_p01, ch1_p02, …]`——第 2 话第 1 页插进第 1 话中间，
+/// 比旧字母序更乱。自然排序对单话零填充（`page-001`）、多话（`ch1_p01`）、
+/// 展平层（`0002__001`）、非零填充（`page2`）全部给出阅读序；数值相等的等价名
+/// （`page-1` / `page-01`）落到调用方的全名码点 tiebreak。
+fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ai, mut bi) = (0usize, 0usize);
+    while ai < ab.len() && bi < bb.len() {
+        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
+            // 数字块：剥前导零后"位数 → 逐位"，等价于无符号数值比较且不溢出。
+            let a0 = ai;
+            let b0 = bi;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
             }
-            if let Ok(n) = part.parse::<u64>() {
-                last = Some(n);
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
             }
+            let sa = a[a0..ai].trim_start_matches('0');
+            let sb = b[b0..bi].trim_start_matches('0');
+            let ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            // 非数字块（或两侧类型不同）：逐字节码点比，命中不同即分胜负。
+            if ab[ai] != bb[bi] {
+                return ab[ai].cmp(&bb[bi]);
+            }
+            ai += 1;
+            bi += 1;
         }
-        last
     }
-    match (num_seg(a), num_seg(b)) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        _ => a.cmp(b),
-    }
+    // 前缀等长耗尽：剩得少者小（"page" < "page-001"）。
+    (ab.len() - ai).cmp(&(bb.len() - bi))
 }
 
 fn unix_secs(t: Option<std::time::SystemTime>) -> u64 {
@@ -1846,7 +1882,8 @@ mod tests {
         assert!(all.contains("ctx.want_tree && ctx.budget.packs_left == 0"));
     }
 
-    /// m395 / C12：CBZ 漫画页序——只认图片条目、排除 ComicInfo.xml、按零填充数字段数值序排。
+    /// m395 / C12 → m406（轮 3 B3）：CBZ 漫画页序——只认图片条目、排除 ComicInfo.xml、
+    /// 全名自然排序（数字段按数值比，多话/非零填充/展平层全部给出阅读序）。
     #[test]
     fn comic_image_entries_sorts_by_zero_padded_number_excludes_meta() {
         let dir = paths::test_scratch_root().join("comic-pages");
@@ -1885,6 +1922,46 @@ mod tests {
         assert!(entries
             .iter()
             .all(|(_, size, mtime)| *size > 0 && *mtime > 0));
+        let _ = fs::remove_dir_all(&dir).ok();
+    }
+
+    /// m406（轮 3 B3）：多话包回归——页号跨前缀重复（`ch1_p01` / `ch2_p01`）时，
+    /// 旧「取最后一个数字段」数值序会排成 [ch1_p01, ch2_p01, ch1_p02…]（第 2 话
+    /// 第 1 页插进第 1 话中间，比字母序更乱）；自然排序按"话号在前、页号在后"
+    /// 的块序给出正确阅读序。非零填充（`page2` < `page10`）一并在本用例钉住；
+    /// 数值相等之名（`page-1` / `page-01`）在自然层等价，由调用方的全名码点
+    /// tiebreak 定序（`page-01` < `page-1`）。
+    #[test]
+    fn comic_image_entries_natural_sort_keeps_chapters_in_order() {
+        let dir = paths::test_scratch_root().join("comic-pages-multi");
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "ch2_p02.jpg",
+            "ch1_p01.jpg",
+            "page10.png",
+            "ch1_p02.jpg",
+            "page2.png",
+            "ch2_p01.jpg",
+        ] {
+            fs::write(dir.join(name), format!("comic:{name}")).unwrap();
+        }
+        let entries = comic_image_entries(&dir);
+        let names: Vec<String> = entries
+            .iter()
+            .map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "ch1_p01.jpg".to_string(),
+                "ch1_p02.jpg".to_string(),
+                "ch2_p01.jpg".to_string(),
+                "ch2_p02.jpg".to_string(),
+                "page2.png".to_string(),
+                "page10.png".to_string(),
+            ],
+            "自然排序：话号块在前、页号块在后、非零填充按数值"
+        );
         let _ = fs::remove_dir_all(&dir).ok();
     }
 }

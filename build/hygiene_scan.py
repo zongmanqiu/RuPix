@@ -123,6 +123,14 @@ r"""
 字体族、字号、字重收进 `ui/tokens.rs` 后，本查把“新元素直接调参数”钉成硬门禁；
 例外（图标字形、展示性大标题）必须先在 `docs/排版规范.md` 登记再起名。
 
+十七查 `unexpanded_env`（2026-12-17，m406 / 轮 3 D5）：`main/` 根（第一层）不许出现
+名字含未展开环境变量字面量的目录或文件（形如 `%SystemDrive%` / `%APPDATA%` 起头的
+名字）。起因是两轮实锤：某次异常环境下 `%SystemDrive%` 未展开进 USERPROFILE，shell
+known-folder 回退链在 `main\%SystemDrive%\ProgramData\...\Caches` 落了一棵空目录树
+（轮 2 清过一次、同日复发）——工具链守卫已改为"USERPROFILE 缺失即报错"（
+`build/_common.bat`），本查是残留落盘的复发闸：名字以 `%` 开头即违规（正常文件名
+不会以百分号起头，零假警报形状）。
+
 分类计数：违规按 `abs_path` / `debug_macro` / `marker` / `boundary_doc` / `panic_source` /
 `config_last_mile` / `patch_parity` / `control_char` / `ps1_ascii` / `literal_color` /
 `ui_super_path` / `secret` / `single_window_key` / `footer_buttons` / `settings_include` /
@@ -559,6 +567,30 @@ def detect_literal_fonts(src_dir):
                 )
     if scanned == 0:
         return ["literal_font: 域内一个 ui/*.rs 都没扫到（目录形状变了，本查失明）"]
+    return bad
+
+
+# ── 十七查（2026-12-17，m406 / 轮 3 D5）：未展开环境变量字面量的落盘残骸 ──────────
+def detect_unexpanded_env_dirs(root_dir):
+    r"""main/ 第一层不得出现以 ``%`` 开头的目录/文件。
+
+    正常文件名不会以百分号起头；这种名字只可能是环境变量没展开就把路径写盘的
+    残骸（轮 2 与轮 3 各实锤一棵 ``main\\%SystemDrive%\\...`` 空目录树，根因链在
+    ``build/_common.bat`` 的 USERPROFILE 兜底行，已改为报错）。两轮只抓到"空树"
+    形态，本查只看 main 根第一层的名字，不动子树（避免与 SRC 树遍历重叠）。
+    一个条目都没枚举到 = 本查失明。
+    """
+    bad, scanned = [], 0
+    for p in sorted(root_dir.iterdir()):
+        scanned += 1
+        if p.name.startswith("%"):
+            kind = "目录" if p.is_dir() else "文件"
+            bad.append(
+                f"unexpanded_env: {p.name}/ 未展开环境变量字面量落盘的残骸（{kind}）"
+                "——来源是异常环境下把未展开字面量写进路径/环境变量；删除残留并修环境"
+            )
+    if scanned == 0:
+        return ["unexpanded_env: main 根一个条目都没枚举到（目录形状变了，本查失明）"]
     return bad
 
 
@@ -1290,6 +1322,10 @@ def main():
     # literal_font：ui 层字体/字号/字重单一来源（见模块头十六查与 detect_literal_fonts）。
     for msg in detect_literal_fonts(SRC):
         violations.append(("literal_font", msg))
+
+    # unexpanded_env：未展开环境变量字面量的落盘残骸（见模块头十七查与 detect_unexpanded_env_dirs）。
+    for msg in detect_unexpanded_env_dirs(ROOT_DIR):
+        violations.append(("unexpanded_env", msg))
 
     by_cat = {c: 0 for c in CATEGORIES}
     for cat, _ in violations:

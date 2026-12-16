@@ -71,7 +71,21 @@ REM documented in build\size_map.py.
 REM NOTE: it invalidates cargo's fingerprint, so the first build after this
 REM change is a full one (~9 min); later builds are normal again.
 REM Only set when absent: a caller can always override.
-if not defined USERPROFILE set "USERPROFILE=%SystemDrive%\Users\%USERNAME%"
+REM ★ m406 (round-3 D5): the old literal fallback here poisoned the environment.
+REM When both USERPROFILE and SystemDrive were missing, the quoted set kept
+REM SystemDrive UNEXPANDED, so USERPROFILE became the literal string and shell
+REM known-folder fallbacks wrote literal-named trees under the CWD
+REM (a SystemDrive-named ProgramData tree inside main\; recurred 12-16 after
+REM round-2 had cleaned one). Same guard discipline as the toolchain guard:
+REM empty means error - never fabricate a value from an unexpanded literal.
+REM Callers already check ERRORLEVEL after "call _common.bat" (see 4_build.bat).
+if not defined USERPROFILE (
+    echo [common] ERROR: USERPROFILE is not defined - refusing to fabricate it.
+    echo [common] The old fallback copied it from an unexpanded SystemDrive literal,
+    echo [common] which once created a SystemDrive-named directory tree under the CWD.
+    echo [common] Fix the environment first ^(launch the shell normally^).
+    exit /b 1
+)
 if not defined RUSTFLAGS set "RUSTFLAGS=-C target-feature=+crt-static --remap-path-prefix=%PROJECT_ROOT%=. --remap-path-prefix=%USERPROFILE%=~"
 
 exit /b 0

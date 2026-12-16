@@ -453,6 +453,14 @@ pub struct Viewer {
     pub(super) chrome_top: f32,
     pub(super) dpi: f32,
 
+    /// 长图首帧钉顶待办（m406 / 轮 3 B2）：`reset_view` 置位、canvas 帧首
+    /// [`Self::consume_top_anchor`] 消费（彼时视口已量、长图判定可用）。
+    /// fit 档的 `pan = (0,0)` 是"图心对齐内容区中心"——对纵向超出视口的长图，
+    /// 那意味着打开看到的是**中段**；"100% 顶部"的"顶部"必须靠这一步钉到
+    /// 「看上方」极限。非长图 / `long_image_fit` 开 / 记忆恢复（restore_view）
+    /// 的路径不置位（尊重历史 pan）。
+    pub(super) top_anchor_pending: bool,
+
     /// 当前"想要"的结果世代号；不匹配的回包一律丢弃。
     pub(super) want_seq: u64,
     /// 需要重新解码的时刻（防抖用）。`None` = 无需重新解码。

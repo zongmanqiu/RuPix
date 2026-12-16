@@ -637,6 +637,35 @@ fn j13_patch_archive_matches_worktree() {
     );
 }
 
+/// ⑯ m406（轮 3 A5）：`[patch.crates-io]` 的本地副本必须**真的被依赖树消费**。
+///
+/// j13 只守"归档 ↔ 工作副本"逐字节一致；它守不住另一个断点——patch 副本的版本
+/// 与依赖树需求不匹配时，cargo **静默**把它判成 `[patch.unused]`、改从 crates.io
+/// 拉原版：门禁全绿、j13 还在比对一份谁也不编的副本，而补丁修复一个字节都不在
+/// 生效。m350（windui 0.35.0）起 usvg 0.48.1 副本就这样失效了近两个月，SVG 中文
+/// 解码回归 20–500 倍才在检查轮被发现；当时唯一线索是 2_scan 输出里的
+/// `warning: patch usvg ... was not used in the crate graph`，被当噪音放过了。
+/// 两条判据：① lock 不得出现 `[patch.unused]`（泛，任何 patch 失效即红）；
+/// ② usvg 的 crates.io checksum 不得出现（特，path 依赖无 checksum——锁死
+/// "usvg 必须走 .3rd 本地副本"。★ usvg 升级版本时随新版本号同步这一行）。
+#[test]
+fn j21_patches_actually_consumed_by_lock() {
+    let lock = read(&main_dir().join("Cargo.lock"));
+    assert!(
+        !lock.contains("[patch.unused]"),
+        "Cargo.lock 出现 [patch.unused]——某个 [patch.crates-io] 副本版本与依赖树不匹配 \
+         被 cargo 静默弃用（补丁修复实际不在生效；查 2_scan 输出的 'patch ... was not used' 警告）"
+    );
+    // usvg 0.50.0 的 registry checksum（crates.io 原版指纹）。本地 path 副本不出 checksum。
+    const USVG_REGISTRY_CHECKSUM: &str =
+        "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802";
+    assert!(
+        !lock.contains(USVG_REGISTRY_CHECKSUM),
+        "usvg 正从 crates.io 原版编译而非 .3rd 本地副本——[patch.crates-io] 未被消费 \
+         （升级 usvg 版本时同步本判据的 checksum，见 patches/usvg-0.50.0/PATCHES.md）"
+    );
+}
+
 /// ⓮ 发布目录的自洽判据有钉子吗：`deploy.py --selftest` 必须绿。
 ///
 /// 它钉的是两件事（正本 `build/deploy.py` 第 6 条）：随包 `docs/decoders.json` 与

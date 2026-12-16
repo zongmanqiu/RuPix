@@ -818,19 +818,22 @@ pub fn transformed(
 }
 
 /// 把行主序缓冲按竖直轴取反（纵向翻转）：`out[y] → out[dh−1−y]`，行内不动。
-/// 就地做：从中间向两端逐行交换，行范围互不相交（`y != dh−1−y` 时）。用临时行落位避免
-/// 重叠借用（原地 `mem::swap` 两段行在此编译形态下受限，且逐行拷贝更直白可控）。
+/// 就地做：逐行对交换（`y ↔ dh−1−y`，两行区间互不相交；dh 奇数时中行不在循环内，
+/// `from == to` 永不成立，判据保留为防御）。★ m406（轮 3 A4）：每对的两份快照
+/// **都必须取自当前循环体内**——曾把第 0 行快照提到循环外，导致 y≥1 的所有 `to`
+/// 侧被写成第 0 行内容（dh=4 起 46% 行损坏，探针实跑 `.temp/m406-audit/` 取证；
+/// 旧测试夹具 2×2 恰为唯一侥幸尺寸，测试全绿掩盖了缺陷）。
 fn flip_v_flip(out: &mut [u8], dw: usize, dh: usize) {
     // 输出是行主序像素缓冲：每行 = dw 个像素 × 4 字节 = dw*4 字节。
     let row_len = dw * 4;
-    let a = out[..row_len].to_vec();
-    for y in (0..(dh / 2)).rev() {
+    for y in 0..(dh / 2) {
         let from = y * row_len;
         let to = (dh - 1 - y) * row_len;
         if from == to {
             continue;
         }
-        // 完整行交换：先各自存档，再把 B 写回 from、A 写回 to（两临时即可，避免原地覆盖丢失原值）。
+        // 完整行交换：两行各自先存档，再把 B 写回 from、A 写回 to（避免原地覆盖丢失原值）。
+        let a = out[from..(from + row_len)].to_vec();
         let b = out[to..(to + row_len)].to_vec();
         out[from..(from + row_len)].copy_from_slice(&b);
         out[to..(to + row_len)].copy_from_slice(&a);
@@ -1476,6 +1479,28 @@ mod tests {
         assert_eq!((w, h), (2, 3));
         assert_eq!(at(&b, w, 0, 0), 6);
         assert_eq!(at(&b, w, 1, 2), 1);
+    }
+
+    /// m406（轮 3 A4）：纵向翻转的行序正确性必须覆盖 dh≥4。旧实现的快照提到循环
+    /// 外，dh≥4 时 `to` 侧全被第 0 行内容覆盖（dh=100 实测毁 46% 行），而旧测试
+    /// 夹具 2×2 恰为唯一侥幸尺寸——本测试逐字节对照"手动倒置"，尺寸矩阵扫过
+    /// 奇偶 × 窄宽，钉死每一对行交换都取自当前循环体。
+    #[test]
+    fn flip_v_mirrors_all_row_pairs() {
+        for dh in [4usize, 5, 8, 33] {
+            for dw in [1usize, 2, 7] {
+                // 每像素唯一编号（最大 7×33=231 < 256），任何行错位/覆盖都看得见。
+                let src = make(&(0..(dw * dh) as u8).collect::<Vec<u8>>());
+                let (w, h, out) = transformed(&src, dw as u32, dh as u32, 0, false, true);
+                assert_eq!((w, h), (dw as u32, dh as u32));
+                let row_len = dw * 4;
+                for y in 0..dh {
+                    let want = &src[(dh - 1 - y) * row_len..(dh - y) * row_len];
+                    let got = &out[y * row_len..(y + 1) * row_len];
+                    assert_eq!(got, want, "dw={dw} dh={dh} 第 {y} 行与源倒置不一致");
+                }
+            }
+        }
     }
 
     /// ★ 一次成图的 `transformed` 必须与"逐步中转"的参照实现**逐字节相同**。

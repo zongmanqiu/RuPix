@@ -67,7 +67,7 @@
 | `build/build_readme.md` | 构建 / 测试脚本名、流水线步骤、环境变量契约变化 | `build/full.bat` 全绿 |
 | `build/gen_formats.py` | 解码器仓 `decoders.json` 字段 / 档位变化，或宿主 `BUILTIN_DECODERS` 变化时重生成 `docs/格式覆盖.md` | `python build/gen_formats.py --check` |
 | `patches/PATCHES.md`（windui 卷，编号只增） | 每落一枚 windui 补丁加一章；撤除时在原章写「豁免」并给原因 | `python build/hygiene_scan.py` 第 7 查 `patch_parity`（章节 ↔ `.3rd` 标记双向对；读不到任一侧判「本查失明」）+ j13 归档逐字节 |
-| `patches/usvg-0.48.1/PATCHES.md`（usvg 卷，U 号只增） | 每落一枚 usvg 补丁加一章；**判废的号不复用**（现行 U02，U01 是判废记录） | j13 归档逐字节（`deploy.py` / `docs_consistency` 的 j13 把 usvg 一起比） |
+| `patches/usvg-0.50.0/PATCHES.md`（usvg 卷，U 号只增） | 每落一枚 usvg 补丁加一章；**判废的号不复用**（U02 随 0.48.1 卷退役、判"上游已内建"，见 m406；副本被消费由 j21 守） | j13 归档逐字节（`deploy.py` / `docs_consistency` 的 j13 把 usvg 一起比） |
 | `tests/locked_decoder_dll.rs` | 真机「加载中的解码器 DLL 删不掉」这条物证判据变化（独占句柄、改名可行 / 删除 code 5） | `cargo test --release --test locked_decoder_dll -- --test-threads=1`（需要 `.build/decoders` 可寻址） |
 | `patches/README.md` | windui 补丁的**机制与生命周期**（登记 + 修改后完整文件归档）变化。★ 标题里**不写份数**：份数是第二正本，上一版写「19 份」时磁盘已到 025 | `python build/hygiene_scan.py` 第 7 查 `patch_parity`（章节 ↔ `.3rd` 标记双向对，机器读的是 PATCHES.md 与本目录归档，不读这句散文） |
 | `tests/README.md` | 测试布局（门禁组 vs 探针）变化 | `cargo test --release -- --test-threads=1` 全绿 |

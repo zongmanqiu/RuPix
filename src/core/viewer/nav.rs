@@ -56,6 +56,7 @@ impl Viewer {
             view: (0.0, 0.0, 1.0, 1.0),
             chrome_top: 0.0,
             dpi: 1.0,
+            top_anchor_pending: false,
             want_seq: 0,
             need_at: None,
             last_nav_at: Cell::new(None),
@@ -850,6 +851,10 @@ impl Viewer {
         self.fit = true;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        // m406（轮 3 B2）：长图首帧钉顶的待办。此刻视口未量、`is_long_image_in`
+        // 依赖的 `loaded` 还是旧图（防闪不清），判定与钉位都推迟到
+        // `consume_top_anchor`（canvas 帧首、`on_viewport` 之后）——彼时两样都齐。
+        self.top_anchor_pending = true;
         self.error = None;
         // 清掉查询阶段预览：换图后旧尺寸不该再显示在 info bar（元数据缓存审计 2026-10-18）。
         self.preview_meta = None;

@@ -29,7 +29,13 @@ path = "src/lib.rs"
 # `patches/usvg-0.48.1/PATCHES.md`，归档逐字节由 j13 守）。版本必须与 Cargo.lock 里的
 # usvg 0.48.1 一致；升 resvg 时整份重放。
 [patch.crates-io]
-usvg = { path = "../.3rd/usvg-0.48.1" }
+# m406（轮 3 A5）：0.48.1 → 0.50.0。m350（windui 0.35.0 / resvg 0.50）起依赖树要求
+# usvg 0.50，旧补丁副本版本不匹配被 cargo 静默判为 [patch.unused]——补丁 U02 一个
+# 字节都没在生效（SVG 中文解码回归 20–500 倍）。0.50 的 FontCache 已自带 face 级
+# 缓存（字体数据只读一次 + 字形/实例/整形全缓存，见 .3rd/usvg-0.50.0/src/text/cache.rs），
+# U02 按其登记门禁整段判废撤除；本地副本保留为供应链自主 + 离线构建（上游逐字节原版，
+# 无本地修改）。★ 门禁：lock 出现 [patch.unused] 即红（docs_consistency j21）。
+usvg = { path = "../.3rd/usvg-0.50.0" }
 
 [build-dependencies]
 # 宿主侧的 C SEH 隔离层（`build.rs` 编译 `seh_shim.c`）。只在 Windows 下实际编译，

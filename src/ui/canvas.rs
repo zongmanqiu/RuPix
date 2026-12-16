@@ -3830,6 +3830,9 @@ impl Widget for ImageCanvas {
                     canvas.dpi_scale(),
                 );
                 v.set_chrome_top(chrome_top);
+                // m406（轮 3 B2）：长图首帧钉顶的消费点——视口已量（`on_viewport`
+                // 刚跑完）、chrome 已喂，此刻钉「看上方」极限才是准确的"顶部"。
+                v.consume_top_anchor();
                 // ★ 画的是**位图**的目标矩形（SVG 切片 ≠ 整图 dst），而鸟瞰几何仍用整图 dst。
                 let base_dst = v.dst_rect(from_rect(primary_work));
                 let img_src = v.image();
@@ -5960,30 +5963,32 @@ fn exec_action(
             }
             true
         }
-        // C3（m389 / C3）：平移到边——与 WASD 平移同几何（pan_nudge），多四把键位（键见 hotkey 默认）。
+        // C3（m389→m406）：平移到边——真·跳到边缘（pan_to_edge，图缘与窗缘对齐）。
+        // m389 曾误用 pan_nudge 单步轻推（1/8 视口/步、永不对齐），m406 按候选池
+        // m218 验收判据改为取 PanRange 边界；符号系与 pan_nudge 相同（"看哪边"）。
         Action::PanToLeft => {
-            let _ = viewer.borrow_mut().pan_nudge(-1.0, 0.0);
+            let _ = viewer.borrow_mut().pan_to_edge(-1.0, 0.0);
             if let Some(ctx) = ctx {
                 ctx.mark_dirty();
             }
             true
         }
         Action::PanToRight => {
-            let _ = viewer.borrow_mut().pan_nudge(1.0, 0.0);
+            let _ = viewer.borrow_mut().pan_to_edge(1.0, 0.0);
             if let Some(ctx) = ctx {
                 ctx.mark_dirty();
             }
             true
         }
         Action::PanToTop => {
-            let _ = viewer.borrow_mut().pan_nudge(0.0, 1.0);
+            let _ = viewer.borrow_mut().pan_to_edge(0.0, 1.0);
             if let Some(ctx) = ctx {
                 ctx.mark_dirty();
             }
             true
         }
         Action::PanToBottom => {
-            let _ = viewer.borrow_mut().pan_nudge(0.0, -1.0);
+            let _ = viewer.borrow_mut().pan_to_edge(0.0, -1.0);
             if let Some(ctx) = ctx {
                 ctx.mark_dirty();
             }
@@ -9209,6 +9214,40 @@ fn system_body(h: &Handles) -> Element {
             let after = at + rel;
             assert!(after > at, "{sym} 分支里没有调用 pan_nudge");
             // 顺序：Slideshow 之后、First 之前。
+            assert!(
+                slideshow < at && at < first,
+                "{sym} 分支顺序应在 Slideshow 与 First 之间"
+            );
+        }
+    }
+
+    // m406（轮 3 B1）：平移到边接线 —— 四个 PanTo* 分支必须存在、各调 viewer 的
+    // pan_to_edge（真·跳到边缘；m389 曾误用 pan_nudge 单步轻推，永不对齐），
+    // 顺序同在 Slideshow 之后、First 之前。
+    #[test]
+    fn pan_to_edge_wiring_is_present_in_exec_action() {
+        let src = production_src();
+        let slideshow = src
+            .find("Action::Slideshow =>")
+            .unwrap_or_else(|| panic!("Slideshow 分支"));
+        let first = src
+            .find("Action::First =>")
+            .unwrap_or_else(|| panic!("First 分支"));
+        for sym in [
+            "Action::PanToLeft",
+            "Action::PanToRight",
+            "Action::PanToTop",
+            "Action::PanToBottom",
+        ] {
+            let rel = src[slideshow..first]
+                .find(&format!("{sym} =>"))
+                .unwrap_or_else(|| panic!("exec_action 缺 {sym} 分支"));
+            let at = slideshow + rel;
+            let rel = src[at..]
+                .find("pan_to_edge")
+                .unwrap_or_else(|| panic!("{sym} 分支没有调用 pan_to_edge"));
+            let after = at + rel;
+            assert!(after > at, "{sym} 分支里没有调用 pan_to_edge");
             assert!(
                 slideshow < at && at < first,
                 "{sym} 分支顺序应在 Slideshow 与 First 之间"

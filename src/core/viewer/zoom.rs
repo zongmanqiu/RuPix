@@ -89,10 +89,12 @@ impl Viewer {
         }
     }
 
-    /// 长图判定（菠萝 isLongImage 同阈值）：旋转后宽高比 > 2.5 或 < 0.4。
+    /// 长图判定（菠萝 isLongImage 同阈值）：旋转后宽高比超出 `[0.34, 3.0]`。
     ///
-    /// ★ C5（m390）：阈值从 2.5 保守收紧到 3:1（宽高比 > 3 或 < 1/3），避免把横向
-    ///   宽图（如横版截图）误判成长图——那是普通图，不该套"长图默认 100% 顶部"。
+    /// ★ C5（m390）：阈值从 2.5 保守收紧到 3:1（> 3 或 < 1/3），避免把横向宽图
+    /// （如横版截图）误判成长图——那是普通图，不该套"长图默认 100% 顶部"。
+    /// m406（轮 3 D6）注记：代码常量是 0.34（1/3 的十进制近似，判定窗比 1/3 略窄
+    /// 一丝），与"1/3"的拍板口径差 0.007 边界、行为一致地"不判长图"，可接受。
     pub(super) fn is_long_image_in(&self, rot: u8) -> bool {
         let (nw, nh) = self
             .loaded
@@ -102,7 +104,6 @@ impl Viewer {
             return false;
         }
         let ratio = nw / nh;
-        // C5（m390）：长图阈值保守 3:1（宽高比 > 3 或 < 1/3），避免把横向宽图误判成长图。
         !((0.34..=3.0).contains(&ratio))
     }
 
@@ -115,18 +116,18 @@ impl Viewer {
         if nw <= 0.0 || nh <= 0.0 || vw <= 0.0 || vh <= 0.0 {
             return 1.0;
         }
-        // C5（m390）：长图默认"100% 顶部"——宽贴满窗口、上缘贴顶、竖向可拖浏览；
-        // 显式开 `long_image_fit` 才回旧分支（按宽/按高适应，竖可拖）。非长图一律走适应窗口。
-        // C5（m390）：长图默认"100% 顶部"（宽贴满、上缘贴顶、竖可拖）；显式开 long_image_fit
+        // C5（m390）→ m406（轮 3 B2 拍板）：长图默认走**真 100% 顶部**——倍率恒 1.0
+        // （1:1 像素，文字锐利不糊；旧实现 `vw / nw` 是 fit-width，窄窗口反而缩小、
+        // 宽窗口放大到 >100%，与「100%」承诺不符）；"顶部"由 `consume_top_anchor`
+        // 把 pan.y 钉到「看上方」极限（`pan = (0,0)` 是图心居中 = 长图看到中段，
+        // m390 注释的「上缘贴顶由 pan=(0,0) 保证」是错的）。显式开 `long_image_fit`
         // 才回旧分支（按宽/按高适应）。非长图一律走适应窗口。
         if self.config.borrow().long_image_fit {
             if self.is_long_image_in(rot) {
                 return if nw < nh { vw / nw } else { vh / nh };
             }
         } else if self.is_long_image_in(rot) {
-            // 宽 = 窗口宽（100% 宽度），高按自然比例留余；上缘贴顶由 `pan=(0,0)` 保证，
-            // 竖向浏览靠 `clamp_pan` 的 overscroll 放行。
-            return vw / nw;
+            return 1.0;
         }
         (vw / nw).min(vh / nh)
     }
@@ -573,6 +574,64 @@ impl Viewer {
         } else {
             step
         }
+    }
+
+    /// 平移到边（m406 / 轮 3 B1 拍板：**真·跳到边缘**——图缘与窗缘对齐）。
+    ///
+    /// `sx`/`sy` 与 [`Self::pan_nudge`] 同符号系（"视口该往哪边看"）：+1 = 看该方向
+    /// ⇒ 取该轴 [`PanRange`] 的该侧边界，正好是那一缘与窗缘对齐的极限位（`clamp_pan`
+    /// 的域就是"图缘贴窗缘（含 overscroll 余量）"这一段）。m389 的旧实现误用
+    /// `pan_nudge(±1)` 单步轻推——一步只走 1/8 视口，按到边还得按八下且永远不对齐，
+    /// 与候选池 m218 验收判据「图左边缘与窗口左边缘对齐」不符。
+    ///
+    /// 该轴不可拖（`movable() == false`）时边界 = 当前 clamp 值 ⇒ pan 不变 ⇒
+    /// [`Self::apply_pan`] 返回 false，天然就是"不动作"；图小于窗口但 overscroll
+    /// 可拖时，"到边" = 拖到 overscroll 极限（保留 [`PAN_KEEP_VISIBLE`] 的那个位置），
+    /// 与手动拖到底的行为一致。
+    #[must_use = "返回值是「画面变了、要重绘」，吞掉就等于按了没反应"]
+    pub fn pan_to_edge(&mut self, sx: f32, sy: f32) -> bool {
+        let (rx, ry) = self.pan_limits();
+        let px = if sx < 0.0 {
+            rx.min
+        } else if sx > 0.0 {
+            rx.max
+        } else {
+            self.pan.0
+        };
+        let py = if sy < 0.0 {
+            ry.min
+        } else if sy > 0.0 {
+            ry.max
+        } else {
+            self.pan.1
+        };
+        self.apply_pan((px, py))
+    }
+
+    /// 长图首帧钉顶的待办消费（m406 / 轮 3 B2）：canvas 帧首（`on_viewport` 之后）
+    /// 调一次，只消费一次。
+    ///
+    /// 置位方是 [`super::Viewer` 的 `reset_view`]（open/navigate 汇合点）；彼时视口
+    /// 未量、`loaded` 还是上一张图（防闪不清），所以"是不是长图"与"钉到哪里"都
+    /// 必须推迟到此刻。规则：
+    /// - fit 档 + 长图 + 未开 `long_image_fit` → `pan_to_edge(0, +1)` 钉「看上方」
+    ///   极限（图上缘贴视口顶）——"100% 顶部"的"顶部"落点；
+    /// - 非长图 / 已开 `long_image_fit`（按宽/高适应、图心居中是既有口径）→ 只清
+    ///   标志，pan 保持 `reset_view` 的 `(0, 0)`；
+    /// - `restore_view`（阅读记忆恢复）**不置位**——尊重记忆里的 pan。
+    pub(crate) fn consume_top_anchor(&mut self) {
+        if !self.top_anchor_pending {
+            return;
+        }
+        self.top_anchor_pending = false;
+        if !self.fit || self.config.borrow().long_image_fit {
+            return;
+        }
+        if !self.is_long_image_in(self.rot) {
+            return;
+        }
+        // 钉顶尽力而为：图已在极限位（如视口尚未缩放完）时返回 false 属正常态。
+        let _ = self.pan_to_edge(0.0, 1.0);
     }
 
     /// 平移的唯一入口：写入 → 夹取 → **比较**。返回 `true` 才算"画面变了、要重绘"。

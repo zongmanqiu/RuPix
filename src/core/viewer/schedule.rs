@@ -292,17 +292,22 @@ impl Viewer {
         Some(Self::preview_pixels(nw, nh))
     }
 
-    /// C9（m394）预览降采样档位：把大图自然尺寸按固定预览上限等比缩到
-    /// `(PREVIEW_MAX_W, PREVIEW_MAX_H)`（最小边保 100 防 1×1 崩），保留等比
-    /// （解码器按框解、`fit_to` 上屏，不拉伸变形）。预览位图落地后由整图升级档替换。
+    /// C9（m394）预览降采样档位：把大图自然尺寸按固定预览上限**等比**缩到
+    /// `(PREVIEW_MAX_W, PREVIEW_MAX_H)`。预览位图落地后由整图升级档替换。
+    ///
+    /// ★ m406（轮 3 S2）：旧实现对宽高**各自** `max(100)`——超极端长宽比（如
+    /// 30000×2000）会发出 640×100 的**非等比**请求框。官方解码器按 ABI 契约
+    /// "不得擅自拉伸变形、等比缩进"兜住了不会变形，但对不守契约的第三方解码器
+    /// 是个变形陷阱，而且注释自述的"保留等比"与实际行为不符。改为真等比：
+    /// 只保 `≥1`（防 1×1 崩），极端长宽比给出的窄条预览由整图升级档正常接管。
     fn preview_pixels(nw: u64, nh: u64) -> (u32, u32) {
         let (max_w, max_h) = (PREVIEW_MAX_W, PREVIEW_MAX_H);
         let fw = nw.max(1) as f64;
         let fh = nh.max(1) as f64;
         let s = ((max_w as f64 / fw).min(max_h as f64 / fh)).min(1.0);
         let (cw, ch) = (fw * s, fh * s);
-        let (cw, ch) = (cw.max(100.0).round(), ch.max(100.0).round());
-        (cw.max(1.0) as u32, ch.max(1.0) as u32)
+        let (cw, ch) = (cw.round().max(1.0), ch.round().max(1.0));
+        (cw as u32, ch as u32)
     }
 
     /// 一发主画面请求出门：重置"等了多久"的时钟与"已报卡住"位（m71）。

@@ -363,6 +363,22 @@ fn long_image_preview_only_for_large_images() {
     let (w, h) = v_large.preview_box(&path.clone()).expect("大图应给预览档");
     assert!(w <= 640 && h <= 480, "预览档不能超过预览上限");
     assert!(w * h > 0, "预览档必须是正尺寸");
+    // m406（轮 3 S2）：极端长宽比必须保持等比——30000×2000（15:1）应给 640×43
+    // 左右的等比框，而不是旧实现各自 max(100) 硬抬出来的 640×100（纵横比错）。
+    let mut v_extreme = viewer_with_image();
+    v_extreme.meta_cache.insert(
+        path.clone(),
+        Meta {
+            natural: (30000, 2000),
+            ..Default::default()
+        },
+    );
+    let (ew, eh) = v_extreme.preview_box(&path).expect("极端长宽比应给预览档");
+    assert_eq!(
+        (ew, eh),
+        (640, 43), // 30000×2000 等比缩到 640 宽：43 = round(2000 × 640/30000)
+        "预览框纵横比必须与原图等比（30000×2000 → 640×43，不是 640×100）"
+    );
     // 普通图（800×600）：不给预览档，走视口首解。
     let mut v_normal = viewer_with_image();
     v_normal.meta_cache.insert(
@@ -1007,6 +1023,8 @@ fn wasd_nudge_signs_follow_viewport_direction() {
 
 /// m388（C2）：纵向翻转只改行序、行内不动——取一张每行首字节互异的图，翻转后
 /// 上缘应等于原图下缘、下缘等于原图上缘（行内保持原样）。
+/// ★ m406（轮 3 A4）：夹具从 2×2 升到 3×4——2×2 恰是旧缺陷（快照提出循环外）
+/// 唯一侥幸不暴露的尺寸，dh≥4 必须在 viewer 管线级也被覆盖。
 #[test]
 fn vertical_flip_mirrors_rows_only() {
     use crate::core::decode::{Decoder, Done};
@@ -1016,23 +1034,25 @@ fn vertical_flip_mirrors_rows_only() {
         Rc::new(Decoder::spawn_with(tx)),
         Rc::new(RefCell::new(Config::default())),
     );
-    // 每行两列首字节互异（0x10+行号 / 0x11+行号），行内其余不变 ⇒ 翻行序就能直接看出来。
-    let mut px = vec![0u8; 2 * 2 * 4];
-    for y in 0..2usize {
-        px[(y * 2) * 4] = 0x10 + y as u8;
-        px[(y * 2 + 1) * 4] = 0x11 + y as u8;
+    // 3×4：每行首字节互异（0x10+行号），行内递增（0x11+行号+列）⇒ 翻行序就能直接看出来。
+    let mut px = vec![0u8; 3 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..3usize {
+            px[(y * 3 + x) * 4] = 0x10 + y as u8;
+            px[(y * 3 + x) * 4 + 1] = 0x11 + (y + x) as u8;
+        }
     }
     assert!(
         v.apply(Done {
             seq: 0,
             path: std::path::PathBuf::from("flip_v.png"),
             out: Ok(Decoded {
-                natural: (2, 2),
+                natural: (3, 4),
                 region: None,
                 anim: Anim::STATIC,
                 bitmap: Bitmap {
-                    width: 2,
-                    height: 2,
+                    width: 3,
+                    height: 4,
                     rgba: px,
                 },
             }),
@@ -1040,20 +1060,27 @@ fn vertical_flip_mirrors_rows_only() {
         "夹具装图必须成功"
     );
     v.on_viewport(0.0, 0.0, 100.0, 100.0, 1.0);
-    // 2×2（4 像素）远小于 ORIENT_SYNC_PIXELS ⇒ 当场重算上屏位图，无需等派生线程。
-    let (b_top, b_bottom) = {
+    // 12 像素远小于 ORIENT_SYNC_PIXELS ⇒ 当场重算上屏位图，无需等派生线程。
+    let row = |base: &[u8], y: usize| base[(y * 3) * 4..(y * 3) * 4 + 4].to_vec();
+    let before: Vec<Vec<u8>> = {
         let base = &v.loaded.as_ref().unwrap().base_rgba[..];
-        (base[0..4usize].to_vec(), base[8..12usize].to_vec())
+        (0..4usize).map(|y| row(base, y)).collect()
     };
     v.toggle_flip_v();
     let after: &[u8] = &v.image().unwrap().rgba[..];
-    eprintln!("DEBUG after={after:?} b_top={b_top:?} b_bottom={b_bottom:?}");
-    assert_eq!(after[0..4usize], b_bottom, "翻转后上缘 = 原图下缘");
-    assert_eq!(after[8..12usize], b_top, "翻转后下缘 = 原图上缘");
+    for y in 0..4usize {
+        assert_eq!(
+            &after[(y * 3) * 4..(y * 3) * 4 + 4],
+            &before[3 - y][..],
+            "翻转后第 {y} 行必须等于原图第 {} 行（行内不动）",
+            3 - y
+        );
+    }
 }
 
-/// C5（m390）：长图默认"100% 顶部"（宽贴满窗口、上缘贴顶、竖向可拖）；显式开
-/// `long_image_fit` 才回旧分支；非长图仍走适应窗口；长图阈值保守 3:1。
+/// C5（m390）→ m406（轮 3 B2 拍板）：长图默认"真 100% 顶部"——倍率恒 1.0（1:1 像素），
+/// 首帧 `consume_top_anchor` 把 pan.y 钉到「看上方」极限（图上缘贴视口顶）；
+/// 显式开 `long_image_fit` 才回旧分支；非长图仍走适应窗口；长图阈值保守 3:1。
 #[test]
 fn long_image_defaults_to_top_fit() {
     let mut long = viewer_with_sized_image(2000, 200); // 10:1 长图，阈值 3:1 判成长图
@@ -1065,22 +1092,41 @@ fn long_image_defaults_to_top_fit() {
     long.on_viewport(0.0, 0.0, 400.0, 300.0, 1.0);
     assert_eq!(
         long.fit_scale_in(0),
-        400.0 / 2000.0,
-        "长图默认宽贴满窗口（100% 顶部）"
+        1.0,
+        "长图默认真 100%（1:1 像素，不随窗口宽窄缩放）"
     );
     assert_eq!(
         long.scale(),
         long.fit_scale_in(0),
         "fit 档 scale = fit_scale_in"
     );
-    // 显式开 long_image_fit：回旧分支（按高适应 vh/nh = 300/200）。
+    // m406：钉顶待办的消费行为。viewer_with_sized_image 走 apply 安装（不经
+    // reset_view），这里手动置位等价模拟"open/navigate 汇合点"的那一步。
+    long.top_anchor_pending = true;
+    long.consume_top_anchor();
+    let (_, ry) = long.pan_limits();
+    assert_eq!(long.pan().1, ry.max, "长图首帧应钉在「看上方」极限（顶部）");
+    assert!(!long.top_anchor_pending, "待办只消费一次");
+    // 横向 2000×1.0=2000 在 400 视口同样超出：纵向钉顶不得把横向拽走（横向保持原 pan.x）。
+    let px = long.pan().0;
+    long.consume_top_anchor();
+    assert_eq!(long.pan().0, px, "重复消费是 no-op（待办已清）");
+    // 显式开 long_image_fit：回旧分支（按高适应 vh/nh = 300/200）；待办已清，pan 不再钉顶。
     long.config.borrow_mut().long_image_fit = true;
+    long.top_anchor_pending = true;
+    long.consume_top_anchor();
+    assert!(!long.top_anchor_pending, "开 fit 分支也照常清待办");
     assert_eq!(
         long.fit_scale_in(0),
         300.0 / 200.0,
         "开 long_image_fit 回旧分支（按高适应）"
     );
-    // 非长图（4×4）仍走适应窗口：min(宽/长) = 25。
+    assert_eq!(
+        long.pan().1,
+        ry.max,
+        "fit 分支不钉顶（pan 保持原位，尊重既有口径）"
+    );
+    // 非长图（4×4）仍走适应窗口：min(宽/长) = 25；待办消费只清标志、不动 pan。
     let mut sq = viewer_with_sized_image(4, 4);
     sq.fit = true;
     sq.on_viewport(0.0, 0.0, 100.0, 100.0, 1.0);
@@ -1090,6 +1136,35 @@ fn long_image_defaults_to_top_fit() {
         25.0,
         "非长图仍适应窗口 min(100/4,100/4)=25"
     );
+    let (sq_px, sq_py) = sq.pan();
+    sq.consume_top_anchor();
+    assert_eq!(
+        (sq_px, sq_py),
+        sq.pan(),
+        "非长图消费待办后 pan 必须纹丝不动"
+    );
+}
+
+/// m406（轮 3 B1）：平移到边 = 图缘与窗缘对齐——放大后的图，PanToRight 一次
+/// pan.x 应恰好钉在 pan_limits 的 max（右缘对齐极限），再按同方向不再动（幂等），
+/// 反向则钉到 min。m389 旧实现（pan_nudge 单步）按一下只走 1/8 视口、永不触界。
+#[test]
+fn pan_to_edge_lands_on_pan_limits() {
+    let mut v = viewer_with_sized_image(2000, 2000);
+    v.fit = false;
+    v.zoom = 2.0; // 手动档 2×，2000 图在 400 视口必可拖
+    v.on_viewport(0.0, 0.0, 400.0, 300.0, 1.0);
+    let (rx, ry) = v.pan_limits();
+    assert!(rx.movable() && ry.movable(), "2× 2000 图必可拖");
+    assert!(v.pan_to_edge(1.0, 0.0), "第一次到边必须真的移动");
+    assert_eq!(v.pan().0, rx.max, "PanToRight 后 pan.x 应钉在右缘对齐极限");
+    assert!(!v.pan_to_edge(1.0, 0.0), "已在右缘再按同方向不应再动");
+    assert!(v.pan_to_edge(-1.0, 0.0), "反向到边必须真的移动");
+    assert_eq!(v.pan().0, rx.min, "PanToLeft 后 pan.x 应钉在左缘对齐极限");
+    assert!(v.pan_to_edge(0.0, 1.0), "纵向到边必须真的移动");
+    assert_eq!(v.pan().1, ry.max, "PanToTop 后 pan.y 应钉在看上方极限");
+    // x 已在 min 侧极限（上次 PanToLeft），y 到边不得把 x 也拽走。
+    assert_eq!(v.pan().0, rx.min, "单轴到边不得影响另一轴");
 }
 
 /// 平移（拖图 / 鸟瞰导航）必须给 SVG 安排可视区域重渲；位图不该触发解码。

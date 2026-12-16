@@ -132,10 +132,11 @@ python build\hygiene_scan.py      # 硬编路径 / 调试残留 / TODO 真标记
 | 构建脚本（`build/full.bat` 及编号步骤脚本） | 未在文档体系登记的临时文档（→ `.temp/`） |
 
 > 第三方依赖 `windui` 位于仓库根 `.3rd/wind-ui-rust-0.35.0`（本地 path 依赖）；
-> `usvg` 0.48.1 位于 `.3rd/usvg-0.48.1`（经 `Cargo.toml` 的 `[patch.crates-io]` 接入，
-> 补丁登记在 `patches/usvg-0.48.1/PATCHES.md`，归档逐字节由 j13 守）。
+> `usvg` 0.50.0 位于 `.3rd/usvg-0.50.0`（经 `Cargo.toml` 的 `[patch.crates-io]` 接入，
+> 补丁登记在 `patches/usvg-0.50.0/PATCHES.md`，归档逐字节由 j13 守；副本被消费由
+> j21 守——m350 起 0.48.1 副本曾被静默判 `[patch.unused]` 近两个月）。
 > **禁止**把 `main/` 文件复制到 `.3rd/`；反向也不允许（第三方库的修改要先登记补丁再重放：
-> windui 见 `patches/PATCHES.md`，usvg 见 `patches/usvg-0.48.1/PATCHES.md`，编号只增）。
+> windui 见 `patches/PATCHES.md`，usvg 见 `patches/usvg-0.50.0/PATCHES.md`，编号只增）。
 > ★ 解码器侧也有一个补丁副本：`.3rd/emfsdk-0.2.0`（只服务 `doc` 解码器的 `doc-emf` 成员，
 > 与插件通道无关）。它的公开登记在解码器侧仓库自己的 `patches/emfsdk-0.2.0/`（那份登记不在本仓），
 > 不归本文件的 `patches/` 管——宿主仓只记"它在、谁在用"；上游核对日期由解码器仓
@@ -182,7 +183,7 @@ RuPix/
 │  │                  序）；另有 `*_probe.ps1` 一整套真机探针（灌真输入 / PrintWindow 取证）
 │  ├─ docs/           长期文档
 │  ├─ assets/         品牌图标（svg，`include_bytes!` 进 exe）+ PE 图标资源（`rupix.ico` / `rupix.rc` / `version.rc.in`，构建期用）
-│  ├─ patches/        第三方补丁登记（windui 卷 `PATCHES.md` + usvg 卷 `usvg-0.48.1/PATCHES.md`，编号只增）
+│  ├─ patches/        第三方补丁登记（windui 卷 `PATCHES.md` + usvg 卷 `usvg-0.50.0/PATCHES.md`，编号只增）
 │  ├─ theme/          看图窗口配色方案（随包 `dark.ini` / `light.ini` + `README.txt`；与 `ui/tokens.rs` 内置表逐字段相等，由单测守）
 │  ├─ seh_shim.c      C SEH 隔离层（build.rs 编译）
 │  └─ build.rs        编译 seh_shim.c（cc，static_crt）
@@ -192,7 +193,7 @@ RuPix/
 ├─ .build/             发布目录：rupix.exe + decoders/*.dll + plugins/<id>/ + docs/（随包清单
 │                      与 MCP 接入指南）+ **`LICENSE` + `THIRD-PARTY-NOTICES.md`**（m182：许可全文与第三方
 │                      署名随作品到达，`deploy.py` 硬拦——缺料或放错内容就不给部署）
-├─ .3rd/               第三方本地副本：windui + usvg 0.48.1（宿主）+ emfsdk 0.2.0（解码器 doc 的 Rust 补丁副本）+ 解码器侧 C/C++ 源与构建工具链（doc-legacy 静态库 libcdr/libwpg/libzmf/librevenge、vcpkg；stb 已退役、libde265/libheif/jxrlib 为未接入候选）——逐目录台账见 `.3rd/README.md`
+├─ .3rd/               第三方本地副本：windui + usvg 0.50.0（宿主）+ emfsdk 0.2.0（解码器 doc 的 Rust 补丁副本）+ 解码器侧 C/C++ 源与构建工具链（doc-legacy 静态库 libcdr/libwpg/libzmf/librevenge、vcpkg；stb 已退役、libde265/libheif/jxrlib 为未接入候选）——逐目录台账见 `.3rd/README.md`
 └─ .temp/              ★ **构建期**临时与编译中间产物（宿主 `target/`、解码器 `decoder-target/`、日志 / 探针 / 样本）；运行时缓存不落这里（见下便携铁律）
 ```
 

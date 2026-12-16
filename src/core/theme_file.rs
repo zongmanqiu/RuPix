@@ -53,6 +53,13 @@ pub fn parse(text: &str) -> HashMap<String, Rgba> {
             // 别名：查已定义的表。前向引用 / 未定义 → None。
             out.get(v).copied()
         };
+        // m406（轮 3 C4）：无效值必须留痕——曾全程静默回落默认，"主题改了不生效"
+        // 无从排查（本文件头注释承诺"记日志"，实现却从未兑现）。
+        if resolved.is_none() {
+            log::warn!(
+                "[theme] 参数 `{k}` 的值 `{v}` 不是合法颜色字面值，或引用了未定义/前向的别名——已回落内置默认"
+            );
+        }
         if let Some(rgba) = resolved {
             out.insert(k.to_string(), rgba);
         }

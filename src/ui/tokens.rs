@@ -570,6 +570,12 @@ pub fn apply_theme_file(name: &str) -> (&'static str, bool) {
     let Ok(text) = std::fs::read_to_string(&path) else {
         let rev = theme_rev();
         reset_theme_colors();
+        // m406（轮 3 C4）：变化点留痕。本函数每帧被调（未变早退），只有走到
+        // 这里才是"内容真的变了/文件没了"——此时不记，用户就没有任何线索。
+        log::warn!(
+            "[theme] 主题文件缺失 name={name} path={}，已复位内置配色",
+            path.display()
+        );
         return ("主题文件缺失，用内置配色", theme_rev() != rev);
     };
     // 内容去重：记 (文件名, 全文)，只有变了才往下走——这也是"改文件下一帧生效"的判据。
@@ -579,11 +585,17 @@ pub fn apply_theme_file(name: &str) -> (&'static str, bool) {
     }
     *last = Some((name.to_string(), text.clone()));
     drop(last);
-    // 复位到当前深浅档的内置默认，再用文件覆盖：从干净默认出发，
-    // 避免"改了文件又改回去"时残留旧覆盖值。
+    // 复位到当前深浅档的内置默认，再用文件覆盖：从干净默认出发，避免"改了文件又改回去"时残留旧覆盖值。
     reset_theme_colors();
     let colors = crate::core::theme_file::parse(&text);
     let n = apply_theme_colors(&colors);
+    // m406（轮 3 C4）：加载结果留痕（n = 实际改动的参数数，colors.len() = 解析成功数；
+    // 两者都为 0 = 文件里没有任何有效参数）。非法参数的明细由 parse 侧逐条 warn。
+    log::info!(
+        "[theme] loaded name={name} applied={n} parsed={} bytes={}",
+        colors.len(),
+        text.len()
+    );
     (
         if n > 0 {
             "已加载主题文件"
