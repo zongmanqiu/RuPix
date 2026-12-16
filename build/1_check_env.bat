@@ -99,10 +99,10 @@ if exist "%PROJECT_ROOT%\.3rd\wind-ui-rust-0.35.0\Cargo.toml" (
 )
 
 REM ---- usvg (patched crate, [patch.crates-io]) -----------------------------
-if exist "%PROJECT_ROOT%\.3rd\usvg-0.48.1\Cargo.toml" (
-    echo   [OK] .3rd\usvg-0.48.1
+if exist "%PROJECT_ROOT%\.3rd\usvg-0.50.0\Cargo.toml" (
+    echo   [OK] .3rd\usvg-0.50.0
 ) else (
-    echo   [ERROR] missing .3rd\usvg-0.48.1 - main\Cargo.toml patches
+    echo   [ERROR] missing .3rd\usvg-0.50.0 - main\Cargo.toml patches
     echo           this crate via [patch.crates-io]; a stale copy shows up as
     echo           a patch error, not a missing path. Restore from a snapshot
     set "ENV_FAIL=1"

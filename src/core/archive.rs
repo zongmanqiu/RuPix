@@ -147,8 +147,8 @@ pub(crate) fn comic_image_entries(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
     }
     found.sort_by(|a, b| {
         cmp_natural(
-            &strip_flat_prefix(&a.0.file_name().unwrap_or_default().to_string_lossy()),
-            &strip_flat_prefix(&b.0.file_name().unwrap_or_default().to_string_lossy()),
+            strip_flat_prefix(&a.0.file_name().unwrap_or_default().to_string_lossy()),
+            strip_flat_prefix(&b.0.file_name().unwrap_or_default().to_string_lossy()),
         )
         .then_with(|| a.0.cmp(&b.0))
     });
