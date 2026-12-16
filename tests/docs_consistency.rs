@@ -503,18 +503,28 @@ fn j11_structure_gen_selftest() {
     assert!(status.success(), "structure_gen --selftest 失败");
 }
 
-/// ⑫ 体积数字只有一个正本：宪章 §4.1 的「当前 exe：」行必须等于刚构建出的 exe；
+/// ⑫ 体积数字只有一个正本：宪章 §4.1 的「当前 exe：」行必须等于**部署形态**的 exe；
 /// README 与待办**禁止**再写具体字节数或 MiB（它们只能指向账本）。
 ///
-/// 取 exe 的顺序：先 `.temp/target/release`（流水线第 5 步测试时这是本轮刚构建的），
-/// 再 `.build`（部署后的分发包）。两个都没有 = 明确失败——静默跳过会让这条门禁
-/// 在别的机器上变成"0 用例照样退出 0"的幽灵条目（m39 的教训）。
+/// 取 exe 的顺序：先 `.build`（最近一次 6_deploy 的产物，许可/版本/本机路径门禁背书，
+/// 且 deploy 后由开发者跑 size_map 同步宪章），再 `.temp/target/release`（从未部署过的
+/// 新克隆回落，对账最近一次任意会话的构建）。
+///
+/// ★ 旧顺序是「先 target 后 .build」——它假设了"读它时流水线第 4 步刚跑完"。实证
+///   （2026-12-16 检查轮 2）：同一份源码在 `cargo build` / 全量 `cargo test` /
+///   单跑一个测试目标三种会话下链出的 exe 字节互不相同（差 +7,168 B 量级，cargo 的
+///   feature 统一随目标集合变化），target 里的 exe 取决于"最后谁链的"——旧判据在
+///   流水线外必然间歇性红，宪章数字随之追着会话漂移改。正本只能锚在有门禁背书的
+///   部署形态上；改体积的轮次的纪律见 `docs/功能设计/发布链设计.md`（4_build →
+///   6_deploy → size_map → 同步宪章/HISTORY，中途 5_test 读旧部署物对旧宪章=绿）。
+///   两个都没有 = 明确失败——静默跳过会让这条门禁在别的机器上变成"0 用例照样退出 0"
+///   的幽灵条目（m39 的教训）。
 #[test]
 fn j12_exe_size_has_one_source() {
     let root = main_dir().parent().unwrap().to_path_buf();
     let exe = [
-        root.join(".temp/target/release/rupix.exe"),
         root.join(".build/rupix.exe"),
+        root.join(".temp/target/release/rupix.exe"),
     ]
     .into_iter()
     .find(|p| p.is_file())
