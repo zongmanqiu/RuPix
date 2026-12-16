@@ -34,6 +34,12 @@
 | `docs/功能设计/解码设计.md` | 解码真源表、跨库契约、改动同步矩阵、机器判据任一变化（改 ABI / 能力位 / 路由 / 首屏 / 打包器前先读它） | `cargo test --release --lib core::abi` + `cargo test --release --test docs_consistency` + 文中第五节各命令 |
 | `docs/功能设计/架构设计.md` | 五层 / 禁引 / 装配点 / 新功能归属任一变化 | `python build/layering_scan.py` + `hygiene_scan.py` + `docs_consistency::j7/j19` |
 | `docs/功能设计/UI与面板设计.md` | 左右坞 / 底部条 / 权重布局 / split handle / 绘制三契约任一变化（加面板前先读 §5 K218） | `cargo test --release --lib ui` + hygiene 字面色值/字体查 + 文中第五节 grep 判据 |
+| `docs/功能设计/设置页与对话框设计.md` | 设置 tab / 两列版式 / 底栏唯一构造点 / 搜索任一变化 | `cargo test --release --lib ui::settings` + hygiene footer_buttons查 + j20 |
+| `docs/功能设计/快捷键与输入设计.md` | 按键链路 / 单键不变式 / 裸空格保留 / 边界翻译任一变化 | `cargo test --release --lib core::hotkey` + `to_key_input` 用例 |
+| `docs/功能设计/文件浏览与包层设计.md` | 文件列表 / 排序筛选 / 压缩包逐层 / 清单路由同源任一变化 | `cargo test --release --lib core::file_list` + `core::archive` |
+| `docs/功能设计/窗口与系统集成设计.md` | 无边框 / 透明 / 置顶 / 单例 / 托盘 / 文件关联 / DPI 任一变化 | `python build/layering_scan.py` + `cargo test --release --lib platform::association` |
+| `docs/功能设计/诊断与运维设计.md` | 日志 / 会话头 / 崩溃取证 / dump_sym / 本体更新任一变化 | `dump_sym.py` + `check_update_asset.py` + 会话头用例 |
+| `docs/功能设计/主题与设计令牌设计.md` | tokens / 两套主题 / 排版版式规范任一变化 | `python build/hygiene_scan.py`（色值/字体查）+ j20 + theme 相等单测 |
 | `docs/功能设计/扩展体系设计.md` | 插件协议 / 形态 / 实时预览 / 跨仓同步任一变化 | 插件仓 `check_manifests.py` + 宿主 `core::ext` 组测试 |
 | `docs/功能设计/缓存与预览设计.md` | 三车道 / 首屏两阶段 / 纹理判脏 / 连续阅读任一变化 | `core::viewer` + `core::thumbs` 组测试 + `bench_decode` 基线复测 |
 | `docs/功能设计/配置与持久化设计.md` | ini 键 / 便携落点 / 日志形状任一变化 | `python build/hygiene_scan.py` + `config_compat` 测试 |
