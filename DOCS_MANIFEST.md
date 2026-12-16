@@ -33,6 +33,7 @@
 | `docs/功能设计/README.md` | 新增 / 删除功能设计文档、四节写法、与 AGENTS/架构总览/HISTORY 的分工变化时 | 自检（表内链接可达）+ `cargo test --release --test docs_consistency -- --test-threads=1`（j1/j4/j5） |
 | `docs/功能设计/解码设计.md` | 解码真源表、跨库契约、改动同步矩阵、机器判据任一变化（改 ABI / 能力位 / 路由 / 首屏 / 打包器前先读它） | `cargo test --release --lib core::abi` + `cargo test --release --test docs_consistency` + 文中第五节各命令 |
 | `docs/功能设计/架构设计.md` | 五层 / 禁引 / 装配点 / 新功能归属任一变化 | `python build/layering_scan.py` + `hygiene_scan.py` + `docs_consistency::j7/j19` |
+| `docs/功能设计/UI与面板设计.md` | 左右坞 / 底部条 / 权重布局 / split handle / 绘制三契约任一变化（加面板前先读 §5 K218） | `cargo test --release --lib ui` + hygiene 字面色值/字体查 + 文中第五节 grep 判据 |
 | `docs/功能设计/扩展体系设计.md` | 插件协议 / 形态 / 实时预览 / 跨仓同步任一变化 | 插件仓 `check_manifests.py` + 宿主 `core::ext` 组测试 |
 | `docs/功能设计/缓存与预览设计.md` | 三车道 / 首屏两阶段 / 纹理判脏 / 连续阅读任一变化 | `core::viewer` + `core::thumbs` 组测试 + `bench_decode` 基线复测 |
 | `docs/功能设计/配置与持久化设计.md` | ini 键 / 便携落点 / 日志形状任一变化 | `python build/hygiene_scan.py` + `config_compat` 测试 |
