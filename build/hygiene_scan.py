@@ -575,10 +575,18 @@ def detect_unexpanded_env_dirs(root_dir):
     r"""main/ 第一层不得出现以 ``%`` 开头的目录/文件。
 
     正常文件名不会以百分号起头；这种名字只可能是环境变量没展开就把路径写盘的
-    残骸（轮 2 与轮 3 各实锤一棵 ``main\\%SystemDrive%\\...`` 空目录树，根因链在
-    ``build/_common.bat`` 的 USERPROFILE 兜底行，已改为报错）。两轮只抓到"空树"
+    残骸（轮 2 与轮 3 各实锤一棵 ``main\\%SystemDrive%\\...`` 空目录树）。两轮只抓到"空树"
     形态，本查只看 main 根第一层的名字，不动子树（避免与 SRC 树遍历重叠）。
     一个条目都没枚举到 = 本查失明。
+
+    ★ m411 补根因（机器实验）：本机/沙箱的 HKLM 环境块系统性缺失 SystemDrive 与
+    ProgramData——子进程展开已知文件夹串（Common AppData 注册表值 =
+    "%ProgramData%"）直接失败（SHGetFolderPath 实测 0x80070003；同机健康环境对照
+    返回 C:\ProgramData），任何以 CSIDL_FLAG_CREATE 落缓存的组件都会在 CWD 下
+    mkdir 字面量树。修复 = _common.bat / gate.py / toolchain.ps1 三处入口从
+    SystemRoot 推导补齐（子进程继承后展开恢复正常）；旧 _common 兜底行只是同族
+    问题的 cmd 侧实例，不是唯一来源。本查保留作复发闸：字面量残骸一旦再落盘，
+    说明有新的入口绕过了修复。
     """
     bad, scanned = [], 0
     for p in sorted(root_dir.iterdir()):

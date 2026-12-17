@@ -57,6 +57,16 @@ def run_one(name: str, pat) -> bool:
     # 积过 369 个目录）。这里继续把 TEMP/TMP 指过来是给 link.exe 一类的中间文件用的——
     # 它必须是**不带 `..` 的绝对路径**，否则 `link.exe` 按自己的 CWD 再解一次会 LNK1104。
     env["TEMP"] = env["TMP"] = str(MAIN.parent / ".temp")
+    # ★ m411：已知文件夹环境修复——本机/沙箱壳可能缺 SystemDrive / ProgramData
+    # （HKLM Session Manager\Environment 里就没有），子进程展开已知文件夹串
+    # （Common AppData = "%ProgramData%"）会拿到未展开字面量，任何往 Common
+    # AppData 落缓存的组件都会在 CWD 下 mkdir 一棵 "main\%SystemDrive%\ProgramData\..."
+    # 字面量树（实锤三棵，实验证据见 .plan/m411 台账）。从 SystemRoot（Windows 上恒在）
+    # 推导补齐，与 build\_common.bat 的修复同一口径。SystemRoot 缺席时跳过（不凭空造）。
+    if not env.get("SystemDrive") and env.get("SystemRoot"):
+        env["SystemDrive"] = env["SystemRoot"][:2]
+    if not env.get("ProgramData") and env.get("SystemDrive"):
+        env["ProgramData"] = env["SystemDrive"] + "\\ProgramData"
     # K216：本脚本自己起 cargo，就必须注入与 `build\_common.bat` 同一串 RUSTFLAGS。
     # 裸跑时 cargo 回落到 `.cargo/config.toml`（只有 `+crt-static`、没有两条 remap），
     # 于是依赖 crate 的 rlib 被重编成无 remap 形态；事后改用正规 bat 增量构建也洗不干净，

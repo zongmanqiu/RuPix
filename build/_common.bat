@@ -86,6 +86,19 @@ if not defined USERPROFILE (
     echo [common] Fix the environment first ^(launch the shell normally^).
     exit /b 1
 )
+REM ★ m411: known-folder env repair. This box (and any sandbox/CI shell) can lack
+REM SystemDrive / ProgramData entirely (verified: absent from HKLM Session Manager
+REM Environment). Then every child (cargo, cl/link, the exe itself) fails to expand
+REM the known-folder registry strings ("Common AppData" = "%ProgramData%"), and
+REM anything creating its cache under Common AppData ends up mkdir-ing a LITERAL
+REM "%SystemDrive%\ProgramData\..." tree relative to the CWD - observed three times
+REM under main\ (m406 D5 + round-2 D2; SHGetFolderPath proven 0x80070003 with a
+REM healthy-env control returning C:\ProgramData, see .plan/m411 台账).
+REM Derived from SystemRoot (always present on Windows), never from an unexpanded
+REM literal - same guard discipline as the USERPROFILE check above.
+if not defined SystemDrive if defined SystemRoot for %%A in ("%SystemRoot%") do set "SystemDrive=%%~dA"
+if not defined ProgramData if defined SystemDrive set "ProgramData=%SystemDrive%\ProgramData"
+
 if not defined RUSTFLAGS set "RUSTFLAGS=-C target-feature=+crt-static --remap-path-prefix=%PROJECT_ROOT%=. --remap-path-prefix=%USERPROFILE%=~"
 
 exit /b 0
