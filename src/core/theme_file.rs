@@ -107,7 +107,11 @@ pub fn parse_base(text: &str) -> Option<bool> {
         if k.trim() != "base" {
             continue;
         }
+        // 与 parse() 同一套行尾注释口径：';' 与 ' #'（D7 的姊妹遗漏——README
+        // 明写两种尾注都支持，但这里旧写法只剥 ';'，用户按文档写 `base = light # 浅色`
+        // 就拿不到浅色档，框架控件（滚动条/分隔条/复选框）翻错档）。
         let v = v.split_once(';').map(|(a, _)| a).unwrap_or(v).trim();
+        let v = v.split_once(" #").map(|(a, _)| a).unwrap_or(v).trim();
         return match v {
             "light" => Some(true),
             "dark" => Some(false),
@@ -234,6 +238,41 @@ mod tests {
             parse_base(include_str!("../../theme/light.ini")),
             Some(true)
         );
+    }
+
+    /// m410：parse_base 的行尾注释口径必须与 parse() 一致（D7 姊妹 bug）。
+    /// README 明写「; 说明」和「 # 说明」两种尾注都支持；旧实现只剥 ';'，
+    /// 用户按文档写 `base = light # 浅色` 时拿到 `light # 浅色` ⇒ None ⇒ 深浅档翻错。
+    #[test]
+    fn parse_base_accepts_both_tail_note_styles() {
+        assert_eq!(parse_base("base = light"), Some(true));
+        assert_eq!(parse_base("base = dark"), Some(false));
+        // ';' 尾注（旧实现已支持，防回归）
+        assert_eq!(
+            parse_base("base = light ; 浅色档（示例）"),
+            Some(true),
+            "';' 尾注必须照旧生效"
+        );
+        // ' #' 尾注（m410 修的缺口：README 教的写法）
+        assert_eq!(
+            parse_base("base = light # 用浅色"),
+            Some(true),
+            "' #' 尾注必须与 parse() 同口径，否则按文档写的主题深浅档翻错"
+        );
+        assert_eq!(
+            parse_base("base = dark # 深色"),
+            Some(false),
+            "' #' 尾注对 dark 同样生效"
+        );
+        // 紧贴的 '#' 是颜色字面量起始，不是注释——不许误剥（与 parse() 一致）。
+        assert_eq!(
+            parse_base("base = light#note"),
+            None,
+            "紧贴无空格的 '#' 不是注释分隔符，整值非法 ⇒ None"
+        );
+        // 缺省 / 非法值照旧 None（回落按文件名判定）
+        assert_eq!(parse_base("text = #ffffff"), None);
+        assert_eq!(parse_base(""), None);
     }
 
     #[test]

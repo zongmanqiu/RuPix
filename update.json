@@ -1,9 +1,9 @@
 {
-  "version": "0.6.1",
+  "version": "0.6.2",
   "published": "2026-12-17",
-  "notes": "## RuPix 0.6.1\n\n0.6.0 发布后检查轮 3 的用户可感知修复；本节同时是两侧 release 说明与 `update.json` 的内容正本。\n\n- **纵向翻转不再花屏**：按 V 翻转时按行镜像的快照取错行，dh≥4 的图翻转后画面错乱；现已逐行正确镜像。\n- **SVG 中文不再卡顿**：usvg 升 0.50.0（上游已内建字体 face 缓存），撤掉失效旧补丁——含中文的 SVG 解码回归由 20–500 倍恢复常态。\n- **到边是真·到边**：Q/E 与上下方向键的「平移到边」从轻推改为精确把图缘对齐窗口边。\n- **长图真·100% 顶部**：长图（3:1 以上）打开按 100% 且首帧钉在顶部（旧版只是居中、并未真正到顶）。\n- **CBZ 页序**：漫画包按文件名自然顺序排页（数字段按数值排，不再字典序把第 10 张排到第 2 张前）。\n- **预览等比**：超长/超宽图的预览请求框保持等比，不再发非等比框给第三方解码器。\n\n- **体积**：8,446,976 B（8.06 MiB；与 0.6.0 逐字节等长，版本串等长替换；宪章 §4.1 体积账已按当前环境可复现读数订正）。",
+  "notes": "## RuPix 0.6.2\n\n0.6.1 发布后的用户可感知修复；本节同时是两侧 release 说明与 `update.json` 的内容正本。\n\n- **自定义主题的深浅档注释**：主题文件里写 `base = light # 说明` 这种带「空格 + 井号」行尾注释时，\n  深浅档判定不再失效——滚动条 / 分隔条 / 复选框等框架控件的明暗会正确跟随主题（此前只有分号尾注生效，\n  按随包说明用井号尾注会让浅色主题被当成深色）。\n\n- **体积**：8,446,976 B（8.06 MiB；与 0.6.1 等长，版本串等长替换 + 一处解析修复）。\n\n---",
   "urls": {
-    "gitee": "https://gitee.com/qiuzongman/RuPix/releases/download/0.6.1/RuPix_0.6.1.zip",
-    "github": "https://github.com/zongmanqiu/RuPix/releases/download/0.6.1/RuPix_0.6.1.zip"
+    "gitee": "https://gitee.com/qiuzongman/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip",
+    "github": "https://github.com/zongmanqiu/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip"
   }
 }
