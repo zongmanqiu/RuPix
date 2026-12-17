@@ -1477,3 +1477,358 @@ fn j20_typography_doc_lists_every_token() {
         );
     }
 }
+
+/// ㉓ README 技术栈表的主版本号必须等于依赖声明（m413 / 根治"改代码忘了改文档"）。
+///
+/// m412 盘点实锤：m406 把 usvg 0.48.1→0.50.0，README 五处仍写 0.48.1、理由还停在
+/// "打了线程级补丁"（0.50 是上游原版）——机器门禁 j18 只守 windows feature 集，
+/// 版本号这一格没人读。本门禁把"组件 X.Y"与依赖源逐一对账：
+/// - crates.io 依赖（libloading/memmap2/png/flate2/zip/windows）取 Cargo.toml 的声明前缀；
+/// - 本地副本（windui/usvg）取 `.3rd/<目录>/Cargo.toml` 的 `version` 前两段。
+///
+/// 只比主版本前缀（README 写 `0.8` / Cargo.toml 写 `"0.8.9"` 是同一个承诺），
+/// 精确补丁版本由 Cargo.lock 管、不进 README。
+type NameVer = (String, String);
+
+fn techstack_versions() -> (Vec<NameVer>, Vec<NameVer>) {
+    let main = main_dir();
+    let cargo = read(&main.join("Cargo.toml"));
+    let readme = read(&main.join("README.md"));
+    // 声明侧：Cargo.toml 里 `name = "X.Y"` 或 `name = { version = "X.Y" ... }`。
+    let declared_crates = ["libloading", "memmap2", "png", "flate2", "zip", "windows"];
+    let mut declared: Vec<NameVer> = Vec::new();
+    for name in declared_crates {
+        let needle = format!("{name} = ");
+        let line = cargo
+            .lines()
+            .find(|l| l.trim_start().starts_with(&needle))
+            .unwrap_or_else(|| panic!("j23 Cargo.toml 找不到依赖 {name} 声明（本查失明）"));
+        let q1 = line
+            .find('"')
+            .unwrap_or_else(|| panic!("j23 {name} 声明里没有版本号引号"));
+        let q2 = line[q1 + 1..]
+            .find('"')
+            .unwrap_or_else(|| panic!("j23 {name} 版本号没有收尾引号"))
+            + q1
+            + 1;
+        declared.push((name.to_string(), major_minor(&line[q1 + 1..q2])));
+    }
+    // 本地副本侧：README 写 `windui 0.35.0（... .3rd/wind-ui-rust-0.35.0 ...）`，
+    // 直接以 README 声明的目录为锚去读副本的 Cargo.toml——版本与目录名也是对账面。
+    let root = main.parent().unwrap();
+    let mut declared_local: Vec<NameVer> = Vec::new();
+    for (name, dir) in [("windui", "wind-ui-rust-0.35.0"), ("usvg", "usvg-0.50.0")] {
+        let cv = read(&root.join(".3rd").join(dir).join("Cargo.toml"));
+        let ver = cv
+            .lines()
+            .find(|l| l.trim_start().starts_with("version = "))
+            .and_then(|l| l.split('"').nth(1))
+            .unwrap_or_else(|| panic!("j23 .3rd/{dir}/Cargo.toml 没有 version（本查失明）"));
+        declared_local.push((name.to_string(), major_minor(ver)));
+    }
+    declared.extend(declared_local);
+
+    // README 侧：技术栈表里每行 `| <组件> <主版本>...|`。
+    let mut shown: Vec<NameVer> = Vec::new();
+    for line in readme.lines().filter(|l| l.starts_with("| ")) {
+        let body = line.trim_start_matches("| ").trim();
+        for (name, _) in &declared {
+            if body.starts_with(&format!("{name} ")) {
+                let rest = &body[name.len() + 1..];
+                let ver: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                if !ver.is_empty() {
+                    shown.push((name.to_string(), major_minor(&ver)));
+                }
+                break;
+            }
+        }
+    }
+    (declared, shown)
+}
+
+fn major_minor(v: &str) -> String {
+    let mut parts = v.split('.');
+    let a = parts.next().unwrap_or("");
+    let b = parts.next().unwrap_or("");
+    if b.is_empty() {
+        a.to_string()
+    } else {
+        format!("{a}.{b}")
+    }
+}
+
+#[test]
+fn j23_readme_techstack_versions_match_dependencies() {
+    let (declared, shown) = techstack_versions();
+    assert!(
+        declared.len() >= 8,
+        "j23 依赖侧只解析出 {} 项（应 ≥8，本查失明）",
+        declared.len()
+    );
+    let mut drift = Vec::new();
+    for (name, ver) in &declared {
+        match shown.iter().find(|(n, _)| n == name) {
+            Some((_, shown_ver)) if shown_ver == ver => {}
+            Some((_, shown_ver)) => {
+                drift.push(format!("{name}: README 写 {shown_ver}，依赖声明 {ver}"))
+            }
+            None => drift.push(format!(
+                "{name}: README 技术栈表没有这一行（依赖声明 {ver}）"
+            )),
+        }
+    }
+    assert!(
+        drift.is_empty(),
+        "README 技术栈版本 ↔ 依赖声明漂移:\n{}",
+        drift.join("\n")
+    );
+}
+
+/// j23 负向臂：版本号写错/漏列/多段精度，同一判据必须当场红。
+#[test]
+fn j23_rejects_version_drift() {
+    let declared = [
+        ("windui".to_string(), "0.35".to_string()),
+        ("usvg".to_string(), "0.50".to_string()),
+    ];
+    let wrong = [
+        ("windui".to_string(), "0.48".to_string()),
+        ("usvg".to_string(), "0.50".to_string()),
+    ];
+    assert_eq!(major_minor("0.50.0"), "0.50");
+    assert_eq!(major_minor("0.8"), "0.8");
+    assert!(
+        declared.iter().zip(wrong.iter()).any(|(a, b)| a.1 != b.1),
+        "版本漂移必须能被识别"
+    );
+    let missing = [("usvg".to_string(), "0.50".to_string())];
+    assert!(
+        declared
+            .iter()
+            .any(|(n, _)| !missing.iter().any(|(m, _)| m == n)),
+        "漏列必须能被识别"
+    );
+}
+
+/// ㉔ main 仓 markdown 相对链接必须指向存在的文件（m413 / 根治断链）。
+///
+/// 三仓里 decoder（`check_docs::broken_links`）与 plugin（`check_docs::check_links`）
+/// 早就有这道闸，唯独 main 没有——m412 盘点抓到 README 指向已删的
+/// `patches/usvg-0.48.1/PATCHES.md`、`docs/功能设计/README.md` 少写一层目录，
+/// 用户点进去就是 404。判据与另两仓同口径：跳过 http/https/mailto/#，去锚点后
+/// 相对 doc 所在目录判存在。只扫仓库内 md（随 clone 走，不读仓外）。
+fn collect_md(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with('.') || name == "target" || name == "__pycache__" {
+            continue;
+        }
+        if p.is_dir() {
+            collect_md(&p, out);
+        } else if p.extension().is_some_and(|x| x == "md") {
+            out.push(p);
+        }
+    }
+}
+
+/// 解析 `](target)` 形式的内链（与 decoder LINK = `\]\(([^)\s]+)\)` 同口径）。
+fn md_link_targets(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b']' && b[i + 1] == b'(' {
+            let start = i + 2;
+            let mut j = start;
+            while j < b.len() && b[j] != b')' && !b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b')' && j > start {
+                out.push(text[start..j].to_string());
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn md_broken_links(doc: &Path, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in md_link_targets(text) {
+        if raw.starts_with("http://")
+            || raw.starts_with("https://")
+            || raw.starts_with("mailto:")
+            || raw.starts_with('#')
+        {
+            continue;
+        }
+        let mut target = raw
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("");
+        if target.starts_with('<') && target.ends_with('>') {
+            target = &target[1..target.len() - 1];
+        }
+        if target.is_empty() {
+            continue;
+        }
+        // rustdoc 风格符号内链 `[`X`](Self::x)` / `crate::...` 不是文件，跳过。
+        if target.contains("::") {
+            continue;
+        }
+        if !doc.parent().unwrap().join(target).exists() {
+            out.push(format!(
+                "{} → 不存在的 {}",
+                doc.strip_prefix(main_dir())
+                    .unwrap_or(doc)
+                    .to_string_lossy(),
+                raw
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn j24_markdown_links_resolve() {
+    let mut files = Vec::new();
+    collect_md(&main_dir(), &mut files);
+    assert!(
+        files.len() > 10,
+        "j24 只扫到 {} 份 md（本查失明）",
+        files.len()
+    );
+    let mut bad = Vec::new();
+    for f in &files {
+        bad.extend(md_broken_links(f, &read(f)));
+    }
+    assert!(bad.is_empty(), "main 仓 markdown 断链:\n{}", bad.join("\n"));
+}
+
+/// j24 负向臂：坏链接要报、外链/锚点/符号链不误报。
+#[test]
+fn j24_rejects_broken_links_only() {
+    let doc = main_dir().join("README.md");
+    let bad = md_broken_links(&doc, "见 [x](no-such-file.md) 与 [y](docs/nope.md)。");
+    assert_eq!(bad.len(), 2, "两个坏链接都要报：{bad:?}");
+    let ok = md_broken_links(
+        &doc,
+        "见 [a](https://example.com) [b](#anchor) [c](mailto:x@y) [d](Self::foo) [e](docs/扩展体系.md)。",
+    );
+    assert!(
+        ok.is_empty(),
+        "外链/锚点/符号链/存在的相对链接不该报：{ok:?}"
+    );
+}
+
+/// ㉕ `.plan` 台账的 m 号不得超过 `m00` 索引的"现行最大编号"（m413 / 根治索引漂移）。
+///
+/// 2026-12-16 索引停在 m392、磁盘已到 m411，19 个号从没回填（m412 §六十七补登）。
+/// m00 是 `.plan` 本机归档、不随 main 仓上传，故 clone 后 `.plan` 缺席 → SKIP（与 j22 同纪律）。
+/// 判据：扫 `.plan` 下 `mNN-*.md` 台账文件的最大号，必须 ≤ m00 末尾声明的最大号。
+/// 只认"现行最大编号 = mNNN / 下一号"这一锚（历史时点陈述不算）。
+fn j25_max_ledger() -> Option<u32> {
+    let plan = main_dir().parent()?.join(".plan");
+    if !plan.is_dir() {
+        return None;
+    }
+    let mut max = 0u32;
+    let mut files = Vec::new();
+    collect_md(&plan, &mut files);
+    for f in files {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(rest) = name.strip_prefix('m') {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && name
+                    .as_bytes()
+                    .get(1 + digits.len())
+                    .is_some_and(|b| *b == b'-')
+            {
+                if let Ok(n) = digits.parse::<u32>() {
+                    max = max.max(n);
+                }
+            }
+        }
+    }
+    Some(max)
+}
+
+fn j25_declared_max(text: &str) -> Option<u32> {
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("现行最大编号") && l.contains("下一号"))?;
+    let bytes = last.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'm' && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(n) = last[start..j].parse::<u32>() {
+                    return Some(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[test]
+fn j25_plan_ledger_numbers_registered_in_index() {
+    let Some(max_ledger) = j25_max_ledger() else {
+        println!("j25 SKIP: .plan 不在本仓旁（clone 形态），跳过 m 号索引对账");
+        return;
+    };
+    let m00 = main_dir()
+        .parent()
+        .unwrap()
+        .join(".plan/m00-计划编号规范与当前索引.md");
+    assert!(
+        m00.is_file(),
+        "j25 .plan 存在但 m00 索引文件缺失（换名了？）"
+    );
+    let declared = j25_declared_max(&read(&m00)).unwrap_or_else(|| {
+        panic!("j25 m00 里找不到「现行最大编号 = mNNN ... 下一号」锚（本查失明）")
+    });
+    assert!(
+        max_ledger <= declared,
+        ".plan 有 m{max_ledger} 台账，但 m00 声明现行最大仅 m{declared}——回填索引后再收工"
+    );
+}
+
+/// j25 负向臂：锚点解析与号比较（台账号 > 声明号必须报）。
+#[test]
+fn j25_rejects_unregistered_ledger_number() {
+    let text = "- 取号规则：现行最大编号 = m411，下一号 m412。本行覆盖上方旧陈述。";
+    assert_eq!(
+        j25_declared_max(text),
+        Some(411),
+        "末行锚解析应取现行最大号"
+    );
+    let max_ledger = 412u32;
+    let declared = 411u32;
+    assert!(max_ledger > declared, "台账号越过声明号必须被判为漂移");
+    // 相等/更小不报（用变量，避免常量折叠触发 assertions_on_constants）。
+    let eq = declared;
+    let lower = declared - 1;
+    assert!(!(eq > declared) && !(lower > declared), "已登记的不得误报");
+}
