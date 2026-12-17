@@ -22,12 +22,11 @@ path = "src/main.rs"
 name = "rupix_lib"
 path = "src/lib.rs"
 
-# ── 第三方补丁：usvg（0.48.1 本地副本）──
-# 真源 = 上游 usvg 0.48.1（crates.io）逐字节副本落 `.3rd/usvg-0.48.1`，其上打了
-# **补丁 U01**（`ShaperData` 线程级缓存——CJK 大字体的排版表解析每 text chunk 重付
-# ~100 ms，实测 6 节点文档 ~650 ms → 缓存后几十 ms；登记与验收见
-# `patches/usvg-0.48.1/PATCHES.md`，归档逐字节由 j13 守）。版本必须与 Cargo.lock 里的
-# usvg 0.48.1 一致；升 resvg 时整份重放。
+# ── 第三方依赖：usvg（本地副本，上游原版，无本地补丁）──
+# `.3rd/usvg-0.50.0` 是 crates.io 上游 0.50.0 的逐字节副本（供应链自主 + 离线构建）。
+# 0.48.1 时代曾在其上打 U01/U02（CJK 排版表线程级缓存）；m406 起上游 FontCache 已内建
+# face 级缓存，U02 整段判废、旧卷退役——历史章节与判废记录见
+# `patches/usvg-0.50.0/PATCHES.md`。版本必须与 Cargo.lock 里的 usvg 一致；升 resvg 时整份重放。
 [patch.crates-io]
 # m406（轮 3 A5）：0.48.1 → 0.50.0。m350（windui 0.35.0 / resvg 0.50）起依赖树要求
 # usvg 0.50，旧补丁副本版本不匹配被 cargo 静默判为 [patch.unused]——补丁 U02 一个

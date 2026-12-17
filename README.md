@@ -15,6 +15,7 @@
 ## 功能速览
 
 - **窗口**：无边框、四缘四角拖缩放、Aero 吸附；双击行为可配（无操作 / 关窗 / 最大化）；**适应长图**可勾选（长图按宽适应、竖向可拖）；窗口尺寸三档（固定 / 全屏 / 图片尺寸）与无边框形态正交组合
+- **朝向与平移**：旋转（R）、水平镜像（M）、垂直翻转（V）三轴独立组合，**16 种朝向**在显示 / 另存 / 还原之间一致；WASD 四向平移，裸 ↑/↓ 与 Q/E 一键把图缘对齐窗口边；长图（3:1 以上）打开默认 **100% 顶部**
 - **空格看图**：开启**最小化到托盘**后，关窗只收走窗口、进程常驻托盘——资源管理器里选中文件按空格，直接盖出无边框预览，再按空格或 Esc 收起
 - **连续看图**：右键「画面 ▸ 连续看图」，整条序列铺成可滚动长带（纵向 / 横向），Alt+滚轮沿带滚动、按住拖动 1:1 跟手；带内前后各预读 5 张，信息面板跟随滚动
 - **多种看图模式**：单页翻页、连续看图随时开关、主辅视图同屏对比、幻灯片放映；目录、PDF、漫画包按「书」记住看到哪一页
@@ -28,11 +29,11 @@
 | --- | --- | --- |
 | Windows 10/11 x64 | 一键：`main\build\full.bat`（= `build.bat`，六步流水线：工具链体检 → **七道静态门禁**（分层 / 卫生 / `cargo fmt --check` / `cargo clippy -D warnings` / 结构文档新鲜度 / `dump_sym.py --selftest` / 注释断链）→ 解码器 DLL → 宿主 release → 测试门禁 → 部署） | `.build\rupix.exe [要打开的文件]` |
 | Rust 1.94+，host 必须 `x86_64-pc-windows-msvc`（windui/windows 需 MSVC） | 单步常用：`main\build\4_build.bat` 只编宿主；`3_build_ext.bat` 只编解码器 | 解码器自动取 **exe 同级 `decoders\`**（部署产物即 `.build\decoders\*.dll`，随 exe 拷走） |
-| Python 3 + PowerShell（构建脚本用）；工作区须带 `.3rd\wind-ui-rust-0.35.0` 与 `.3rd\usvg-0.48.1` **两份**本地副本（前者是 `windui` 的 path 依赖，后者经 `Cargo.toml` 的 `[patch.crates-io]` 接入，缺任一 cargo 解析期就失败） | 中间产物：宿主 `.temp\target`、解码器侧 target（源码仓库里不放 target），发布 exe 落 **`.build\rupix.exe`** | 开发期跑 example/探针：设 **`RUPIX_DECODERS_DIR`（绝对路径）指向 `.build\decoders`**，否则 example 旁的旧 DLL 拷贝会让基准数字全错 |
+| Python 3 + PowerShell（构建脚本用）；工作区须带 `.3rd\wind-ui-rust-0.35.0` 与 `.3rd\usvg-0.50.0` **两份**本地副本（前者是 `windui` 的 path 依赖，后者经 `Cargo.toml` 的 `[patch.crates-io]` 接入，缺任一 cargo 解析期就失败） | 中间产物：宿主 `.temp\target`、解码器侧 target（源码仓库里不放 target），发布 exe 落 **`.build\rupix.exe`** | 开发期跑 example/探针：设 **`RUPIX_DECODERS_DIR`（绝对路径）指向 `.build\decoders`**，否则 example 旁的旧 DLL 拷贝会让基准数字全错 |
 | 无需安装解码器/运行库（位图解码全在解码器 DLL 内，静态 CRT） | 测试门禁：`cargo test --release -- --test-threads=1` 与 `--lib` 同参（杀软会锁新链接的测试二进制，单线程防假死） | 无解码器时 SVG/SVGZ 仍可打开；其余格式不出现在目录清单（能力与清单不脱节） |
 
 > 第①步工具链体检**两份本地副本都查**：`.3rd\wind-ui-rust-0.35.0`（path 依赖）与
-> `.3rd\usvg-0.48.1`（`[patch.crates-io]`）。任一份缺失都在那一步报 ERROR 并停下，
+> `.3rd\usvg-0.50.0`（`[patch.crates-io]`）。任一份缺失都在那一步报 ERROR 并停下，
 > 不会拖到第②步的 cargo 命令才变成一句更难懂的报错。
 
 ## 目录树
@@ -41,7 +42,7 @@
 RuPix\                  ← 工作区根（宿主文档只画宿主这一侧）
 ├─ main\                宿主 crate（rupix.exe + rupix_lib）——本 README 所在
 ├─ .build\              发布产物：rupix.exe + decoders\*.dll + plugins\<id>\ + docs\（随包清单与插件包）+ LICENSE + THIRD-PARTY-NOTICES.md（可分发目录）
-├─ .3rd\                第三方本地副本：wind-ui-rust-0.35.0 + usvg-0.48.1（两枚宿主 path 依赖，缺任一编不过）
+├─ .3rd\                第三方本地副本：wind-ui-rust-0.35.0 + usvg-0.50.0（两枚宿主 path 依赖，缺任一编不过）
 └─ .temp\               全部编译中间产物与临时文件（宿主 target 与解码器侧 target 都指到这里）
 ```
 
@@ -56,7 +57,7 @@ RuPix\                  ← 工作区根（宿主文档只画宿主这一侧）
 | 组件 | 用途 |
 | --- | --- |
 | windui 0.35.0（本地 path 依赖 `.3rd/wind-ui-rust-0.35.0`，features：svg / svg-text / d2d） | UI 框架 + 内置 resvg SVG 渲染（唯一内置解码例外） |
-| usvg 0.48.1（`.3rd/usvg-0.48.1`，经 `[patch.crates-io]` 接入，不是直接依赖） | 把 windui 的 resvg 换成打了线程级排版缓存补丁的那一份（补丁登记见 `patches/usvg-0.48.1/PATCHES.md`） |
+| usvg 0.50.0（`.3rd/usvg-0.50.0`，经 `[patch.crates-io]` 接入，不是直接依赖） | 把 windui 的 resvg 换成同版本上游**逐字节原版**（供应链自主 + 离线构建）；上游 FontCache 已自带 face 级缓存，本地无补丁（m406 判定 U02 判废，登记见 `patches/usvg-0.50.0/PATCHES.md`） |
 | windows 0.62（Win32 绑定，`[target.'cfg(windows)'.dependencies]` 共 **28 条 feature**，下面已省掉各自的 `Win32_` 前缀：Foundation / Security / Security_Authorization / System_Pipes / Graphics_Gdi / System_DataExchange / System_Ole / System_Memory / System_ProcessStatus / System_Threading / System_RemoteDesktop / System_SystemInformation / UI_WindowsAndMessaging / UI_Input_KeyboardAndMouse / UI_HiDpi / System_LibraryLoader / UI_Shell / UI_Shell_Common / System_Com / System_Variant / System_Diagnostics_Debug / System_Kernel / System_Registry / Storage_FileSystem / System_IO / System_JobObjects / System_Time / Networking_WinHttp） | 剪贴板、崩溃错误框与转储、DPI 边框反算、DLL 搜索路径硬化、会话号（诊断头）、命名管道与共享内存（插件进程）、回收站、**注册表（唯一例外：文件关联，仅 HKCU 且只写不撤）**、WinHTTP 取清单。逐条用途写在 `Cargo.toml` 的行内注释里 |
 | libloading 0.8 | LoadLibrary 包装（解码器 DLL 装载） |
 | memmap2 0.9 | 解码器文件 mmap（免 12MB 级堆拷贝，失败回退 fs::read） |
@@ -132,7 +133,7 @@ RuPix\                  ← 工作区根（宿主文档只画宿主这一侧）
 | 踩过的坑（改代码前必读） | [`docs/踩坑记录/踩坑记录.md`](docs/踩坑记录/踩坑记录.md) |
 | 构建流水线契约与分步脚本 | [`build/build_readme.md`](build/build_readme.md) |
 | 测试布局（门禁 vs 探针） | [`tests/README.md`](tests/README.md) |
-| 第三方补丁政策与登记（windui 卷 + usvg 卷） | [`patches/README.md`](patches/README.md)、[`patches/PATCHES.md`](patches/PATCHES.md)、[`patches/usvg-0.48.1/PATCHES.md`](patches/usvg-0.48.1/PATCHES.md) |
+| 第三方补丁政策与登记（windui 卷 + usvg 卷） | [`patches/README.md`](patches/README.md)、[`patches/PATCHES.md`](patches/PATCHES.md)、[`patches/usvg-0.50.0/PATCHES.md`](patches/usvg-0.50.0/PATCHES.md) |
 | 性能基线与变更史 | [`HISTORY.md`](HISTORY.md) |
 | 解码器工作区（独立 workspace）规则 | 在解码器仓库自己的文档内，不在宿主文档范围 |
 

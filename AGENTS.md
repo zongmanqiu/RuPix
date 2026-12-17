@@ -373,6 +373,7 @@ cost=…ms bitmap=…`、`[decode-req] kind=… tier=… verdict=…`、`[close]
 | ★ **`build.rs` 必须 `println!("cargo:rerun-if-changed=seh_shim.c")`** | 否则改 `.c` 后 cc 缓存不重编；仍 LNK2019 就手动清 `.temp/target/debug/build/rupix-*/out/*` |
 | target 由 `.cargo/config.toml` 指定：宿主 `../.temp/target`，解码器仓库 `../../.temp/decoder-target`（相对 `workspace/`） | 两边产物都不在源码目录里，别去找 `main/target` 或 `解码器仓库 target` |
 | cargo 偶发 `os error 5 拒绝访问`（杀软 / 索引持锁） | 重跑；设 `CARGO_INCREMENTAL=0` 可少一类噪声 |
+| ★ **环境块缺 `SystemDrive` / `ProgramData`**（本机/沙箱的 HKLM `Session Manager\Environment` 层就没有）→ 子进程展开已知文件夹链失败（`SHGetFolderPathW(CSIDL_COMMON_APPDATA)` 实测 `0x80070003`），任何往 Common AppData 落缓存的组件会在 CWD 下 mkdir 一棵字面量 `%SystemDrive%\ProgramData\...` 树 | 三处构建入口（`build/_common.bat` / `build/gate.py` / 解码器 `workspace/tools/toolchain.ps1`）从常在的 `SystemRoot` 推导补齐，**只在缺失时**；`hygiene` 十七查 `unexpanded_env` 守复发（K220） |
 | ★ **裸跑一次 cargo（不设 `RUSTFLAGS`）会把依赖 rlib 缓存洗成无 `--remap-path-prefix` 形态**：之后用正规 bat 增量构建也洗不回来，exe 里留着本机绝对路径 | 一律经 `build\*.bat` 或 `build\gate.py`（它自己注入，见 K216）跑；已经脏了就 `cargo clean` 全量重建。事后判据 = `deploy.py` 的本机路径门禁，所以**不另立新门禁** |
 | ★ **`cargo test` 多线程 runner 会被杀软锁二进制假死** | 一律 `cargo test --lib -- --test-threads=1`（或 `--release` 同参）；`5_test.bat` 两层测试都带此参。症状是「像挂了」，单线程几秒跑完 |
 | 静态链接 CRT（`+crt-static`）：宿主与解码器 DLL 都必须开 | 混用动态 / 静态 CRT 会链接冲突；`seh_shim.c` 用 `cc` 的 `static_crt(true)` 对齐 |
