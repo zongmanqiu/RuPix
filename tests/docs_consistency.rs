@@ -666,6 +666,92 @@ fn j21_patches_actually_consumed_by_lock() {
     );
 }
 
+/// ㉒ 逐字节原版副本必须真的是原版（m409 / DSH 供应链清单启发）。
+///
+/// m406 换 usvg 0.50.0 时".3rd 副本与 crates.io 原版逐字节一致"是**人工核的**
+/// （m406 台账原话）。本门禁把它机械化：运行时取 cargo registry 解包态的
+/// `usvg-0.50.0`，与 `.3rd/usvg-0.50.0` 逐文件逐字节比对，任一文件缺失/不同即红。
+///
+/// ★ 为什么是"运行时比对"而不是"登记 sha256 常量"：2026-11-02 用户裁决明文撤销了
+/// `upstream_sha256`/`patched_sha256` 等登记字段（`RuPix-Decoder/tools/check_patches.py`
+/// 头注）——MSVC 链接换 PDB GUID、rustfmt 重排都换字节，登记常量会变成"每次动代码都要
+/// 重算、算错就误报"。运行时比对**不落任何哈希常量**，比的是当下两份字节，既不误报，
+/// 又真正堵住"原版声明漂移"（有人改了 .3rd 副本却没在 PATCHES.md 登记补丁）。
+/// ★ registry 解包态不在本机（换机 / 清缓存 / 离线源）时 SKIP 不红——
+/// `patches/usvg-0.50.0/PATCHES.md` 的"逐字节原版"声明由 CI 或开发机在有缓存时落实；
+/// 这条不是构建必需件，缺席放行与 decoder check_patches 的网络不可用 SKIP 同一口径。
+/// ★ usvg 升级版本时同步下面的版本号两处（目录名）。
+#[test]
+fn j22_vendored_usvg_matches_registry_original() {
+    const CRATE_DIR: &str = "usvg-0.50.0";
+    let vendored = main_dir().parent().unwrap().join(".3rd").join(CRATE_DIR);
+    if !vendored.is_dir() {
+        panic!("j22 找不到 vendored 副本 {}", vendored.display());
+    }
+    let home = std::env::var("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".cargo")
+        });
+    let src_root = home.join("registry").join("src");
+    let mut original: Option<PathBuf> = None;
+    if let Ok(rd) = fs::read_dir(&src_root) {
+        for e in rd.flatten() {
+            let cand = e.path().join(CRATE_DIR);
+            if cand.is_dir() {
+                original = Some(cand);
+                break;
+            }
+        }
+    }
+    let Some(original) = original else {
+        println!(
+            "j22 SKIP: registry 无 {} 解包态（换机/清缓存），跳过逐字节比对",
+            CRATE_DIR
+        );
+        return;
+    };
+    fn rel_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        walk_all_files(root, &mut files);
+        let mut out: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|p| {
+                (
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    fs::read(p).unwrap(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    let a = rel_bytes(&vendored);
+    let b = rel_bytes(&original);
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "j22 副本与原版文件数不同（{} vs {}）",
+        a.len(),
+        b.len()
+    );
+    let drift: Vec<&str> = a
+        .iter()
+        .zip(b.iter())
+        .filter(|(x, y)| x.0 != y.0 || x.1 != y.1)
+        .map(|(x, _)| x.0.as_str())
+        .collect();
+    assert!(drift.is_empty(), "j22 {} 不再是 crates.io 逐字节原版，漂移文件: {drift:?}（若有意打补丁，先在 PATCHES.md 登记并建 src/ 归档由 j13 守）", CRATE_DIR);
+    println!(
+        "j22 compared {} file(s) in {} vs registry original",
+        a.len(),
+        CRATE_DIR
+    );
+}
+
 /// ⓮ 发布目录的自洽判据有钉子吗：`deploy.py --selftest` 必须绿。
 ///
 /// 它钉的是两件事（正本 `build/deploy.py` 第 6 条）：随包 `docs/decoders.json` 与

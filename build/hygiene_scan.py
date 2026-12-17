@@ -261,7 +261,7 @@ CFG_FIELD = re.compile(r"\bcfg\.([a-z_][a-z0-9_]*)")
 CATEGORIES = ("abs_path", "debug_macro", "marker", "boundary_doc", "panic_source", "config_last_mile",
               "patch_parity", "control_char", "ps1_ascii", "literal_color",
               "ui_super_path", "secret", "single_window_key", "footer_buttons", "settings_include",
-              "literal_font")
+              "literal_font", "unexpanded_env")
 
 
 def is_comment(line: str) -> bool:
