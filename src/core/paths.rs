@@ -28,6 +28,7 @@
 //! | 崩溃报告       | `<exe 目录>/temp/crash-<YYYY-MM-DD>.log`（同一天的几次崩追加进同一枚） |
 //! | 崩溃转储       | `<exe 目录>/temp/crash-<YYYY-MM-DD-HHMMSS>.dmp`（只留最近几份，见 `platform::crash_evidence`） |
 //! | 会话戳         | `<exe 目录>/temp/rupix.run`（正常退出即删，**不日期化**——它是状态不是历史） |
+//! | 操作账本       | `<exe 目录>/audit/operations-<YYYY-MM-DD>.jsonl`（结构化事实，保留 `AUDIT_KEEP_DAYS` 天，不受诊断 2 MiB 限额影响） |
 //!
 //! 落点分两层是刻意的：诊断物一律 `temp\` + 名字里带日期，"7 天之前"这条判据才有得可解析；
 //! 而 `rupix.ini` 留在根，是因为它是这个目录里唯一一份**用户会主动打开看**的文件。
@@ -57,6 +58,14 @@ pub const READING_FILE: &str = "reading.txt";
 
 /// 诊断物子目录名（exe 同级之下）。
 pub const DIAGNOSTICS_DIR: &str = "temp";
+
+/// 操作账本子目录名（exe 同级之下）：用户可读的结构化运行事实，与 `temp\` 诊断日志分账。
+pub const AUDIT_DIR: &str = "audit";
+/// 操作账本日志前缀/后缀：`operations-<YYYY-MM-DD>.jsonl`。
+pub const AUDIT_LOG_PREFIX: &str = "operations-";
+pub const AUDIT_LOG_SUFFIX: &str = ".jsonl";
+/// 操作账本保留天数（按文件名日期清理；未识别的文件一律不动）。
+pub const AUDIT_KEEP_DAYS: i64 = 30;
 
 /// 运行期缓存子目录名（exe 同级之下）。
 ///
@@ -169,6 +178,23 @@ pub fn diagnostics_dir() -> Option<PathBuf> {
 /// （windui 的字体索引缓存在落盘前 `create_dir_all`，静默失败）。
 pub fn cache_dir() -> Option<PathBuf> {
     Some(exe_dir()?.join(CACHE_DIR))
+}
+
+/// 操作账本目录：`<exe 目录>/audit`。建目录与清理由 `platform::oplog` 负责。
+pub fn audit_dir() -> Option<PathBuf> {
+    Some(exe_dir()?.join(AUDIT_DIR))
+}
+
+/// 当日操作账本：`<exe 目录>/audit/operations-<day>.jsonl`（`day` 为本地 `YYYY-MM-DD`）。
+pub fn audit_log_path(day: &str) -> Option<PathBuf> {
+    Some(audit_dir()?.join(format!("{AUDIT_LOG_PREFIX}{day}{AUDIT_LOG_SUFFIX}")))
+}
+
+/// 账本文件名里的日期；只认本应用写出的 `operations-YYYY-MM-DD.jsonl` 形态。
+pub fn audit_ymd(name: &str) -> Option<(u32, u32, u32)> {
+    let rest = name.strip_prefix(AUDIT_LOG_PREFIX)?;
+    let day = rest.strip_suffix(AUDIT_LOG_SUFFIX)?;
+    ymd(day)
 }
 
 /// 崩溃报告路径：`<exe 目录>/temp/crash-<day>.log`。`day` 用本地 `YYYY-MM-DD`

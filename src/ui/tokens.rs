@@ -755,31 +755,37 @@ pub struct PanelColors {
     pub edge: Color,
 }
 
+fn live_overlay(table: &std::sync::RwLock<Overlay>) -> Overlay {
+    table.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl PanelColors {
     pub fn dark() -> Self {
+        let o = live_overlay(&DARK_TABLE);
         Self {
-            panel: to_color(DARK_OVERLAY.tree_bg),
-            header: to_color4(DARK_OVERLAY.pill_bg),
-            card: to_color4(DARK_OVERLAY.slot_bg),
-            content: to_color(DARK_OVERLAY.empty_bg),
-            text: to_color(DARK_OVERLAY.text),
-            muted: to_color(DARK_OVERLAY.text_muted),
+            panel: to_color(o.tree_bg),
+            header: to_color4(o.pill_bg),
+            card: to_color4(o.slot_bg),
+            content: to_color(o.empty_bg),
+            text: to_color(o.text),
+            muted: to_color(o.text_muted),
             // ★ 深色卡描边沿用 `panel_edge`（α=0 = 不画）。这是**已接受**的现状，不是漏项：
             //   深色底上卡片靠 `slot_bg` 叠层已能与面板分开，再补一道描边反而显重；
             //   真要单独给卡片一档边线，应新增语义 token，不许在这里写字面值。
-            edge: to_color4(DARK_OVERLAY.panel_edge),
+            edge: to_color4(o.panel_edge),
         }
     }
 
     pub fn light() -> Self {
+        let o = live_overlay(&LIGHT_TABLE);
         Self {
-            panel: to_color(LIGHT_OVERLAY.tree_bg),
-            header: to_color4(LIGHT_OVERLAY.pill_bg),
-            card: to_color4(LIGHT_OVERLAY.slot_bg),
-            content: to_color(LIGHT_OVERLAY.empty_bg),
-            text: to_color(LIGHT_OVERLAY.text),
-            muted: to_color(LIGHT_OVERLAY.text_muted),
-            edge: to_color4(LIGHT_OVERLAY.panel_edge),
+            panel: to_color(o.tree_bg),
+            header: to_color4(o.pill_bg),
+            card: to_color4(o.slot_bg),
+            content: to_color(o.empty_bg),
+            text: to_color(o.text),
+            muted: to_color(o.text_muted),
+            edge: to_color4(o.panel_edge),
         }
     }
 }
@@ -938,6 +944,25 @@ mod tests {
         assert_ne!(d.card, l.card);
         assert_ne!(d.header, l.header);
         assert_ne!(d.content, l.content);
+    }
+
+    /// 自定义主题文件覆盖浮层表后，信息面板和声明式 ViewModel 的配色必须跟着变；
+    /// 若 PanelColors 仍读内置常量，就会一半跟着主题、一半停在出厂色。
+    #[test]
+    fn panel_colors_follow_live_theme_overrides() {
+        set_theme(Theme::Dark);
+        reset_theme_colors();
+        let mut custom = std::collections::HashMap::new();
+        custom.insert("tree_bg".to_string(), [17u8, 23, 31, 255]);
+        custom.insert("empty_bg".to_string(), [5u8, 6, 7, 255]);
+        custom.insert("text".to_string(), [222u8, 111, 55, 255]);
+        let changed = apply_theme_colors(&custom);
+        let panel = PanelColors::dark();
+        reset_theme_colors();
+        assert_eq!(changed, 3);
+        assert_eq!(panel.panel, to_color([17, 23, 31]));
+        assert_eq!(panel.content, to_color([5, 6, 7]));
+        assert_eq!(panel.text, to_color([222, 111, 55]));
     }
 
     /// ★ m302：树、条、看图区是三块地，必须两两可分。截图实测过一次「树 = 看图区」

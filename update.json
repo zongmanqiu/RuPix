@@ -1,9 +1,9 @@
 {
-  "version": "0.6.2",
-  "published": "2026-12-17",
-  "notes": "## RuPix 0.6.2\n\n0.6.1 发布后的用户可感知修复；本节同时是两侧 release 说明与 `update.json` 的内容正本。\n\n- **自定义主题的深浅档注释**：主题文件里写 `base = light # 说明` 这种带「空格 + 井号」行尾注释时，\n  深浅档判定不再失效——滚动条 / 分隔条 / 复选框等框架控件的明暗会正确跟随主题（此前只有分号尾注生效，\n  按随包说明用井号尾注会让浅色主题被当成深色）。\n\n- **体积**：8,446,976 B（8.06 MiB；与 0.6.1 等长，版本串等长替换 + 一处解析修复）。\n\n---",
+  "version": "0.7.0",
+  "published": "2026-12-28",
+  "notes": "## RuPix 0.7.0\n\n开放能力平台与设置页「扩展 / 下载」重构后的首个版本；本节同时是两侧 release 说明与 `update.json` 的内容正本。\n\n- **设置页改为「扩展 / 下载」**：「扩展」聚合已安装解码器、首选解码器、已安装插件与运行记录·自检；「下载」聚合订阅源与统一资源目录（解码器 / 插件 / 本体更新），按来源切换、官方四镜锁定，支持自定义在线链接与本地 JSON 订阅，条目 `!` 信息窗按订阅 JSON 原序原值呈现。进页只读本地缓存，不自动联网；所有下载 / 升级 / 替换仍需显式点击。\n- **开放能力平台**：官方与第三方同一套公开契约与进程外隔离，动作 / 资源 / 会话 / 面板 / 生成器与账本落地；提供 Python SDK 与 Rust 模板、本地开发目录和自建订阅源，无签名、白名单或审批；超时 / 取消 / 输出上限与显式保存保证坏插件不拖垮看图、不误覆盖原图。\n- **命令行与诊断**：`--list-actions`、`--action-arg`、`--run-plugin`、`--ui-drive`、`--subscription-summary`、`--self-check` 与只读运行记录，便于脚本与 AI 代理端到端自测。\n- **下载链可靠性**：同 id 多版本分别对应各自下载地址与信息窗；本地订阅导入限 1 MiB、地址校验统一；已安装解码器识别 `.DLL` 大小写；订阅缓存原子落盘。\n\n- **体积**：9,070,080 B（8.65 MiB；相对 0.6.2 的 8,446,976 B 含开放能力平台与设置页重构）。\n---",
   "urls": {
-    "gitee": "https://gitee.com/qiuzongman/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip",
-    "github": "https://github.com/zongmanqiu/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip"
+    "gitee": "https://gitee.com/qiuzongman/RuPix/releases/download/0.7.0/RuPix_0.7.0.zip",
+    "github": "https://github.com/zongmanqiu/RuPix/releases/download/0.7.0/RuPix_0.7.0.zip"
   }
 }

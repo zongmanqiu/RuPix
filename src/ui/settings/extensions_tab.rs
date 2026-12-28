@@ -1,15 +1,21 @@
-//! 「插件」页：已安装 / 可下载两卡，版式与行为对齐「解码器」页。
+//! 插件的已安装正文、只读运行记录·自检与账本查询。
 //!
 //! - 已安装：扫描 `<exe>/plugins/*/manifest.json`，开关写 `extensions_disabled`。
-//! - 可下载：读 `<exe>/docs/plugins.json`，进页零网络；点「刷新」才按来源后台拉取
-//!   远程 `plugins.json`。下载走 release ZIP，整目录替换安装（不校验清单指纹，
-//!   2026-11-02 用户口径：官方产物只认名称与版本号）。
-//!
-//! 与解码器的区别只有一个：插件不参与图片解码，因此没有「首选」卡。
+//! - 运行记录·自检：只读最近账本摘要，64 KiB 有界尾部读取，不写盘、不联网。
+//! - 迁出：「可下载」正文在「下载」页。
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
 use super::*;
 use crate::core::ext::Capability;
 use crate::extensions::remote::{self, InstallState};
 use crate::extensions::{self, AvailablePlugin, Extension};
+
+/// 设置页只读自检展示的最近账本条数，与 `--self-check` 同一口径。
+const AUDIT_RECENT_LIMIT: usize = 20;
+/// 每枚账本文件在 UI 线程只读末尾这么多字节，避免大账本整文件扫盘卡 UI。
+const AUDIT_TAIL_BYTES: u64 = 64 * 1024;
 
 /// 插件页的全部信号。作为一个整体挂在 [`Handles`] 上，窗口定时器只碰这一处。
 #[derive(Clone, Copy)]
@@ -22,6 +28,12 @@ pub struct PluginUi {
     pub available_view: Signal<Vec<AvailablePlugin>>,
     pub installed_count: Signal<String>,
     pub available_count: Signal<String>,
+    /// F-04 只读自检：账本状态（`正常` / `降级` / `读取失败`）。
+    pub audit_status: Signal<String>,
+    /// 账本不可用原因；正常时为空。只读展示，不提供修复按钮。
+    pub audit_reason: Signal<String>,
+    /// 最近已提交账本行的只读摘要（最多 20 条）。
+    pub audit_rows: Signal<Vec<String>>,
     pub source: Signal<usize>,
     pub state: Signal<String>,
     pub status: Signal<String>,
@@ -60,6 +72,9 @@ impl PluginUi {
             available_view,
             installed_count,
             available_count,
+            audit_status: signal(String::new()),
+            audit_reason: signal(String::new()),
+            audit_rows: signal(Vec::new()),
             source: signal(config.download_source.ui_index()),
             state,
             status,
@@ -69,15 +84,40 @@ impl PluginUi {
         ui
     }
 
+    /// 刷新只读运行记录。只调用账本公开查询入口，不写盘、不改授权、不联网。
+    pub fn reload_audit(&self) {
+        match recent_audit_tail(AUDIT_RECENT_LIMIT) {
+            Ok(rows) => {
+                let reason = crate::platform::oplog::degraded_reason().unwrap_or_default();
+                self.audit_status.set(
+                    if reason.is_empty() {
+                        "正常"
+                    } else {
+                        "降级"
+                    }
+                    .into(),
+                );
+                self.audit_reason.set(reason);
+                self.audit_rows
+                    .set(rows.iter().map(|line| audit_summary(line)).collect());
+            }
+            Err(e) => {
+                self.audit_status.set("读取失败".into());
+                self.audit_reason.set(e);
+                self.audit_rows.set(Vec::new());
+            }
+        }
+    }
+
     /// 重新扫描已安装目录并读本地清单。**不联网**。
     ///
     /// ★ 进门先让缓存失效：`load_installed` 走的是带缓存的 `installed()`，不失效就等于
     /// "重扫"了同一份旧快照——卸载完那一行还挂着、装完看不到新行，都得靠关窗重开。
     pub fn reload(&self, config: &Rc<RefCell<Config>>) {
         extensions::invalidate_installed_cache();
-        let installed = load_installed(config);
+        let installed = load_installed(&config.borrow());
         self.installed.set(installed.clone());
-        match remote::load_local(&installed) {
+        match remote::load_available(&config.borrow(), &installed) {
             Ok(mut list) => {
                 mark_installed(&mut list, &installed);
                 extensions::enrich_from_local(&mut list, &installed);
@@ -93,11 +133,9 @@ impl PluginUi {
     }
 
     fn reload_config(&self, config: &Config) {
-        let disabled = config.extensions_disabled.clone();
-        let isolated = config.extensions_isolated.clone();
-        let installed = extensions::discover(&disabled, &isolated);
+        let installed = load_installed(config);
         self.installed.set(installed.clone());
-        match remote::load_local(&installed) {
+        match remote::load_available(config, &installed) {
             Ok(mut list) => {
                 mark_installed(&mut list, &installed);
                 extensions::enrich_from_local(&mut list, &installed);
@@ -235,42 +273,84 @@ fn mark_installed(list: &mut [AvailablePlugin], installed: &[Extension]) {
     }
 }
 
-/// 「插件」页。
-///
-/// ★ 两张卡的展开态挂在 [`Handles`] 上（m243）：此前这里是两个**函数内的局部信号**，
-///   内容闭包一重建就弹回展开——那不只是"没落盘"，是把状态放在了活不过一次重绘的地方。
-///   落盘（`ui_cards` 键）与"状态住在 `Handles` 上"是同一件事的两半，缺一不可。
-pub fn extensions_page(config: &Rc<RefCell<Config>>, h: &Handles) -> Element {
-    let ui = h.plugin;
-    Element::scroll()
+/// 只读运行记录·自检正文：账本状态、原因与最近摘要。
+pub fn diagnostics_body(ui: PluginUi) -> Element {
+    Element::col()
         .fill()
-        .padding_xy(16, PAGE_TOP_MARGIN)
+        .spacing(0)
         .child(
-            Element::col()
+            Element::row()
                 .fill()
-                .spacing(GAP)
-                .child(section_card(
-                    "已安装",
-                    h.card_ext_installed,
-                    installed_body(config, ui),
-                ))
-                .child(section_card(
-                    "可下载",
-                    h.card_ext_available,
-                    available_body(config, ui),
-                )),
+                .height(ROW_H)
+                .cross(Align::Center)
+                .padding_xy(16, 0)
+                .child(
+                    Element::label_signal(ui.audit_status.map(|s| {
+                        if s.is_empty() {
+                            "自检：尚未读取".to_string()
+                        } else {
+                            format!("自检：账本{s}")
+                        }
+                    }))
+                    .font_size(SIZE_BODY)
+                    .fg(to_color(TEXT_ACCENT))
+                    .weight(1.0)
+                    .max_lines(1)
+                    .truncate(Truncate::End),
+                ),
+        )
+        .child(
+            Element::row()
+                .fill()
+                .height(ROW_H)
+                .cross(Align::Center)
+                .padding_xy(16, 0)
+                .child(
+                    Element::label_signal(ui.audit_reason)
+                        .font_size(SIZE_BODY)
+                        .fg(to_color(TEXT_SECONDARY))
+                        .weight(1.0)
+                        .max_lines(1)
+                        .truncate(Truncate::End),
+                )
+                .visible_when(move || !ui.audit_reason.get().is_empty()),
+        )
+        .child(Element::host_signal(ui.audit_rows, |text: String| {
+            Element::label(text)
+                .font_size(SIZE_BODY)
+                .fg(to_color(TEXT))
+                .width_match()
+                .max_lines(1)
+                .truncate(Truncate::End)
+                .padding_xy(16, 0)
+                .height(ROW_H)
+        }))
+        .child(
+            Element::row()
+                .cross(Align::Center)
+                .height(ROW_H)
+                .padding_xy(16, 0)
+                .child(
+                    Element::label("（还没有已提交记录）")
+                        .font_size(SIZE_BODY)
+                        .fg(to_color(TEXT_SECONDARY)),
+                )
+                .visible_when(move || {
+                    ui.audit_rows.get().is_empty() && ui.audit_status.get() != "读取失败"
+                }),
         )
 }
 
-fn load_installed(config: &Rc<RefCell<Config>>) -> Vec<Extension> {
-    extensions::discover_configured(&config.borrow())
+/// 已安装视图只认包身份：一包一行，不把 schema 2 的每个命令画成同名插件。
+fn load_installed(config: &Config) -> Vec<Extension> {
+    extensions::dedup_packages(extensions::discover_configured(config))
 }
 
 fn installed_ids(installed: &[Extension]) -> Vec<String> {
     installed.iter().map(|e| e.manifest.id.clone()).collect()
 }
 
-fn installed_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
+pub fn installed_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
     let refresh = {
         let config = config.clone();
         move |ctx: &mut EventCtx| {
@@ -362,96 +442,6 @@ fn installed_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
         )
 }
 
-fn available_body(config: &Rc<RefCell<Config>>, ui: PluginUi) -> Element {
-    let refresh = {
-        let config = config.clone();
-        move |ctx: &mut EventCtx| {
-            ui.refresh(&config.borrow());
-            let state = ui.state.get();
-            if state.starts_with("清单异常") {
-                ctx.toast_err(state);
-            }
-            ctx.mark_dirty();
-        }
-    };
-    let rows = Element::host_signal(ui.available_view, {
-        move |entry: AvailablePlugin| {
-            // m363 / E14：登记动态行到全局搜索索引（可下载插件名）。
-            super::search_index::register_dynamic(
-                entry.name.clone(),
-                TAB_EXTENSIONS,
-                "plugins.available",
-                1,
-            );
-            available_row(entry, ui)
-        }
-    });
-
-    Element::col()
-        .fill()
-        .spacing(0)
-        .child(
-            Element::row()
-                .fill()
-                .height(ROW_H)
-                .cross(Align::Center)
-                .padding_xy(16, 0)
-                .child(
-                    search_box(ui.available_filter, "搜索名称或后缀")
-                        .width_match()
-                        .height(CONTROL_H),
-                ),
-        )
-        .child(Element::leaf().height(GAP))
-        .child(
-            Element::row()
-                .fill()
-                .spacing(8)
-                .cross(Align::Center)
-                .height(ROW_H)
-                .padding_xy(16, 0)
-                .child(
-                    Element::label_signal(ui.status)
-                        .font_size(SIZE_BODY)
-                        .fg(to_color(TEXT_ACCENT))
-                        .weight(1.0)
-                        .max_lines(1)
-                        .truncate(Truncate::End),
-                )
-                .child(btn("刷新").on_click(refresh)),
-        )
-        .child(Element::leaf().height(GAP))
-        .child(rows)
-        .child(
-            Element::row()
-                .cross(Align::Center)
-                .height(ROW_H)
-                .padding_xy(16, 0)
-                .child(
-                    Element::label("（没有匹配的插件）")
-                        .font_size(SIZE_BODY)
-                        .fg(to_color(TEXT_SECONDARY)),
-                )
-                .visible_when(move || {
-                    !ui.available_filter.get().trim().is_empty()
-                        && ui.available_view.get().is_empty()
-                        && !ui.available.get().is_empty()
-                }),
-        )
-        .child(
-            Element::row()
-                .cross(Align::Center)
-                .height(ROW_H)
-                .padding_xy(16, 0)
-                .child(
-                    Element::label("（没有可下载插件）")
-                        .font_size(SIZE_BODY)
-                        .fg(to_color(TEXT_SECONDARY)),
-                )
-                .visible_when(move || ui.available.get().is_empty()),
-        )
-}
-
 fn installed_row(ext: Extension, config: Rc<RefCell<Config>>, ui: PluginUi) -> Element {
     // 从配置算初值：停用后行因搜索/刷新重建时，旧快照会把开关画回「开」（M50）。
     let enabled = signal(
@@ -472,7 +462,15 @@ fn installed_row(ext: Extension, config: Rc<RefCell<Config>>, ui: PluginUi) -> E
         info = info.child(gear);
     }
     info = info.child(info_btn().on_click(show_info));
-    let (name, version) = (ext.manifest.name.clone(), ext.manifest.version.clone());
+    let dev_source = {
+        let cfg = config.borrow();
+        extensions::dev::source_label(&cfg, &ext)
+    };
+    let name = match dev_source {
+        Some(source) => format!("{} · 本地开发（{source}）", ext.manifest.name),
+        None => ext.manifest.name.clone(),
+    };
+    let version = ext.manifest.version.clone();
     row_shell(
         &name,
         &version,
@@ -553,7 +551,7 @@ fn enable_switch(ext: &Extension, config: Rc<RefCell<Config>>, enabled: Signal<b
 }
 
 /// 已安装 / 可下载两张卡共用的插件信息字段（2026-10-29 用户裁定）：
-/// 名称 / 标识 / 版本 / 协议版本 / 需要宿主 / 作者 / 许可证 / 发行时间 / 说明 / 大小。
+/// 名称 / 标识 / 版本 / 协议版本 / 需要宿主 / 作者 / 许可证 / 发行时间 / 说明 / 大小 / 能力声明。
 ///
 /// ★ 两窗**同源同序**：以前各写一份，结果同一枚插件在两处显示的字段都不一样。
 ///   字段只在本结构 + [`plugin_info_rows`] 定义一次。
@@ -574,6 +572,8 @@ struct PluginFacts {
     ///   括号反而把两种写法摆到台面上；解码器信息窗的「大小」同样只有数字，
     ///   两套系统外观必须一致。
     size: String,
+    /// manifest 声明的能力；宿主通道与仅告知的归类统一由 [`Capability::host_provides`] 判定。
+    capabilities: Vec<Capability>,
 }
 
 fn or_unknown(s: String) -> String {
@@ -630,7 +630,30 @@ fn plugin_info_rows(f: PluginFacts) -> Vec<Element> {
         row("说明", or_none(f.description)),
         divider(),
         row("大小", f.size),
+        divider(),
+        row(
+            "宿主提供通道",
+            capability_group_label(&f.capabilities, true),
+        ),
+        row(
+            "仅告知（插件自行执行，宿主不拦截）",
+            capability_group_label(&f.capabilities, false),
+        ),
     ]
+}
+
+/// 一组能力在详情窗里的取值：只显示 manifest 真正声明过的项，空组显示「无能力声明」。
+fn capability_group_label(caps: &[Capability], host_provided: bool) -> String {
+    let values: Vec<&str> = caps
+        .iter()
+        .filter(|c| c.host_provides() == host_provided)
+        .map(|c| c.as_str())
+        .collect();
+    if values.is_empty() {
+        "无能力声明".to_string()
+    } else {
+        values.join(" · ")
+    }
 }
 
 fn open_installed_info(
@@ -641,6 +664,16 @@ fn open_installed_info(
 ) {
     let id = ext.manifest.id.clone();
     let title = format!("插件信息 · {}", ext.manifest.name);
+    let dev_source = {
+        let cfg = config.borrow();
+        extensions::dev::source_label(&cfg, &ext)
+    };
+    let mut description = ext.manifest.description.clone();
+    if let Some(source) = dev_source {
+        description.push_str(&format!(
+            "\n\n来源：本地开发目录「{source}」（未打包，重启宿主后重新扫描）"
+        ));
+    }
     let facts = PluginFacts {
         name: ext.manifest.name.clone(),
         id: ext.manifest.id.clone(),
@@ -650,10 +683,11 @@ fn open_installed_info(
         author: ext.manifest.author.clone(),
         license: ext.manifest.license.clone(),
         released: ext.manifest.released.clone(),
-        description: ext.manifest.description.clone(),
+        description,
         size: crate::extensions::dir_size(&ext.dir)
-            .map(fmt_bytes)
+            .map(fmt_mb)
             .unwrap_or_else(|| "（未知）".to_string()),
+        capabilities: ext.manifest.capabilities.clone(),
     };
     let iconfig = ext.clone();
     let isolated_now = ext.isolated;
@@ -715,128 +749,6 @@ fn open_installed_info(
                     .child(Element::col().fill().spacing(0).children(items))
             }),
     );
-}
-
-fn open_available_info(ctx: &mut EventCtx, e: AvailablePlugin) {
-    let facts = PluginFacts {
-        name: e.name.clone(),
-        id: e.id.clone(),
-        version: e.version.clone(),
-        protocol: e.protocol,
-        min_host: e.min_host.clone(),
-        author: e.author.clone(),
-        license: e.license.clone(),
-        released: e.released.clone(),
-        description: e.description.clone(),
-        size: fmt_bytes(e.size),
-    };
-    let key = format!("plugin-info-available-{}", e.id);
-    ctx.open_window(
-        Window::new(format!("插件信息 · {}", e.name), 520, 400)
-            // 信息窗客户区恒白（标题栏由系统绘制，不在其内）：与解码器信息窗同款。
-            .bg(to_color(BG))
-            .fit_content(240, 900)
-            .resizable(true)
-            .centered(true)
-            .owned(true)
-            .single(key)
-            .content(move || {
-                Element::scroll()
-                    .fill()
-                    .padding_xy(16, PAGE_TOP_MARGIN)
-                    .child(
-                        Element::col()
-                            .fill()
-                            .spacing(0)
-                            .children(plugin_info_rows(facts.clone())),
-                    )
-            }),
-    );
-}
-
-fn available_row(entry: AvailablePlugin, ui: PluginUi) -> Element {
-    let src = SourceId::from_ui_index(ui.source.get());
-    let state = remote::install_state(&entry, &ui.installed.get());
-    let local_ok = extensions::local_package_exists(&entry);
-    let (label, tone) = action_of(&entry, state, src, local_ok);
-    let info = {
-        let entry = entry.clone();
-        // 与「已安装」那张卡的「!」同一颗（`info_btn`）：两张卡的行尾按钮必须同款，
-        // 否则同一列上下对不齐。
-        info_btn().on_click(move |ctx| open_available_info(ctx, entry.clone()))
-    };
-    let caption = ui.progress.map({
-        let id = entry.id.clone();
-        move |p| row_caption(p, &id, label)
-    });
-    let not_downloading = {
-        let id = entry.id.clone();
-        move || !matches!(ui.progress.get(), Some((pid, _)) if pid == id)
-    };
-    let install = {
-        let entry = entry.clone();
-        move |ctx: &mut EventCtx| {
-            let source = SourceId::from_ui_index(ui.source.get());
-            match extensions::install::start(&entry, source) {
-                Ok(()) => {
-                    ui.progress.set(Some((entry.id.clone(), 0)));
-                    ui.set_state("下载中…".to_string());
-                    ctx.mark_dirty();
-                }
-                Err(e) => ctx.toast_err(e),
-            }
-        }
-    };
-    let action = btn_action(caption, tone);
-    let row = Element::row()
-        .fill()
-        .cross(Align::Center)
-        .spacing(8)
-        .height(ROW_H)
-        .padding_xy(16, 0)
-        .child(
-            Element::label(entry.name.clone())
-                .font_size(SIZE_BODY)
-                .weight(1.0)
-                .max_lines(1)
-                .truncate(Truncate::End),
-        )
-        .child(version_cell(&entry.version))
-        .child(info);
-    if tone == ActionTone::Idle {
-        row.child(action_slot(action))
-    } else {
-        row.child(action_slot(
-            action.enabled_when(not_downloading).on_click(install),
-        ))
-    }
-}
-
-fn action_of(
-    e: &AvailablePlugin,
-    state: InstallState,
-    src: SourceId,
-    local_ok: bool,
-) -> (&'static str, ActionTone) {
-    // 协议或宿主版本不满足：装了也跑不起来，按钮灰掉（原因在「!」信息窗）。
-    if !e.compatible() {
-        return ("下载", ActionTone::Idle);
-    }
-    if !e.downloadable_for(src) && !local_ok {
-        return ("下载", ActionTone::Idle);
-    }
-    match state {
-        InstallState::Upgradable => ("升级", ActionTone::Warning),
-        InstallState::Absent => ("下载", ActionTone::Primary),
-        InstallState::Installed | InstallState::Ahead => ("下载", ActionTone::Idle),
-    }
-}
-
-fn row_caption(progress: &Option<(String, u8)>, id: &str, label: &str) -> String {
-    match progress {
-        Some((pid, pct)) if pid == id => format!("{pct}%"),
-        _ => label.to_string(),
-    }
 }
 
 fn row_shell(name: &str, version: &str, info: Element, control: Element) -> Element {
@@ -941,19 +853,156 @@ fn summary(list: &[AvailablePlugin], installed: &[Extension], src: SourceId) -> 
 }
 
 fn caps_label(caps: &[Capability]) -> String {
-    if caps.is_empty() {
-        return "无能力声明".to_string();
+    let labels = [
+        capability_group_label(caps, true),
+        capability_group_label(caps, false),
+    ];
+    let values: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|s| *s != "无能力声明")
+        .collect();
+    if values.is_empty() {
+        "无能力声明".to_string()
+    } else {
+        values.join(" · ")
     }
-    caps.iter()
-        .map(|c| c.as_str())
-        .collect::<Vec<_>>()
-        .join(" · ")
+}
+
+/// 设置页只读取最近 `limit` 条已提交账本行；与 `--self-check` 同取 20 条口径。
+fn recent_audit_tail(limit: usize) -> Result<Vec<String>, String> {
+    let Some(dir) = crate::core::paths::audit_dir() else {
+        return Ok(Vec::new());
+    };
+    recent_audit_tail_in(&dir, limit)
+}
+
+fn recent_audit_tail_in(dir: &Path, limit: usize) -> Result<Vec<String>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读账本目录失败：{e}")),
+    };
+    let mut files: Vec<((u32, u32, u32), String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ymd = crate::core::paths::audit_ymd(&name)?;
+            Some((ymd, name, e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut newest_first: Vec<String> = Vec::new();
+    for (_ymd, name, path) in files {
+        let mut f = File::open(&path).map_err(|e| format!("读 {name} 失败：{e}"))?;
+        let len = f
+            .metadata()
+            .map_err(|e| format!("读 {name} 长度失败：{e}"))?
+            .len();
+        let start = len.saturating_sub(AUDIT_TAIL_BYTES);
+        f.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("定位 {name} 末尾失败：{e}"))?;
+        let mut buf = Vec::new();
+        f.take(AUDIT_TAIL_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读 {name} 末尾失败：{e}"))?;
+        // 起点落在行中时丢掉首个残片，只读窗口内以换行结尾的已提交行。
+        let body = if start == 0 {
+            buf.as_slice()
+        } else {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => &[],
+            }
+        };
+        let committed = body
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        let report = crate::platform::oplog::scan_lines(&body[..committed]);
+        if let Some(line) = report.first_invalid_line {
+            return Err(format!("文件 {name} 尾部第 {line} 行已提交记录损坏"));
+        }
+        for record in report.records.into_iter().rev() {
+            newest_first.push(record);
+            if newest_first.len() >= limit {
+                break;
+            }
+        }
+        if newest_first.len() >= limit {
+            break;
+        }
+    }
+    newest_first.reverse();
+    Ok(newest_first)
+}
+
+fn audit_text(value: Option<&crate::core::json::Value>) -> String {
+    let text = match value {
+        Some(crate::core::json::Value::Str(s)) => s.clone(),
+        Some(crate::core::json::Value::Num(n)) if n.fract() == 0.0 => format!("{}", *n as u64),
+        Some(crate::core::json::Value::Bool(b)) => b.to_string(),
+        _ => "-".to_string(),
+    };
+    let short: String = text.chars().take(96).collect();
+    if text.chars().count() > 96 {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn audit_summary(line: &str) -> String {
+    let Ok(value) = crate::core::json::parse(line) else {
+        return "账本行无法解析".to_string();
+    };
+    let event = audit_text(value.get("event"));
+    let ts = value
+        .get("ts_ms")
+        .and_then(crate::core::json::Value::as_u64)
+        .map(|ms| crate::platform::panic_guard::civil_from_secs(ms / 1000))
+        .unwrap_or_else(|| "时间未知".to_string());
+    let plugin = audit_text(value.get("plugin_id"));
+    match event.as_str() {
+        "plugin_run_started" => format!(
+            "{ts} 启动 {plugin} · {} · {}",
+            audit_text(value.get("run_key")),
+            audit_text(value.get("kind"))
+        ),
+        "plugin_run_finished" => format!(
+            "{ts} 结束 {plugin} · run={} · {} · stage={} · {}ms",
+            audit_text(value.get("run_id")),
+            audit_text(value.get("outcome")),
+            audit_text(value.get("stage")),
+            audit_text(value.get("elapsed_ms"))
+        ),
+        "host_action" => format!(
+            "{ts} 提交 {} · {} · {}",
+            audit_text(value.get("action")),
+            audit_text(value.get("outcome")),
+            audit_text(value.get("detail"))
+        ),
+        "plugin_install_finished" => format!(
+            "{ts} 安装 {plugin} · {} · {}",
+            audit_text(value.get("operation")),
+            audit_text(value.get("outcome"))
+        ),
+        "decoder_lifecycle" => format!(
+            "{ts} 解码器 {} · {}",
+            audit_text(value.get("decoder_id")),
+            audit_text(value.get("action"))
+        ),
+        _ => format!("{ts} {event} {plugin}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ext::Kind;
 
     #[test]
     fn labels_are_human_readable() {
@@ -962,81 +1011,69 @@ mod tests {
     }
 
     #[test]
+    fn capability_groups_report_only_declared_capabilities() {
+        assert_eq!(capability_group_label(&[], true), "无能力声明");
+        assert_eq!(capability_group_label(&[], false), "无能力声明");
+
+        let caps = [
+            Capability::ImageRead,
+            Capability::UiPanel,
+            Capability::Network,
+        ];
+        assert_eq!(capability_group_label(&caps, true), "image.read · ui.panel");
+        assert_eq!(capability_group_label(&caps, false), "network");
+        assert_eq!(caps_label(&caps), "image.read · ui.panel · network");
+    }
+
+    #[test]
     fn counts_describe_filtered_and_total() {
         assert_eq!(count_label(3, 3, "插件"), "3 个插件");
         assert_eq!(count_label(1, 3, "插件"), "1 / 3 个插件");
-    }
-
-    fn entry(id: &str, version: &str, url: &str) -> AvailablePlugin {
-        let mut urls = std::collections::HashMap::new();
-        urls.insert("gitee".to_string(), url.to_string());
-        AvailablePlugin {
-            id: id.into(),
-            name: id.into(),
-            version: version.into(),
-            protocol: 1,
-            min_host: "0.0.1".into(),
-            kind: Kind::Command,
-            description: String::new(),
-            file: format!("{id}_{version}.zip"),
-            size: 1,
-            capabilities: Vec::new(),
-            released: String::new(),
-            author: String::new(),
-            license: String::new(),
-            urls,
-            installed: false,
-        }
-    }
-
-    #[test]
-    fn action_is_grey_without_a_usable_source() {
-        let e = entry("a", "1.0.0", "");
-        assert_eq!(
-            action_of(&e, InstallState::Absent, SourceId::Gitee, false),
-            ("下载", ActionTone::Idle)
-        );
-        let local = entry("a", "1.0.0", "");
-        assert_eq!(
-            action_of(&local, InstallState::Absent, SourceId::Gitee, true),
-            ("下载", ActionTone::Primary)
-        );
-    }
-
-    #[test]
-    fn upgrade_is_orange_and_installed_is_grey() {
-        let e = entry(
-            "a",
-            "1.0.0",
-            "https://gitee.com/qiuzongman/RuPix-Plugins/releases/download/a_1.0.0/a_1.0.0.zip",
-        );
-        assert_eq!(
-            action_of(&e, InstallState::Upgradable, SourceId::Gitee, false),
-            ("升级", ActionTone::Warning)
-        );
-        assert_eq!(
-            action_of(&e, InstallState::Installed, SourceId::Gitee, false),
-            ("下载", ActionTone::Idle)
-        );
-        assert_eq!(
-            action_of(&e, InstallState::Ahead, SourceId::Gitee, false),
-            ("下载", ActionTone::Idle)
-        );
-    }
-
-    #[test]
-    fn percent_only_marks_the_downloading_row() {
-        let p = Some(("a".to_string(), 42));
-        assert_eq!(row_caption(&p, "a", "下载"), "42%");
-        assert_eq!(row_caption(&p, "b", "下载"), "下载");
     }
 
     #[test]
     fn page_builds_without_panicking() {
         let cfg = Rc::new(RefCell::new(Config::default()));
         // 卡片展开态自 m243 起挂在 `Handles` 上（不再有页面局部信号），所以这里要一套。
-        let h = crate::ui::settings::tests::test_handles();
+        let h = crate::ui::settings::test_handles();
         let _ = extensions_page(&cfg, &h);
+    }
+
+    #[test]
+    fn audit_summary_keeps_the_closed_run_facts() {
+        let line = r#"{"v":1,"ts_ms":1000,"event":"plugin_run_finished","plugin_id":"gen","run_id":7,"outcome":"succeeded","stage":null,"elapsed_ms":17}"#;
+        let text = audit_summary(line);
+        assert!(text.contains("gen"), "{text}");
+        assert!(text.contains("succeeded"), "{text}");
+        assert!(text.contains("17ms"), "{text}");
+        assert!(text.contains("stage=-"), "{text}");
+
+        let commit = r#"{"v":1,"ts_ms":1001,"event":"host_action","plugin_id":"gen","action":"generator_save","outcome":"committed","detail":"generator_save action=gen.draw path=out.png bytes=42 replaced=false"}"#;
+        let text = audit_summary(commit);
+        assert!(text.contains("generator_save"), "{text}");
+        assert!(text.contains("committed"), "{text}");
+
+        assert_eq!(audit_summary("not-json"), "账本行无法解析");
+    }
+
+    #[test]
+    fn diagnostics_section_builds_and_layouts_with_readonly_rows() {
+        use windui::core::Tree;
+        use windui::text::NullTextEngine;
+
+        let cfg = Rc::new(RefCell::new(Config::default()));
+        let h = crate::ui::settings::test_handles();
+        h.plugin.audit_status.set("正常".into());
+        h.plugin.audit_reason.set(String::new());
+        h.plugin
+            .audit_rows
+            .set(vec!["run=7 succeeded 17ms".to_string()]);
+        let ui = extensions_page(&cfg, &h).fill();
+        let mut tree = Tree::new();
+        let root = ui.build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(windui::geometry::Size::new(640, 480), &mut NullTextEngine);
+        assert!(tree.get(root).expect("插件页根节点").bounds.w > 0);
     }
 
     /// 行尾两颗小按钮（「!」详情 / 设置齿轮）必须是**同一个盒子**。
@@ -1090,5 +1127,118 @@ mod tests {
             "齿轮与「!」不同款：齿轮 {gear:?} / 「!」 {bang:?}"
         );
         assert_eq!((gear.w, gear.h), (ICON_BTN_W, ICON_BTN_H));
+    }
+
+    #[test]
+    fn audit_read_stays_bounded_on_large_ledger() {
+        let dir = crate::core::paths::test_scratch_root()
+            .join(format!("rupix_audit_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("operations-2026-12-21.jsonl");
+        let mut content = String::from("broken-head-line\n");
+        for i in 0..4000 {
+            content.push_str(&format!(
+                "{{\"v\":1,\"ts_ms\":{},\"event\":\"host_action\",\"action\":\"generator_save\",\"outcome\":\"committed\",\"detail\":\"n={i}\"}}\n",
+                1000 + i
+            ));
+        }
+        std::fs::write(&path, content).expect("seed large ledger");
+        let rows = recent_audit_tail_in(&dir, AUDIT_RECENT_LIMIT).expect("bounded tail read");
+        assert_eq!(rows.len(), AUDIT_RECENT_LIMIT);
+        assert!(rows.iter().all(|r| r.contains("\"event\":\"host_action\"")));
+        assert!(rows.last().expect("last").contains("n=3999"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_tail_read_orders_days_and_ignores_torn_tail() {
+        let dir = crate::core::paths::test_scratch_root()
+            .join(format!("rupix_audit_tail_days_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::write(
+            dir.join("operations-2026-12-20.jsonl"),
+            "{\"v\":1,\"ts_ms\":1000,\"event\":\"host_action\",\"action\":\"generator_save\",\"outcome\":\"committed\"}\n",
+        )
+        .expect("seed older day");
+        std::fs::write(
+            dir.join("operations-2026-12-21.jsonl"),
+            "{\"v\":1,\"ts_ms\":2000,\"event\":\"host_action\",\"action\":\"generator_save\",\"outcome\":\"failed\"}\n{\"v\":1,\"ts_ms\":2001,\"event\":",
+        )
+        .expect("seed newer day with torn tail");
+        let rows = recent_audit_tail_in(&dir, 5).expect("ordered recent");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("\"ts_ms\":1000"), "{:?}", rows[0]);
+        assert!(rows[1].contains("\"ts_ms\":2000"), "{:?}", rows[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_schema2(root: &std::path::Path, version: &str) {
+        let dir = root.join("analyze");
+        std::fs::create_dir_all(&dir).expect("插件目录");
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{
+                    "schema":2,"id":"analyze","name":"图片分析","version":"{version}",
+                    "protocol":2,"min_host":"0.4.0","platforms":["windows-x64"],
+                    "commands":[
+                        {{"id":"levels","name":"色阶分析","kind":"command","entry":"entry.exe","capabilities":[]}},
+                        {{"id":"channels","name":"通道调色","kind":"editor","entry":"entry.exe","capabilities":[]}}
+                    ]}}"#
+            ),
+        )
+        .expect("manifest");
+    }
+
+    /// 一枚 schema 2 双命令插件在「已安装插件」视图里只占一行，计数也是 1。
+    #[test]
+    fn installed_view_shows_one_row_per_package() {
+        let root = crate::core::paths::test_scratch_root()
+            .join(format!("rupix-plugin-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_schema2(&root, "0.1.1");
+        let cfg = Config {
+            plugin_dev_dirs: vec![root.clone()],
+            ..Config::default()
+        };
+        let ui = PluginUi::new(&cfg);
+        assert_eq!(ui.installed.get().len(), 1);
+        assert_eq!(ui.installed_view.get().len(), 1);
+        assert_eq!(ui.installed_view.get()[0].manifest.name, "图片分析");
+        assert!(
+            ui.installed_count.get().starts_with("1 个插件"),
+            "{}",
+            ui.installed_count.get()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 装/卸之后 `reload` 失效缓存并重扫 `installed_view`：同 id 的新版本替换旧版，
+    /// 仍只留一行，不会出现旧快照 + 新快照并排。
+    #[test]
+    fn reload_refreshes_installed_view_without_duplicate_snapshot() {
+        let root = crate::core::paths::test_scratch_root()
+            .join(format!("rupix-plugin-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("old");
+        let new = root.join("new");
+        write_schema2(&old, "0.1.1");
+        write_schema2(&new, "0.2.0");
+        let cfg = Rc::new(RefCell::new(Config {
+            plugin_dev_dirs: vec![old.clone()],
+            ..Config::default()
+        }));
+        let ui = PluginUi::new(&cfg.borrow());
+        assert_eq!(ui.installed_view.get()[0].manifest.version, "0.1.1");
+
+        cfg.borrow_mut().plugin_dev_dirs = vec![old.clone(), new.clone()];
+        ui.reload(&cfg);
+        let view = ui.installed_view.get();
+        assert_eq!(view.len(), 1, "刷新后仍只应有一行，实际 {} 行", view.len());
+        assert_eq!(view[0].manifest.version, "0.2.0", "新快照必须替换旧快照");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

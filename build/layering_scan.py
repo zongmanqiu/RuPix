@@ -241,6 +241,11 @@ def scan_file(body, rel):
     return violations
 
 
+def corpus_ok(scanned, present_layers):
+    """主扫描与负向自检共用：有文件且五层目录都在，才允许给出 violations 判定。"""
+    return scanned > 0 and set(present_layers) == set(LAYER_ORDER)
+
+
 def selftest():
     """自检：合成样例必须被方向/禁引规则正确命中（tests/docs_consistency.rs 判据⑦）。"""
     fails = []
@@ -325,6 +330,11 @@ def selftest():
     hits = scan_file("/* comment\n nested /* x */ */\nwindui::x();", "core/mod.rs")
     expect(len(hits) == 1 and ":3:" in hits[0][1], "消隐后必须保留原行号")
 
+    # 负向守卫：零文件、或必需层目录缺席，都不得视作可判定的合规语料。
+    expect(not corpus_ok(0, []), "零文件必须判失败")
+    expect(not corpus_ok(3, ["core"]), "缺层必须判失败")
+    expect(corpus_ok(3, list(LAYER_ORDER)), "层齐且有文件才可判定")
+
     if fails:
         for f in fails:
             print(" [x] selftest: " + f)
@@ -339,10 +349,20 @@ def main():
     # 用 list 而不是 dict-of-list 是因为**输出顺序**要按文件遍历顺序稳定（`iter_rs` 已 sorted），
     # 分类计数从这一条列表里再聚合，避免"三桶各自有序、拼起来跨桶乱序"。
     violations = []
+    scanned = 0
     for p in iter_rs():
+        scanned += 1
         rel = p.relative_to(SRC).as_posix()
         body = p.read_text(encoding="utf-8", errors="replace")
         violations.extend(scan_file(body, rel))
+    # 空语料/缺层绝不算通过：目录搬走、检出为空或规则锚改名时，「0 违规」只是没人可扫。
+    missing_layers = [layer for layer in LAYER_ORDER if not (SRC / layer).is_dir()]
+    if scanned == 0 or missing_layers:
+        print(
+            f"layering_scan: insufficient corpus (scanned={scanned}, missing_layers={missing_layers}); refusing a false green",
+            file=sys.stderr,
+        )
+        return 1
 
     # 分类计数：一次遍历聚合，`CATEGORIES` 里没有的分类不会出现（`main` 里只 append 三档）。
     by_cat = {c: 0 for c in CATEGORIES}

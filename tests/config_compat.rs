@@ -130,6 +130,12 @@ fn legacy_ini_loads_without_loss() {
         decoder_index_github: SourceId::Github.index_url().to_string(),
         plugin_index_gitee: SourceId::Gitee.plugin_index_url().to_string(),
         plugin_index_github: SourceId::Github.plugin_index_url().to_string(),
+        // E-03/E-02 新增：旧 fixture 缺这两键 ⇒ 回空表 = 自定义索引与开发目录都关闭。
+        plugin_index_custom: Vec::new(),
+        // Task 4 新增：旧 fixture 缺这两键 ⇒ 回空表（只用官方两镜、不禁用任何自定义源）。
+        subscription_custom: Vec::new(),
+        subscription_disabled: Vec::new(),
+        plugin_dev_dirs: Vec::new(),
         // m250 新增：老 fixture 没有这两键 ⇒ 回内置默认。
         update_index_gitee: SourceId::Gitee.update_index_url().to_string(),
         update_index_github: SourceId::Github.update_index_url().to_string(),

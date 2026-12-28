@@ -3,15 +3,128 @@
 //! 与解码器 `decoders::remote` 同形：随包 `<exe>/docs/plugins.json` 优先、零网络；
 //! 点「刷新」才后台拉取当前来源的 `plugins.json`，解析成功后才原子覆盖本地文件。
 //! 失败保留旧清单，状态行只说人话。
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::core::config::SourceId;
+use crate::core::config::{Config, SourceId};
+use crate::core::download::SubscriptionSource;
 
-use super::{parse_catalog, AvailablePlugin, Extension};
+use super::{merge_catalogs, parse_catalog, AvailablePlugin, Extension};
 
 const MAX_BYTES: usize = 1 << 20;
+
+/// 订阅源管理状态：官方 Gitee / GitHub 两镜锁定，自定义列表由 `rupix.ini` 驱动。
+pub struct SubscriptionStore;
+
+impl SubscriptionStore {
+    /// 固定四份官方镜像（解码器×2、插件×2），不可删除、不可禁用。
+    ///
+    /// URL 取内置镜像地址；实际拉取哪份清单由 `decoder_index_*` /
+    /// `plugin_index_*` 等可配置地址决定，这里只给订阅管理卡展示稳定的官方身份。
+    pub fn official_sources() -> Vec<SubscriptionSource> {
+        let make = |category: &str, family: &str, mirror: SourceId, url: &'static str| {
+            SubscriptionSource {
+                id: format!("official-{category}-{}", mirror.id()),
+                label: format!("{family}({})", mirror.label()),
+                official: true,
+                mirror: Some(mirror.id().into()),
+                enabled: true,
+                url: url.into(),
+            }
+        };
+        vec![
+            make(
+                "decoders",
+                "RuPix 解码器",
+                SourceId::Gitee,
+                SourceId::Gitee.index_url(),
+            ),
+            make(
+                "decoders",
+                "RuPix 解码器",
+                SourceId::Github,
+                SourceId::Github.index_url(),
+            ),
+            make(
+                "plugins",
+                "RuPix 插件",
+                SourceId::Gitee,
+                SourceId::Gitee.plugin_index_url(),
+            ),
+            make(
+                "plugins",
+                "RuPix 插件",
+                SourceId::Github,
+                SourceId::Github.plugin_index_url(),
+            ),
+        ]
+    }
+
+    /// 当前配置里的自定义订阅源，保留顺序；禁用 id 只让 `enabled=false`，不移除条目。
+    ///
+    /// 只认 `subscription_custom` 为真源：老 ini 的 `plugin_index_custom` 在
+    /// [`Config::load_from`] 一次性迁移并写回新键；这样用户删空自定义源后不会被
+    /// 盘上残留的旧键带回（旧键的读取兼容见 [`legacy_custom_index_urls`]）。
+    pub fn custom_sources(cfg: &Config) -> Vec<SubscriptionSource> {
+        let raw = &cfg.subscription_custom;
+        let mut out = Vec::with_capacity(raw.len());
+        for url in raw {
+            if out.iter().any(|s: &SubscriptionSource| s.url == *url) {
+                continue;
+            }
+            let id = custom_subscription_id(url);
+            out.push(SubscriptionSource {
+                enabled: !cfg.subscription_disabled.iter().any(|d| d == &id),
+                official: false,
+                mirror: None,
+                label: url.clone(),
+                id,
+                url: url.clone(),
+            });
+        }
+        out
+    }
+
+    /// 当前启用且可抓取的自定义订阅 URL（进页合并与刷新共用这一份过滤口径）。
+    pub fn enabled_custom_urls(cfg: &Config) -> Vec<String> {
+        Self::custom_sources(cfg)
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.url)
+            .collect()
+    }
+}
+
+/// 同函数名自由入口，方便 UI 不引入 `SubscriptionStore` 类型直接调用。
+pub fn official_sources() -> Vec<SubscriptionSource> {
+    SubscriptionStore::official_sources()
+}
+
+pub fn custom_sources(cfg: &Config) -> Vec<SubscriptionSource> {
+    SubscriptionStore::custom_sources(cfg)
+}
+
+/// 旧键 `plugin_index_custom` 的读取兼容入口：老 ini 解析出的原值仍可由此读取，
+/// 不参与订阅源裁决（真源是 `subscription_custom`）。
+pub fn legacy_custom_index_urls(cfg: &Config) -> &[String] {
+    &cfg.plugin_index_custom
+}
+
+/// 由 URL 派生的稳定 id：自定义源上移 / 下移不改禁用映射。
+fn custom_subscription_id(url: &str) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in url.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("custom-{h:012x}")
+}
 pub const INDEX_FILE: &str = "plugins.json";
+
+/// 上次成功抓取的自定义清单，按索引 URL 归档；进页只按当前配置读取这几份，
+/// 某条 URL 抓取失败时保留它上一批条目，不写回 `docs/plugins.json`。
+static CUSTOM: Mutex<BTreeMap<String, Vec<AvailablePlugin>>> = Mutex::new(BTreeMap::new());
 
 pub fn local_path() -> Option<PathBuf> {
     Some(crate::core::paths::docs_dir()?.join(INDEX_FILE))
@@ -20,6 +133,55 @@ pub fn local_path() -> Option<PathBuf> {
 pub fn load_local(installed: &[Extension]) -> Result<Vec<AvailablePlugin>, String> {
     let path = local_path().ok_or_else(|| "清单异常，请「刷新」".to_string())?;
     load_from(&path, installed)
+}
+
+/// 设置页进页用的只读合并：本地/官方清单 + 上次刷新成功的自定义清单。
+/// 不联网、不写盘；自定义订阅为空时与 `load_local` 逐项一致。
+pub fn load_available(
+    config: &crate::core::config::Config,
+    installed: &[Extension],
+) -> Result<Vec<AvailablePlugin>, String> {
+    let base = load_local(installed)?;
+    Ok(merge_cached_custom(base, config))
+}
+
+/// 把当前配置仍指向的自定义清单合进一批官方条目（刷新成功后 UI 也走这里）。
+pub fn merge_cached_custom(
+    base: Vec<AvailablePlugin>,
+    config: &crate::core::config::Config,
+) -> Vec<AvailablePlugin> {
+    merge_catalogs(base, cached_custom_for(config))
+}
+
+fn cached_custom_for(config: &crate::core::config::Config) -> Vec<AvailablePlugin> {
+    let cache = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    SubscriptionStore::enabled_custom_urls(config)
+        .iter()
+        .filter_map(|url| cache.get(url))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// 抓取结果落到缓存：成功替换该索引，失败保旧，配置里已删掉的索引直接出局。
+fn apply_custom_refresh(
+    previous: &BTreeMap<String, Vec<AvailablePlugin>>,
+    urls: Vec<String>,
+    results: Vec<Result<Vec<AvailablePlugin>, String>>,
+) -> BTreeMap<String, Vec<AvailablePlugin>> {
+    let mut next = BTreeMap::new();
+    for (url, result) in urls.into_iter().zip(results) {
+        let kept = previous.get(&url).cloned().unwrap_or_default();
+        let entries = match result {
+            Ok(list) => list,
+            Err(e) => {
+                log::warn!("自定义插件清单 {url} 抓取失败，保留上次缓存：{e}");
+                kept
+            }
+        };
+        next.insert(url, entries);
+    }
+    next
 }
 
 fn load_from(path: &Path, installed: &[Extension]) -> Result<Vec<AvailablePlugin>, String> {
@@ -132,7 +294,16 @@ impl std::fmt::Display for BeginError {
 }
 
 /// 起一次后台刷新；`src` 只用于标注"这次拉的是哪个镜像"，去哪拉由 `url`（来自配置）决定。
+/// 自定义清单另走 [`start_refresh_for`] 的 bundle 入口，本函数不读额外配置。
 pub fn start_refresh(src: SourceId, url: String) -> Result<(), BeginError> {
+    start_refresh_bundle(src, url, Vec::new())
+}
+
+fn start_refresh_bundle(
+    src: SourceId,
+    url: String,
+    custom_urls: Vec<String>,
+) -> Result<(), BeginError> {
     // ini 里的地址是自由文本：非 http(s) 直接拒在第 0 步（理由同 `decoders::remote`）。
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(BeginError::Refused("更新地址不是 http(s) 链接".to_string()));
@@ -147,7 +318,10 @@ pub fn start_refresh(src: SourceId, url: String) -> Result<(), BeginError> {
     std::thread::spawn(move || {
         let result = match fetch(&url) {
             Ok((list, text)) => match save_local(&text) {
-                Ok(()) => Ok(list),
+                Ok(()) => {
+                    let merged = refresh_custom(custom_urls);
+                    Ok(merge_catalogs(list, merged))
+                }
                 Err(e) => {
                     log::warn!("插件清单未能写入本地文件，本次刷新按失败处理：{e}");
                     Err(e)
@@ -162,14 +336,43 @@ pub fn start_refresh(src: SourceId, url: String) -> Result<(), BeginError> {
     Ok(())
 }
 
+/// 逐个抓自定义索引；单个失败保留该索引上次缓存，绝不把官方刷新判红。
+fn refresh_custom(urls: Vec<String>) -> Vec<AvailablePlugin> {
+    let previous = CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut results = Vec::with_capacity(urls.len());
+    for url in &urls {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            log::warn!("跳过非法自定义插件清单地址：{url}");
+            results.push(Err("更新地址不是 http(s) 链接".to_string()));
+            continue;
+        }
+        results.push(fetch(url).map(|(list, _)| list));
+    }
+    let next = apply_custom_refresh(&previous, urls.clone(), results);
+    let out: Vec<AvailablePlugin> = urls
+        .iter()
+        .filter_map(|url| next.get(url))
+        .flatten()
+        .cloned()
+        .collect();
+    *CUSTOM.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    out
+}
+
 /// 按配置里当前来源**及它对应的地址**刷新（`download_source` / `plugin_index_*`
 /// 两族键的直接行为读者，设置页「刷新」按钮走这里）。
+/// `subscription_custom`（兼容旧键 `plugin_index_custom`）只追加来源，不改
+/// `download_source` 与两条内置地址。
 pub fn start_refresh_for(c: &crate::core::config::Config) -> Result<(), BeginError> {
     let url = match c.download_source {
         SourceId::Gitee => c.plugin_index_gitee.clone(),
         SourceId::Github => c.plugin_index_github.clone(),
     };
-    start_refresh(c.download_source, url)
+    start_refresh_bundle(
+        c.download_source,
+        url,
+        SubscriptionStore::enabled_custom_urls(c),
+    )
 }
 
 pub fn is_refreshing() -> bool {
@@ -185,40 +388,9 @@ pub fn installed_ids(installed: &[Extension]) -> Vec<String> {
     installed.iter().map(|e| e.manifest.id.clone()).collect()
 }
 
-/// 版本比较：逐段数字，缺段当 0；发布版大于同号预发布版。
-pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn parts(v: &str) -> Vec<(u64, String)> {
-        v.trim()
-            .trim_start_matches(['v', 'V'])
-            .split('.')
-            .map(|seg| {
-                let n = seg.chars().take_while(char::is_ascii_digit).count();
-                let num = seg[..n].parse().unwrap_or(0);
-                (num, seg[n..].to_string())
-            })
-            .collect()
-    }
-    let (pa, pb) = (parts(a), parts(b));
-    for i in 0..pa.len().max(pb.len()) {
-        let (na, sa) = pa.get(i).cloned().unwrap_or((0, String::new()));
-        let (nb, sb) = pb.get(i).cloned().unwrap_or((0, String::new()));
-        match na.cmp(&nb) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-        let tail = match (sa.is_empty(), sb.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => sa.cmp(&sb),
-        };
-        if tail != Ordering::Equal {
-            return tail;
-        }
-    }
-    Ordering::Equal
-}
+/// 版本比较的唯一真源在 `core::util`（解码器与插件两侧共用，避免口径漂移）；
+/// 这里再发布一次，保持既有 `extensions::remote::version_cmp` 公开路径不变。
+pub use crate::core::util::version_cmp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallState {
@@ -284,12 +456,151 @@ mod tests {
         }
     }
 
+    fn custom_entry(id: &str, version: &str, label: &str) -> AvailablePlugin {
+        let json = format!(
+            r#"[{{"id":"{id}","name":"{id}","version":"{version}","protocol":1,"kind":"command","url":"https://example.invalid/{id}.zip","source":"{label}"}}]"#
+        );
+        parse_catalog(&json, &[]).expect("自定义清单夹具").remove(0)
+    }
+
     #[test]
-    fn version_order_is_numeric() {
-        use std::cmp::Ordering;
-        assert_eq!(version_cmp("0.9.0", "0.10.0"), Ordering::Less);
-        assert_eq!(version_cmp("1.0", "1.0.0"), Ordering::Equal);
-        assert_eq!(version_cmp("1.0.0", "1.0.0-beta"), Ordering::Greater);
+    fn custom_refresh_failure_keeps_previous_entries_for_that_index() {
+        let a = "https://a.example/plugins.json";
+        let b = "https://b.example/plugins.json";
+        let mut previous = std::collections::BTreeMap::new();
+        previous.insert(a.to_string(), vec![custom_entry("kept.one", "1.0.0", "A")]);
+        previous.insert(b.to_string(), vec![custom_entry("old.two", "1.0.0", "B")]);
+
+        let next = apply_custom_refresh(
+            &previous,
+            vec![a.to_string(), b.to_string()],
+            vec![
+                Err("连接失败".to_string()),
+                Ok(vec![custom_entry("fresh.two", "2.0.0", "B")]),
+            ],
+        );
+
+        assert_eq!(next[a][0].id, "kept.one", "抓取失败必须保留旧缓存");
+        assert_eq!(next[b][0].id, "fresh.two", "成功抓取应替换该索引的旧缓存");
+    }
+
+    #[test]
+    fn cached_custom_is_filtered_by_current_configuration() {
+        let configured = "https://configured.example/plugins.json";
+        let stale = "https://stale.example/plugins.json";
+        {
+            let mut cache = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                configured.to_string(),
+                vec![custom_entry("live.one", "1.0.0", "L")],
+            );
+            cache.insert(
+                stale.to_string(),
+                vec![custom_entry("stale.two", "1.0.0", "S")],
+            );
+        }
+        let config = crate::core::config::Config {
+            subscription_custom: vec![configured.to_string()],
+            ..crate::core::config::Config::default()
+        };
+
+        let merged = merge_cached_custom(Vec::new(), &config);
+        assert_eq!(merged.len(), 1, "已不在配置里的旧索引不得继续进页");
+        assert_eq!(merged[0].id, "live.one");
+    }
+
+    #[test]
+    fn legacy_custom_index_urls_stay_readable_without_driving_subscriptions() {
+        let legacy = "https://legacy.example/plugins.json";
+        let cfg = crate::core::config::Config {
+            plugin_index_custom: vec![legacy.to_string()],
+            ..crate::core::config::Config::default()
+        };
+        assert_eq!(legacy_custom_index_urls(&cfg), &[legacy.to_string()]);
+        assert!(
+            SubscriptionStore::custom_sources(&cfg).is_empty(),
+            "旧键只在 Config::load_from 迁移一次，不直接驱动订阅源"
+        );
+    }
+
+    #[test]
+    fn subscription_store_keeps_official_locked_and_disables_only_custom() {
+        let official = SubscriptionStore::official_sources();
+        assert_eq!(official.len(), 4);
+        assert!(official.iter().all(|s| s.official && s.enabled));
+        let cfg = crate::core::config::Config {
+            subscription_custom: vec![
+                "https://a.example/sub.json".into(),
+                "https://b.example/sub.json".into(),
+            ],
+            subscription_disabled: official.iter().map(|s| s.id.clone()).collect(),
+            ..crate::core::config::Config::default()
+        };
+        let custom = SubscriptionStore::custom_sources(&cfg);
+        assert_eq!(custom.len(), 2);
+        assert_eq!(custom[0].url, "https://a.example/sub.json");
+        assert_eq!(custom[1].url, "https://b.example/sub.json");
+        assert!(custom.iter().all(|s| !s.official && s.enabled));
+
+        let disabled_id = custom[1].id.clone();
+        let cfg_off = crate::core::config::Config {
+            subscription_disabled: vec![disabled_id, "official-decoders-gitee".into()],
+            ..cfg
+        };
+        let off = SubscriptionStore::custom_sources(&cfg_off);
+        assert_eq!(off.len(), 2, "禁用只改 enabled，不删条目");
+        assert!(off[0].enabled);
+        assert!(!off[1].enabled);
+        assert_eq!(
+            SubscriptionStore::enabled_custom_urls(&cfg_off),
+            vec!["https://a.example/sub.json".to_string()]
+        );
+        assert!(
+            SubscriptionStore::official_sources()
+                .iter()
+                .all(|s| s.enabled),
+            "禁用表不得动官方四镜"
+        );
+    }
+
+    #[test]
+    fn subscription_custom_failure_keeps_previous_cache_and_page_filters_by_config() {
+        let live = "https://live.example/subscription.json";
+        let gone = "https://gone.example/subscription.json";
+        {
+            let mut cache = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                live.to_string(),
+                vec![custom_entry("live.one", "1.0.0", "L")],
+            );
+            cache.insert(
+                gone.to_string(),
+                vec![custom_entry("gone.two", "1.0.0", "G")],
+            );
+        }
+        let cfg = crate::core::config::Config {
+            subscription_custom: vec![live.to_string()],
+            ..crate::core::config::Config::default()
+        };
+        let merged = merge_cached_custom(Vec::new(), &cfg);
+        assert_eq!(merged.len(), 1, "已删掉的 URL 不得继续进页");
+        assert_eq!(merged[0].id, "live.one");
+
+        let mut previous = std::collections::BTreeMap::new();
+        previous.insert(
+            live.to_string(),
+            vec![custom_entry("live.one", "1.0.0", "L")],
+        );
+        let next =
+            apply_custom_refresh(&previous, vec![live.to_string()], vec![Err("超时".into())]);
+        assert_eq!(next[live][0].id, "live.one", "刷新失败必须保旧缓存");
+        assert_eq!(next.len(), 1, "配置删掉的索引直接出局");
+
+        {
+            let mut cache = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cache.remove(live);
+            let _ = cache.remove(gone);
+        }
     }
 
     #[test]
@@ -310,6 +621,8 @@ mod tests {
             author: String::new(),
             license: String::new(),
             urls: std::collections::HashMap::new(),
+            custom_url: String::new(),
+            source_label: String::new(),
             installed: false,
         };
         assert_eq!(

@@ -379,7 +379,7 @@ pub fn open_decoder_info(
     } else {
         e.extensions.join("; ")
     };
-    let size = fmt_bytes(e.size);
+    let size = fmt_mb(e.size);
     let desc = if e.description.is_empty() {
         "（无）".to_string()
     } else {
@@ -445,7 +445,7 @@ pub fn open_decoder_info(
                 Element::col()
                     .fill()
                     .spacing(0)
-                    .child(row("解码器名", title.clone()))
+                    .child(row("名称", title.clone()))
                     .child(row("标识", e.id.clone()))
                     .child(row("版本", ver.clone()))
                     .child(row("ABI 版本", abi.clone()))
@@ -507,6 +507,36 @@ pub fn open_decoder_info(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn installed_decoder_info_follows_shared_field_order() {
+        let all = include_str!("decoders_tab.rs");
+        let src = &all[..all.find("#[cfg(test)]").unwrap_or(all.len())];
+        assert!(
+            !src.contains(r#"row("解码器名""#),
+            "已安装解码器信息窗首字段应统一叫「名称」"
+        );
+        let mut at = 0;
+        for label in [
+            "名称",
+            "标识",
+            "版本",
+            "ABI 版本",
+            "作者",
+            "许可证",
+            "发行时间",
+            "说明",
+            "支持格式",
+            "大小",
+            "DLL 文件",
+        ] {
+            let needle = format!(r#"row("{label}""#);
+            let found = src[at..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("已安装解码器信息窗缺字段「{label}」"));
+            at += found + needle.len();
+        }
+    }
 
     /// 「已安装」卡回归：扫描结果（信号 set）之后，列表行必须**真的可见**。
     ///

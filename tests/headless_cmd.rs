@@ -52,8 +52,29 @@ fn backend_is_installed_once_and_gate_is_delegated() {
     );
 }
 
+#[test]
+fn subscription_summary_option_parses_repeated_files() {
+    let a = rupix_lib::cli::parse(&[
+        "rupix.exe".into(),
+        "--subscription-summary".into(),
+        "official-gitee.json".into(),
+        "--subscription-summary".into(),
+        "official-github.json".into(),
+    ]);
+    assert_eq!(
+        a.subscription_summary,
+        vec![
+            std::path::PathBuf::from("official-gitee.json"),
+            std::path::PathBuf::from("official-github.json")
+        ]
+    );
+    assert!(rupix_lib::cli::is_headless(&a));
+    assert!(!rupix_lib::cli::needs_instance_gate(&a));
+    assert!(a.unknown.is_empty());
+}
+
 /// ③ lib 里零个打印宏；`run` / `arg_error` 产出的都是一行合法 JSON，
-///    且 `code` 字段与退出码同值（打印归 bin 真入口，两条路径各一次）。
+///    且 `code` 字段与退出码同值（打印归 bin 真入口，每条 CLI 路径各一次）。
 /// ★ 负向臂：谁在 lib 里加一条打印宏（把日志打进 stdout），这条当场红。
 #[test]
 fn response_is_one_line_and_lib_never_prints() {
@@ -62,8 +83,8 @@ fn response_is_one_line_and_lib_never_prints() {
     }
     assert_eq!(
         MAIN_SRC.matches("println!(\"{line}\")").count(),
-        2,
-        "缺参与正常请求各打印一次，不许有第三条"
+        6,
+        "缺参、无头请求、--run-plugin、--generate 缺参与执行、--subscription-summary 各打印一次；每条路径仍只许一行 JSON"
     );
 
     let (code, line) = rupix_lib::headless::arg_error("缺路径");

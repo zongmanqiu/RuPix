@@ -86,6 +86,8 @@ pub fn run(initial: Option<std::path::PathBuf>) {
     // 排在两条 install 之后、任何写入之前：崩溃报告也要落进这个目录，而"先清后写"
     // 才不会出现"本次刚写的那枚被自己删掉"。失败静默，见 `prepare_diagnostics`。
     crate::platform::crash_evidence::prepare_diagnostics();
+    // 操作账本与诊断日志分账：独立目录、独立保留期；只读介质仅降级账本，不阻断看图。
+    crate::platform::oplog::prepare();
     // 会话头（版本/系统/DPI/显示器/提权/命令行）：桌面软件出事能拿回来的通常只有一个
     // 日志文件，没有这几行就分不清"哪一版、什么环境"——同一现象四种成因挤在一条日志里。
     // 它绕开 log 的 warn 过滤器直接落盘，理由见 `platform::env_report` 模块头。

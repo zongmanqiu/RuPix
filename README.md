@@ -1,10 +1,10 @@
 # RuPix —— Windows 10/11 上的小巧极速看图器
 
-**[⬇️ 下载 0.6.2 (Gitee)](https://gitee.com/qiuzongman/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip)**
- ｜ **[⬇️ 下载 0.6.2 (GitHub)](https://github.com/zongmanqiu/RuPix/releases/download/0.6.2/RuPix_0.6.2.zip)**
+**[⬇️ 下载 0.7.0 (Gitee)](https://gitee.com/qiuzongman/RuPix/releases/download/0.7.0/RuPix_0.7.0.zip)**
+ ｜ **[⬇️ 下载 0.7.0 (GitHub)](https://github.com/zongmanqiu/RuPix/releases/download/0.7.0/RuPix_0.7.0.zip)**
 
 > 发布包已带 `classic` / `common` / `modern` / `pro` 4 枚基础解码器；`texture`、`doc`（PDF/PS/AI/DXF）、
-> `raw`、`doc-legacy` 仍可在 设置 → 解码器 里按需下载。
+> `raw`、`doc-legacy` 仍可在 设置 → 下载 里按需下载。
 
 > 宿主仓库（本仓）: [Gitee](https://gitee.com/qiuzongman/RuPix) | [GitHub](https://github.com/zongmanqiu/RuPix)
 
@@ -21,7 +21,7 @@
 - **多种看图模式**：单页翻页、连续看图随时开关、主辅视图同屏对比、幻灯片放映；目录、PDF、漫画包按「书」记住看到哪一页
 - **压缩包直接看图**：zip/cbz、7z/cb7、rar/cbr、tar 系直接打开；文件树一次列全层级，点一层进一层
 - **动图 / 文档播放**：GIF/APNG 与分页文档自动播放、0.25×–8× 变速；PDF 由 `doc` 解码器认领（约 26.7 MB，按需安装），一页当一帧
-- **格式丰富，联网扩展**：宿主不内置位图解码，解码器与插件都在设置页**联网按需下载**，装多少管多少；解码全在后台线程 UI 不卡，崩溃由看门狗隔离，不带走看图进程
+- **格式丰富，联网扩展**：宿主不内置位图解码，解码器与插件都在 设置 → 下载 页**显式按需下载**，装多少管多少；解码全在后台线程 UI 不卡，崩溃由看门狗隔离，不带走看图进程
 
 ## 快速开始
 

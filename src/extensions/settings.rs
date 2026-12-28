@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::core::ext_protocol::Settings;
+use crate::core::oplog::{AuditEvent, HostAction, HostActionKind};
 
 /// 设置文件名（插件目录内）。`install_zip` 也要按它判断"新包是否自带设置区"。
 pub(crate) const FILE_NAME: &str = "settings.json";
@@ -91,31 +92,54 @@ pub fn restore_settings(new_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(&dst, bytes).map_err(|e| format!("旧设置写不进新目录：{e}"))
 }
 
-/// 读插件的设置区。**读不到 = 空设置**（首次运行、没有文件、文件坏了都一样）：
-/// 设置区是锦上添花，读不到不该让插件跑不起来。
+/// 读插件的设置区。损坏只按空交给插件启动；写回另有自己的损坏闸门。
 pub fn load(plugin_id: &str) -> Settings {
     let Some(path) = settings_path(plugin_id) else {
         return Vec::new();
     };
-    load_from(&path, plugin_id)
+    load_from(&path, plugin_id).into_settings_or_empty()
+}
+
+/// 读设置区的判定结果：缺文件可以新建，坏文件只能保留原件。
+enum Loaded {
+    Settings(Settings),
+    Missing,
+    Corrupt(String),
+}
+
+impl Loaded {
+    fn into_settings_or_empty(self) -> Settings {
+        match self {
+            Self::Settings(s) => s,
+            Self::Missing | Self::Corrupt(_) => Vec::new(),
+        }
+    }
 }
 
 /// 从指定路径读设置区（路径与 id 分开：单测要能指向临时目录）。
-fn load_from(path: &Path, plugin_id: &str) -> Settings {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+fn load_from(path: &Path, plugin_id: &str) -> Loaded {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
+        Err(e) => {
+            let reason = format!("读不出来：{e}");
+            log::warn!("插件 {plugin_id} 的设置区{reason}（按损坏处理）");
+            return Loaded::Corrupt(reason);
+        }
     };
     match crate::core::json::parse(&text) {
         Ok(v) => match parse_store(&v) {
-            Ok(s) => s,
+            Ok(s) => Loaded::Settings(s),
             Err(e) => {
-                log::warn!("插件 {plugin_id} 的设置区读不出来（当空处理）：{e}");
-                Vec::new()
+                let reason = format!("结构非法：{e}");
+                log::warn!("插件 {plugin_id} 的设置区{reason}（按损坏处理）");
+                Loaded::Corrupt(reason)
             }
         },
         Err(e) => {
-            log::warn!("插件 {plugin_id} 的设置区不是合法 JSON（当空处理）：{e}");
-            Vec::new()
+            let reason = format!("不是合法 JSON：{e}");
+            log::warn!("插件 {plugin_id} 的设置区{reason}（按损坏处理）");
+            Loaded::Corrupt(reason)
         }
     }
 }
@@ -184,8 +208,8 @@ fn save_to_unlocked(path: &Path, items: &Settings) -> Result<(), String> {
     let tmp = dir.join(format!("settings.json.{}.{}.tmp", std::process::id(), seq));
     let body = to_json(items);
     std::fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写设置临时文件失败：{e}"))?;
-    // std::fs::rename 支持替换已有文件；不预删，才能在替换失败时保住旧设置。
-    match std::fs::rename(&tmp, path) {
+    // rename 支持替换已有文件；不预删，才能在替换失败时保住旧设置。
+    match crate::platform::atomic_replace::rename_with_retry(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -199,10 +223,43 @@ fn save_to_unlocked(path: &Path, items: &Settings) -> Result<(), String> {
 /// 为什么要合并而不是整体替换：插件只知道自己改的那几个键，宿主是**它所有
 /// 设置的持有者**——整体替换会让插件"没提到的键"被清空（插件重启后偏好全丢）。
 pub fn merge_into(plugin_id: &str, incoming: &[(String, String)]) -> Result<Settings, String> {
-    let Some(path) = settings_path(plugin_id) else {
-        return Err("拿不到插件目录（便携模式？）".into());
+    let result = settings_path(plugin_id)
+        .ok_or_else(|| "拿不到插件目录（便携模式？）".to_string())
+        .and_then(|path| merge_into_at(&path, plugin_id, incoming));
+    record_settings_write(plugin_id, incoming.len(), &result);
+    result
+}
+
+fn settings_write_event(
+    plugin_id: &str,
+    key_count: usize,
+    result: &Result<Settings, String>,
+) -> AuditEvent {
+    let (committed, detail) = match result {
+        Ok(_) => (
+            true,
+            format!("settings_write plugin={plugin_id} keys={key_count}"),
+        ),
+        Err(e) => (
+            false,
+            format!("settings_write plugin={plugin_id} keys={key_count} reason={e}"),
+        ),
     };
-    merge_into_at(&path, plugin_id, incoming)
+    AuditEvent::HostAction(HostAction {
+        op_id: crate::platform::oplog::next_op_id(),
+        run_id: None,
+        plugin_id: plugin_id.to_string(),
+        action: HostActionKind::SettingsWrite,
+        committed,
+        detail: Some(detail),
+    })
+}
+
+fn record_settings_write(plugin_id: &str, key_count: usize, result: &Result<Settings, String>) {
+    let event = settings_write_event(plugin_id, key_count, result);
+    if let Err(e) = crate::platform::oplog::append(&event) {
+        log::warn!("[oplog] event={} verdict=degraded err={e}", event.name());
+    }
 }
 
 /// 合并写（路径与 id 分开，单测用）。
@@ -213,7 +270,16 @@ fn merge_into_at(
 ) -> Result<Settings, String> {
     // 读改写必须整段互斥：两个写者各自 load 再 save 会丢一半更新。
     let _g = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cur = load_from(path, plugin_id);
+    // 损坏文件一旦被当成空设置写回，原始偏好就再也找不回来：宁可拒绝写，也不静默毁数据。
+    let mut cur = match load_from(path, plugin_id) {
+        Loaded::Settings(s) => s,
+        Loaded::Missing => Vec::new(),
+        Loaded::Corrupt(reason) => {
+            return Err(format!(
+                "插件 {plugin_id} 的设置区已损坏（{reason}），为保住原文件未写入；请重新安装插件或手动修复 settings.json"
+            ));
+        }
+    };
     for (k, v) in incoming {
         match cur.iter_mut().find(|(ck, _)| ck == k) {
             Some(slot) => slot.1 = v.clone(),
@@ -316,14 +382,14 @@ mod tests {
         let path = dir.join("settings.json");
 
         // 没有文件 = 空设置（首次运行）。
-        assert!(load_from(&path, "t").is_empty());
+        assert!(load_from(&path, "t").into_settings_or_empty().is_empty());
 
         let items: Settings = vec![
             ("lang".to_string(), "chi_sim".to_string()),
             ("copy".to_string(), "true".to_string()),
         ];
         save_to(&path, &items).expect("写设置");
-        assert_eq!(load_from(&path, "t"), items);
+        assert_eq!(load_from(&path, "t").into_settings_or_empty(), items);
 
         // 合并：改一个 + 加一个，另一个必须保住（插件没提到的键不该被清空）。
         let incoming: Settings = vec![
@@ -338,7 +404,38 @@ mod tests {
 
         // 坏文件当空处理（不能让一次损坏毁掉整个插件的启动）。
         std::fs::write(&path, b"{ not json").expect("写坏文件");
-        assert!(load_from(&path, "t").is_empty());
+        assert!(load_from(&path, "t").into_settings_or_empty().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 坏 JSON / 坏结构时，读取仍按空交给插件，但合并不许覆盖原件。
+    #[test]
+    fn corrupt_settings_are_loaded_empty_but_not_overwritten() {
+        let dir = crate::core::paths::test_scratch_root()
+            .join(format!("rupix_settings_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建损坏样本目录");
+        let path = dir.join(FILE_NAME);
+        let cases: [(&str, &[u8]); 2] =
+            [("坏 JSON", b"{ not json"), ("坏结构", br#"{"a":{"b":1}}"#)];
+
+        for (name, broken) in cases {
+            std::fs::write(&path, broken).expect("写损坏样本");
+            assert!(
+                load_from(&path, "t").into_settings_or_empty().is_empty(),
+                "{name} 读取仍应能启动插件"
+            );
+
+            let incoming: Settings = vec![("lang".to_string(), "en-US".to_string())];
+            let err = merge_into_at(&path, "t", &incoming).expect_err("损坏时必须拒绝合并");
+            assert!(err.contains("损坏"), "错误要说明原件为何未被覆盖：{err}");
+            assert_eq!(
+                std::fs::read(&path).expect("读回原件"),
+                broken.to_vec(),
+                "{name} 的旧字节必须逐字保留"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -363,7 +460,7 @@ mod tests {
             .open(&path)
             .expect("hold target file");
         let result = save_to(&path, &vec![("lang".into(), "new".into())]);
-        let preserved = load_from(&path, "test.audit.save");
+        let preserved = load_from(&path, "test.audit.save").into_settings_or_empty();
         drop(held);
         std::fs::remove_dir_all(&dir).expect("cleanup own sandbox");
         let err = result.expect_err("rename must fail with temporary file held");
@@ -373,6 +470,26 @@ mod tests {
             preserved, old,
             "failed replacement must retain old settings"
         );
+    }
+
+    #[test]
+    fn settings_write_events_close_success_and_failure() {
+        let ok = settings_write_event(
+            "com.demo",
+            2,
+            &Ok(vec![("lang".to_string(), "zh".to_string())]),
+        )
+        .encode_line(7);
+        assert!(ok.contains("\"action\":\"settings_write\""));
+        assert!(ok.contains("\"outcome\":\"committed\""));
+        assert!(ok.contains("keys=2"));
+
+        let failed =
+            settings_write_event("com.demo", 1, &Err("设置区已损坏，原件未动".to_string()))
+                .encode_line(8);
+        assert!(failed.contains("\"action\":\"settings_write\""));
+        assert!(failed.contains("\"outcome\":\"failed\""));
+        assert!(failed.contains("设置区已损坏"));
     }
 
     /// 升级搬家的两步：旧有新无 → 读到并写进新目录；新包自带 → 谁都不许覆盖。
@@ -394,7 +511,7 @@ mod tests {
             .expect("旧目录里有设置区");
         restore_settings(&new_dir, &carried).expect("写新目录");
         assert_eq!(
-            load_from(&new_dir.join(FILE_NAME), "t"),
+            load_from(&new_dir.join(FILE_NAME), "t").into_settings_or_empty(),
             items,
             "升级后用户的偏好必须还在"
         );
@@ -407,7 +524,7 @@ mod tests {
         std::fs::write(new_dir.join(FILE_NAME), b"{\"lang\":\"packaged\"}").expect("写新包设置");
         restore_settings(&new_dir, &carried).expect("restore 不该报错");
         assert_eq!(
-            load_from(&new_dir.join(FILE_NAME), "t"),
+            load_from(&new_dir.join(FILE_NAME), "t").into_settings_or_empty(),
             vec![("lang".to_string(), "packaged".to_string())],
             "包自带的设置区必须赢"
         );

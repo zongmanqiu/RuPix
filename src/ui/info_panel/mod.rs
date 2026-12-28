@@ -179,6 +179,8 @@ pub struct InfoPanel {
     pub info_expanded: Signal<bool>,
     /// 插件输出卡（会话级；换图清空，不落配置）。
     pub plugin_cards: Signal<Vec<plugin_output::PluginCard>>,
+    /// 声明式 ViewModel 卡（内置参考面板 / 统一输出映射；宿主原生渲染）。
+    pub panel_views: Signal<Vec<super::view_model::ViewModelCard>>,
     /// 上一张图的路径：路径变化时清掉插件输出，避免上一张图的报告冒充当前图。
     plugin_scope: RefCell<Option<std::path::PathBuf>>,
 }
@@ -208,6 +210,7 @@ impl InfoPanel {
             info_active: signal(false),
             info_expanded: signal(true),
             plugin_cards: signal(Vec::new()),
+            panel_views: signal(Vec::new()),
             plugin_scope: RefCell::new(None),
         }
     }
@@ -328,7 +331,9 @@ impl InfoPanel {
 
     /// 面板里还有没有卡（空态提示与真实卡片互斥）。
     pub fn any_active(&self) -> bool {
-        Card::ALL.iter().any(|c| c.active(self).get()) || !self.plugin_cards.get().is_empty()
+        Card::ALL.iter().any(|c| c.active(self).get())
+            || !self.plugin_cards.get().is_empty()
+            || !self.panel_views.get().is_empty()
     }
 
     /// 推入/替换一张插件输出卡。同一插件重跑时替换原卡并置顶。
@@ -358,6 +363,22 @@ impl InfoPanel {
         cards.retain(|c| c.key != key);
         if cards.len() != before {
             self.plugin_cards.set(cards);
+            self.layout_dirty.set(true);
+        }
+    }
+
+    /// 替换声明式视图卡；空列表 = 当前图没有面板内容。
+    pub fn set_panel_views(&self, views: Vec<super::view_model::ViewModelCard>) {
+        self.panel_views.set(views);
+        self.layout_dirty.set(true);
+    }
+
+    pub fn remove_panel_view(&self, key: &str) {
+        let mut views = self.panel_views.get();
+        let before = views.len();
+        views.retain(|card| card.key != key);
+        if views.len() != before {
+            self.panel_views.set(views);
             self.layout_dirty.set(true);
         }
     }
@@ -727,6 +748,7 @@ pub fn build_one(
             move || !chrome.info.any_active()
         });
     let plugin_cards = plugin_output::cards_element(chrome, colors);
+    let view_cards = super::view_model::cards_element(chrome, colors);
     let info = info_card(chrome, config, sig, colors);
     // ★ `weight(1.0)` 而不是 `fill()`：`fill()` 在列里会把主轴也撑成“内容高”，
     //   面板就跟着卡片长高 / 缩矮；这里要的是**吃掉标题条剩下的高度**，_内部_再滚。
@@ -749,6 +771,7 @@ pub fn build_one(
                 .width_match()
                 .spacing(8)
                 .child(plugin_cards)
+                .child(view_cards)
                 .child(empty)
                 .child(info),
         );

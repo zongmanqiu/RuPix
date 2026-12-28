@@ -44,7 +44,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// 一个插件不能把宿主钉在"等它"上等半天。上限写死，manifest 超过就是坏清单。
 pub const MAX_TIMEOUT_MS: u64 = 1_800_000;
 
-/// 宿主自身版本（`min_host` 的比较对象；比较函数在 `extensions::remote::version_cmp`）。
+/// 宿主自身版本（`min_host` 的比较对象；比较函数在 `core::util::version_cmp`）。
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 扩展类型：命令 / 编辑 / 面板。
@@ -153,8 +153,11 @@ impl Capability {
     ///
     /// | 类别 | 能力 | 含义 |
     /// |---|---|---|
-    /// | **宿主开通道** | `image.read` `image.sampled` `image.write` `clipboard.write` `settings.read` `settings.write` `open.url` `open.file` | 宿主在编排层真的把这个能力接给它：发图（可抽样）、回写图、写剪贴板、读写它的设置区 |
-    /// | **仅告知** | `network` `process.spawn` `ui.window` `file.read` `file.write` `selection.read` `ui.panel` | 宿主**没有**对应通道；声明它只是让用户在首次同意页上看见"这个插件会自己干这些事"，出了事宿主不背书也不兜底 |
+    /// | **宿主开通道** | `image.read` `image.sampled` `image.write` `clipboard.write` `settings.read` `settings.write` `open.url` `open.file` `ui.panel` | 宿主在编排层真的把这个能力接给它：发图（可抽样）、回写图、写剪贴板、读写它的设置区、把 `outputs` 画进信息面板 |
+    /// | **仅告知** | `network` `process.spawn` `ui.window` `file.read` `file.write` `selection.read` | 宿主**没有**对应通道；声明它只是让用户知道这个插件会自己干这些事，出了事宿主不背书也不兜底 |
+    ///
+    /// ★ `ui.panel` 归宿主通道是**行为归类**，不是门控承诺：为兼容旧插件，宿主始终解析
+    /// `outputs`，不按这项声明拦截。
     ///
     /// 为什么必须分清：能力表早先把 12 项平铺在一张表里，读起来像"宿主都支持"，
     /// 实际只有图片两项有入口——插件作者照着声明 `clipboard.write` 却在宿主这头
@@ -170,6 +173,7 @@ impl Capability {
                 | Self::SettingsWrite
                 | Self::OpenUrl
                 | Self::OpenFile
+                | Self::UiPanel
         )
     }
 }
@@ -918,6 +922,9 @@ impl Manifest {
 
         if schema == SCHEMA_VERSION {
             let f = parse_command_fields(&root)?;
+            // 可选 `actions`：老清单没有这个字段时得到空表，调用方按 legacy 兼容。
+            crate::core::action::parse_and_store_actions(&root, &id, None)
+                .map_err(|e| format!("actions：{e}"))?;
             return Ok(Self {
                 schema,
                 id,
@@ -995,6 +1002,11 @@ impl Manifest {
                 hotkey: f.hotkey,
             });
         }
+        // 动作 id 的后缀必须落在某个命令上，否则无法决定由哪枚 exe 执行。
+        let command_ids: Vec<String> = commands.iter().map(|c| c.id.clone()).collect();
+        crate::core::action::parse_and_store_actions(&root, &id, Some(&command_ids))
+            .map_err(|e| format!("actions：{e}"))?;
+
         // 顶层单命令字段取第一条：schema 1 的旧消费者（设置页 / 运行编排）
         // 继续工作；多命令消费方读 `commands`。
         let first = commands[0].clone();
@@ -1521,11 +1533,13 @@ mod tests {
             ClipboardWrite,
             SettingsRead,
             SettingsWrite,
+            OpenUrl,
+            OpenFile,
+            UiPanel,
         ] {
             assert!(c.host_provides(), "{} 应该是宿主真开通道的能力", c.as_str());
         }
         for c in [
-            UiPanel,
             SelectionRead,
             FileRead,
             FileWrite,
@@ -2046,6 +2060,70 @@ mod preview_spec_tests {
         );
         let err = Manifest::parse(&src).expect_err("没有 op 就没有键序可校验");
         assert!(err.contains("需要 preview"), "错因没说到点子上：{err}");
+    }
+
+    fn action_manifest(schema: u32, id: &str, extra: &str) -> String {
+        if schema == 1 {
+            format!(
+                r#"{{"schema":1,"id":"{id}","name":"P","version":"1.0.0","protocol":2,
+                    "min_host":"0.0.1","kind":"command","entry":"x.exe",
+                    "capabilities":["image.read"],"platforms":["windows-x64"]{extra}}}"#
+            )
+        } else {
+            format!(
+                r#"{{"schema":2,"id":"{id}","name":"P","version":"1.0.0","protocol":2,
+                    "min_host":"0.0.1","platforms":["windows-x64"],
+                    "commands":[{{"id":"tools","name":"T","kind":"command","entry":"x.exe",
+                    "capabilities":["image.read"]}}]{extra}}}"#
+            )
+        }
+    }
+
+    #[test]
+    fn schema1_manifest_without_actions_keeps_the_old_path() {
+        let m = Manifest::parse(&action_manifest(1, "legacy.one", ""))
+            .expect("旧 schema1 必须照常解析");
+        assert_eq!(m.schema, 1);
+        assert!(crate::core::action::declared_actions("legacy.one", None).is_empty());
+    }
+
+    #[test]
+    fn schema1_and_schema2_can_declare_actions_under_the_package_namespace() {
+        let one = action_manifest(
+            1,
+            "act.one",
+            r#","actions":[{"id":"act.one.run","version":1,"mode":"once",
+                "params":[],"inputs":[],"outputs":[]}]"#,
+        );
+        Manifest::parse(&one).expect("schema1 可加法声明动作");
+        let specs = crate::core::action::declared_actions("act.one", None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].id, "act.one.run");
+
+        let two = action_manifest(
+            2,
+            "act.two",
+            r#","actions":[{"id":"act.two.tools","version":1,"mode":"once",
+                "params":[],"inputs":[],"outputs":[]}]"#,
+        );
+        Manifest::parse(&two).expect("schema2 可加法声明动作");
+        let specs = crate::core::action::declared_actions("act.two", Some("tools"));
+        assert_eq!(specs.len(), 1);
+        assert!(crate::core::action::declared_actions("act.two", Some("other")).is_empty());
+    }
+
+    #[test]
+    fn manifest_rejects_bad_action_declarations_without_breaking_old_manifests() {
+        let bad = action_manifest(
+            1,
+            "act.bad",
+            r#","actions":[{"id":"act.bad.run","version":1,"mode":"once","bogus":1,
+                "params":[],"inputs":[],"outputs":[]}]"#,
+        );
+        let err = Manifest::parse(&bad).expect_err("坏动作声明必须拒掉整份清单");
+        assert!(err.contains("未知字段"), "{err}");
+        assert!(crate::core::action::declared_actions("act.bad", None).is_empty());
+        Manifest::parse(&action_manifest(1, "act.good", "")).expect("旧清单仍过");
     }
 
     #[test]

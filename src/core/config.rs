@@ -42,6 +42,10 @@
 //! | `decoder_index_gitee` / `decoder_index_github` | 解码器清单地址（可改：镜像/自建） | 内置默认 |
 //! | `update_index_gitee` / `update_index_github` | 本体更新清单地址（可改） | 内置默认 |
 //! | `plugin_index_gitee` / `plugin_index_github`   | 插件清单地址（可改：镜像/自建）   | 内置默认 |
+//! | `plugin_index_custom` | **旧键**：追加的自定义插件清单 URL（`;` 分隔，空 = 不用）；非空时一次性迁移到 `subscription_custom`，保留读取兼容 | 空 |
+//! | `subscription_custom` | 自定义订阅源 URL（`;` 分隔，空 = 只用官方两镜） | 空 |
+//! | `subscription_disabled` | 禁用的自定义订阅 id（`;` 分隔；官方源不可禁用） | 空 |
+//! | `plugin_dev_dirs` | 本地未打包插件目录（`;` 分隔；相对路径按 exe 同级解析，空 = 关闭） | 空 |
 //!
 //! 文件位置：**`<exe 目录>/rupix.ini`**（便携，路径唯一来源 [`crate::core::paths`]）。
 //! 读写任何一步失败都**静默回退**：看图器丢一份偏好设置不值得报错打断使用。
@@ -710,6 +714,16 @@ fn parse_bool(v: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// 分号分隔的开放清单：空格与空段丢掉，顺序保留，重项不在这里去重
+/// （消费方才决定"版本高者赢"，避免配置层替业务裁决）。
+pub fn parse_semicolon_list(v: &str) -> Vec<String> {
+    v.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// [`parse_bool`] 的写入版：值不合法时原样保留槽位。
 fn set_bool(slot: &mut bool, v: &str, key: &str) {
     if let Some(b) = parse_bool(v, key) {
@@ -943,6 +957,29 @@ pub struct Config {
     /// 读者 = [`crate::extensions::remote`]。
     pub plugin_index_gitee: String,
     pub plugin_index_github: String,
+    /// **旧键**：追加的自定义插件清单 URL（`;` 分隔，空 = 不启用）。
+    ///
+    /// ★ 这是**加法合并**：Gitee / GitHub 与 `download_source` 一字不改。单个自定义源
+    /// 失败只跳过它，已安装插件与官方清单不受影响。读者 = [`crate::extensions::remote`]。
+    /// 统一订阅引入后，老 ini 里非空的旧键在 [`Config::load_from`] 一次性并入
+    /// `subscription_custom` 并写回新键；本字段保留解析与读取兼容，不丢旧值。
+    pub plugin_index_custom: Vec<String>,
+    /// 自定义订阅源 URL（`;` 分隔，空 = 只用官方 Gitee / GitHub 两镜）。
+    ///
+    /// 与官方两条锁定来源合并展示；单个源抓取失败只保留它上次缓存，不把官方刷新判红。
+    /// 读者 = [`crate::extensions::remote`] 的 `SubscriptionStore::custom_sources`。
+    pub subscription_custom: Vec<String>,
+    /// 禁用的自定义订阅 id（`;` 分隔，空 = 全部启用）。
+    ///
+    /// 只作用于自定义源：官方 `official-{decoders|plugins|update}-{gitee|github}` 锁定，不读此表。
+    /// 读者 = [`crate::extensions::remote`] 的 `SubscriptionStore::custom_sources`。
+    pub subscription_disabled: Vec<String>,
+    /// 本地未打包插件目录（`;` 分隔，默认空 = 关闭）。
+    ///
+    /// 相对路径按 exe 同级解析，绝对路径也允许（开发者的工作区常在别处）；只在显式
+    /// 配置后才并入发现结果。目录里的插件仍走同一套 manifest / 进程 / 管道规则，
+    /// 不获得额外信任或能力。读者 = [`crate::extensions::dev`]。
+    pub plugin_dev_dirs: Vec<std::path::PathBuf>,
     /// 宿主本体更新清单的两个地址；口径同 [`Config::decoder_index_gitee`]。
     /// 读者 = [`crate::runtime::update`]（只在「关于」页手动点检查时联网）。
     pub update_index_gitee: String,
@@ -1088,6 +1125,10 @@ impl Default for Config {
             decoder_index_github: SourceId::Github.index_url().to_string(),
             plugin_index_gitee: SourceId::Gitee.plugin_index_url().to_string(),
             plugin_index_github: SourceId::Github.plugin_index_url().to_string(),
+            plugin_index_custom: Vec::new(),
+            subscription_custom: Vec::new(),
+            subscription_disabled: Vec::new(),
+            plugin_dev_dirs: Vec::new(),
             update_index_gitee: SourceId::Gitee.update_index_url().to_string(),
             update_index_github: SourceId::Github.update_index_url().to_string(),
             hotkeys: crate::core::hotkey::Hotkeys::default(),
@@ -1173,6 +1214,8 @@ impl Config {
             "plugin_index_github",
             "update_index_gitee",
             "update_index_github",
+            "subscription_custom",
+            "subscription_disabled",
         ]
         .into_iter()
         .filter(|k| !present(k))
@@ -1180,9 +1223,18 @@ impl Config {
         if missing.is_empty() {
             return;
         }
-        let mut block =
-            String::from("\n# 联网更新地址（可改成镜像 / 自建转发；留空 = 内置默认）\n");
-        for k in missing {
+        let subscription_custom = self.subscription_custom.join(";");
+        let subscription_disabled = self.subscription_disabled.join(";");
+        let mut block = String::new();
+        let urls: Vec<&str> = missing
+            .iter()
+            .copied()
+            .filter(|k| !k.starts_with("subscription_"))
+            .collect();
+        if !urls.is_empty() {
+            block.push_str("\n# 联网更新地址（可改成镜像 / 自建转发；留空 = 内置默认）\n");
+        }
+        for k in urls {
             let v = match k {
                 "decoder_index_gitee" => &self.decoder_index_gitee,
                 "decoder_index_github" => &self.decoder_index_github,
@@ -1190,6 +1242,25 @@ impl Config {
                 "plugin_index_github" => &self.plugin_index_github,
                 "update_index_gitee" => &self.update_index_gitee,
                 _ => &self.update_index_github,
+            };
+            block.push_str(&format!("{k}={v}\n"));
+        }
+        let subs: Vec<&str> = missing
+            .iter()
+            .copied()
+            .filter(|k| k.starts_with("subscription_"))
+            .collect();
+        if !subs.is_empty() {
+            block.push_str(
+                "\n# 订阅源（分号分隔；旧键 plugin_index_custom 非空时一次性并入 subscription_custom，\n\
+                 # 只补一次，不覆盖后续用户在下载页的增删；官方 Gitee/GitHub 两镜锁定不可禁用）\n",
+            );
+        }
+        for k in subs {
+            let v = if k == "subscription_custom" {
+                &subscription_custom
+            } else {
+                &subscription_disabled
             };
             block.push_str(&format!("{k}={v}\n"));
         }
@@ -1211,6 +1282,11 @@ impl Config {
         }
     }
 
+    /// 写指定路径的同一份序列化（测试/配置迁移用；正常运行时仍只走 [`Self::save`]）。
+    pub fn save_to_path(&self, p: &Path) -> bool {
+        self.save_to(p)
+    }
+
     /// 从指定文件加载（[`Self::load`] 的实现本体；`pub` 是为了 tests/config_compat.rs
     /// 直接喂 fixture，不再为测试复制一份解析器）。
     pub fn load_from(p: &Path) -> Self {
@@ -1229,6 +1305,10 @@ impl Config {
         // m373 迁移：旧 ini 只有像素宽、没有新 ratio 键时，按窗口宽折算一次成比例。
         let mut ratio_explicit = false;
         let mut legacy_info_width: Option<u32> = None;
+        // 旧键 plugin_index_custom 一次性迁移：只在 subscription_custom 键缺席时并入，
+        // 与行序无关；新键已经落盘后，用户删除自定义源不会被旧键带回。
+        let mut subscription_custom_explicit = false;
+        let mut legacy_custom: Option<Vec<String>> = None;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -1502,6 +1582,23 @@ impl Config {
                 "plugin_index_github" => {
                     cfg.plugin_index_github = url_or(v, SourceId::Github.plugin_index_url())
                 }
+                "plugin_index_custom" => {
+                    cfg.plugin_index_custom = parse_semicolon_list(v);
+                    legacy_custom = Some(cfg.plugin_index_custom.clone());
+                }
+                "subscription_custom" => {
+                    cfg.subscription_custom = parse_semicolon_list(v);
+                    subscription_custom_explicit = true;
+                }
+                "subscription_disabled" => {
+                    cfg.subscription_disabled = parse_semicolon_list(v);
+                }
+                "plugin_dev_dirs" => {
+                    cfg.plugin_dev_dirs = parse_semicolon_list(v)
+                        .into_iter()
+                        .map(std::path::PathBuf::from)
+                        .collect()
+                }
                 "update_index_gitee" => {
                     cfg.update_index_gitee = url_or(v, SourceId::Gitee.update_index_url())
                 }
@@ -1532,6 +1629,11 @@ impl Config {
                 );
             }
         }
+        if !subscription_custom_explicit {
+            if let Some(legacy) = legacy_custom {
+                cfg.subscription_custom = legacy;
+            }
+        }
         cfg
     }
 
@@ -1557,6 +1659,15 @@ impl Config {
             .raw_last
             .map(|r| format!("{}x{}:{}", r.width, r.height, r.layout))
             .unwrap_or_default();
+        let plugin_index_custom = self.plugin_index_custom.join(";");
+        let subscription_custom = self.subscription_custom.join(";");
+        let subscription_disabled = self.subscription_disabled.join(";");
+        let plugin_dev_dirs = self
+            .plugin_dev_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
         // 写盘也夹一次：解析侧已经夹过，但 `Config` 也可能来自旧版本 / 测试 / 将来
         // 的写点；手改内存值不该把半屏面板写成一份“下次启动才修”的 ini。
         let info_panel_width = self
@@ -1581,7 +1692,7 @@ impl Config {
              checker={}\nfilmstrip={}\nfile_list={}\nlocked={}\n\
              long_image_fit={}\nplugin_result_open={}\nlong_image_preview={}\nwheel_behavior={}\nctrl_wheel={}\nalt_wheel={}\nshift_wheel={}\ninit_window={}\nborderless={}\nwindow_w={}\n\
              window_h={}\nopacity={}\nsort_by={}\nsort_desc={}\n\
-             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ntheme.name={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
+             assoc_exts={}\nassoc_heal={}\ndecoders_disabled={}\nextensions_disabled={}\nextensions_isolated={}\ndecoders_preferred={}\nprefetch={}\nprefetch_depth={}\nclose_to_tray={}\nspace_preview={}\nspace_hold_close={}\ndrag_image={}\nshow_toolbar_buttons={}\nraw_last={}\ndownload_source={}\nui_theme={}\ntheme.name={}\ndecoder_index_gitee={}\ndecoder_index_github={}\nplugin_index_gitee={}\nplugin_index_github={}\nplugin_index_custom={}\nsubscription_custom={}\nsubscription_disabled={}\nplugin_dev_dirs={}\nupdate_index_gitee={}\nupdate_index_github={}\nhotkeys={}\nallow_multiple={}\ndecode_timeout_s={}\ndecode_prefetch_workers={}\ndecode_thumb_workers={}\nui_probe={}\nui_cards={}\ninfo_panel={}\ninfo_panel_width={}\ninfo_panel_ratio={:.4}\nfile_list_ratio={:.4}\ninfo_cards={}\ninfo_cards_collapsed={}\n",
             self.stay_on_top as i32,
             self.dbl_click.index(),
             self.slide_interval,
@@ -1627,6 +1738,10 @@ impl Config {
             self.decoder_index_github,
             self.plugin_index_gitee,
             self.plugin_index_github,
+            plugin_index_custom,
+            subscription_custom,
+            subscription_disabled,
+            plugin_dev_dirs,
             self.update_index_gitee,
             self.update_index_github,
             self.hotkeys.to_ini(),
@@ -1973,6 +2088,22 @@ decoder_index_github={decoder_github}
 plugin_index_gitee={plugin_gitee}
 plugin_index_github={plugin_github}
 
+# 旧键：追加的自定义插件清单 URL（分号分隔；留空 = 不启用）。与上面两个镜像合并展示，
+# 不改 download_source，也不做签名/白名单。非空时在首次升级中一次性并入 subscription_custom，
+# 保留本键读取兼容；之后以新键为准。
+plugin_index_custom=
+
+# 自定义订阅源 URL（分号分隔；留空 = 只用官方 Gitee / GitHub 两镜）。
+# 官方两镜锁定不可删；单个自定义源抓取失败保留上次缓存，进页按当前配置过滤。
+subscription_custom=
+
+# 禁用的自定义订阅 id（分号分隔；留空 = 全部启用）。官方两条来源锁定，不可禁用。
+subscription_disabled=
+
+# 本地未打包插件目录（分号分隔；留空 = 关闭）。相对路径按 exe 同级解析。
+# 目录里的插件仍只认 manifest + 入口，沿用进程隔离与账本；不获得额外权限。
+plugin_dev_dirs=
+
 # 宿主本体更新清单地址（「关于」页点「检查更新」时才联网；留空 = 内置默认）
 update_index_gitee={update_gitee}
 update_index_github={update_github}
@@ -2014,7 +2145,7 @@ info_cards_collapsed=
 ///   ★ 写在 UI 写点处的 `ini 键：<名>` 注释是**给人导航的约定，没有测试读它**（2026-10-24 实测：
 ///   20 个键里 13 个标了，没标的是 `double_click`、`filmstrip`、`locked`、`long_image_fit`、
 ///   `decoders_disabled`、`window_w`、`window_h`）——别把它当成门禁。
-pub const ALL_KEYS: [&str; 60] = [
+pub const ALL_KEYS: [&str; 64] = [
     "stay_on_top",
     "double_click",
     "slide_interval",
@@ -2060,6 +2191,10 @@ pub const ALL_KEYS: [&str; 60] = [
     "decoder_index_github",
     "plugin_index_gitee",
     "plugin_index_github",
+    "plugin_index_custom",
+    "subscription_custom",
+    "subscription_disabled",
+    "plugin_dev_dirs",
     "update_index_gitee",
     "update_index_github",
     "hotkeys",
@@ -2082,11 +2217,13 @@ pub const ALL_KEYS: [&str; 60] = [
 /// 两个门禁都读这张表，别在别处再抄第二份：
 /// - `hygiene_scan.py` 第 6 查：这类键只豁免"用户入口"，**行为读者照旧必须有**；
 /// - `ui_touchpoints_cover_all_keys`（本文件测试）：跳过"UI 源码里必须出现这个键名"。
-pub const CONFIG_ONLY_KEYS: [&str; 11] = [
+pub const CONFIG_ONLY_KEYS: [&str; 13] = [
     "decoder_index_gitee",
     "decoder_index_github",
     "plugin_index_gitee",
     "plugin_index_github",
+    "plugin_index_custom",
+    "plugin_dev_dirs",
     "update_index_gitee",
     "update_index_github",
     // 挂死恢复的超时秒数：只服务慢盘 / 超大文件，界面上不出现。
@@ -2970,7 +3107,9 @@ plugin_source=github
             include_str!("../ui/settings/options.rs"),
             include_str!("../ui/settings/decoders.rs"),
             include_str!("../ui/settings/decoders_tab.rs"),
+            include_str!("../ui/settings/download_page.rs"),
             include_str!("../ui/settings/extensions_tab.rs"),
+            include_str!("../ui/settings/extensions_page.rs"),
             include_str!("../ui/settings/rows.rs"),
             include_str!("../ui/settings/shortcuts.rs"),
             include_str!("../ui/settings/search_index.rs"),
@@ -3238,6 +3377,75 @@ plugin_source=github
         assert!(flush_at(&c, &p), "退出兜底必须落盘");
         assert!(!flush_at(&c, &p), "兜底只此一次");
 
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 旧键 `plugin_index_custom` 一次性并入 `subscription_custom` 并写回新键；
+    /// 写回后新键就是唯一真源，用户删掉的 URL 不会被仍留着的旧键复活。
+    #[test]
+    fn legacy_plugin_index_custom_migrates_once_and_backfills() {
+        let p = temp_ini("legacy-sub-migration");
+        let a = "https://a.example/sub.json";
+        let b = "https://b.example/sub.json";
+        std::fs::write(&p, format!("plugin_index_custom={a};{b}\n")).unwrap();
+
+        let c = Config::load_from(&p);
+        assert_eq!(c.plugin_index_custom, vec![a, b], "旧键仍可读兼容");
+        assert_eq!(
+            c.subscription_custom,
+            vec![a, b],
+            "旧键非空时一次性并入新键"
+        );
+        c.backfill_index_urls(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains(&format!("subscription_custom={a};{b}\n")),
+            "迁移只做一次并在 ini 写新键"
+        );
+        assert!(text.contains("subscription_disabled=\n"));
+        assert_eq!(text.matches("subscription_custom=").count(), 1);
+
+        let mut c2 = Config::load_from(&p);
+        c2.subscription_custom = vec![a.to_string()];
+        c2.save_to(&p);
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .contains(&format!("plugin_index_custom={a};{b}\n")),
+            "旧键保留读取兼容，不丢旧值"
+        );
+        assert_eq!(
+            Config::load_from(&p).subscription_custom,
+            vec![a.to_string()],
+            "新键已落盘后，旧键不得把用户删掉的 URL 带回来"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 新键显式出现时恒以新键为准，与 ini 行序无关；禁用表可读写往返。
+    #[test]
+    fn subscription_keys_ignore_legacy_when_explicit_and_round_trip() {
+        let p = temp_ini("subscription-explicit");
+        for body in [
+            "subscription_custom=https://new.example/s.json\nplugin_index_custom=https://old.example/o.json\n",
+            "plugin_index_custom=https://old.example/o.json\nsubscription_custom=https://new.example/s.json\n",
+        ] {
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(
+                Config::load_from(&p).subscription_custom,
+                vec!["https://new.example/s.json".to_string()],
+                "显式新键不应被旧键污染"
+            );
+        }
+        let c = Config {
+            subscription_custom: vec!["https://new.example/s.json".into()],
+            subscription_disabled: vec!["custom-abc".into()],
+            ..Config::default()
+        };
+        c.save_to(&p);
+        let back = Config::load_from(&p);
+        assert_eq!(back.subscription_custom, c.subscription_custom);
+        assert_eq!(back.subscription_disabled, c.subscription_disabled);
         let _ = std::fs::remove_file(&p);
     }
 }

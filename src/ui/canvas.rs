@@ -6584,7 +6584,7 @@ mod tests {
         "\"动图/文档播放速度\"",
         "\"幻灯片间隔 (秒)\"",
     ];
-    const SYSTEM_ROWS: [&str; 2] = ["\"下载源\"", "\"文件关联\""];
+    const SYSTEM_ROWS: [&str; 1] = ["\"文件关联\""];
 
     #[test]
     fn options_cards_keep_their_row_order() {

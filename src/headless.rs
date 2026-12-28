@@ -30,8 +30,26 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{Headless, HeadlessCmd};
+use crate::cli::{Generate, Headless, HeadlessCmd};
+use crate::core::action;
+use crate::core::ext_protocol::ReadyBlock;
+use crate::core::ext_run::{RunId, RunKind, RunOutcome, RunStage};
+use crate::core::generator::{
+    analyze_input, validate_candidate, CandidateCarrier, CandidateFormat, CandidateImage,
+    ExecutionState, GeneratorErrorKind, GeneratorFailure, ResourceBudget, SaveMode, SaveRequest,
+};
+use crate::core::json;
+use crate::core::session::{
+    PanelEvent, ProviderStep, ScriptedProvider, SessionError, SessionPermission, SessionRegistry,
+    ViewModel,
+};
 use crate::decoders::Health;
+use crate::extensions::generator::{
+    commit_save_plan_audited, run_local_generator, LocalGeneratorRequest,
+};
+use crate::extensions::run::{ActionRegistry, JobOutput};
+use crate::extensions::session::{builtin_panel_probe, view_model_from_ready_block};
+use crate::platform::pipe;
 
 /// 退出码：成功。
 pub const EXIT_OK: i32 = 0;
@@ -57,6 +75,7 @@ pub fn run(req: &Headless) -> (i32, String) {
         HeadlessCmd::UiState => return cmd_ui_state(),
         HeadlessCmd::UiInput => return cmd_ui_input(req),
         HeadlessCmd::UiDrive => return cmd_ui_drive(req),
+        HeadlessCmd::EventProvider => return cmd_event_provider(req),
         _ => {}
     }
     match execute(req) {
@@ -303,12 +322,907 @@ fn execute(req: &Headless) -> Result<String, (i32, String)> {
         HeadlessCmd::Thumbnail => cmd_pixels(&req.path, None, true),
         HeadlessCmd::Render => cmd_pixels(&req.path, req.target, false),
         HeadlessCmd::ListFormats => cmd_list_formats(),
-        // ui-state / ui-input / ui-drive 在 run() 里已走管道客户端；execute() 是纯本地解码路径，
-        // 到这里只可能是内部误用——明确报错，绝不静默回空。
-        HeadlessCmd::UiState | HeadlessCmd::UiInput | HeadlessCmd::UiDrive => {
-            Err((EXIT_FAIL, "UI 自测动词必须走管道客户端".to_string()))
+        HeadlessCmd::SelfCheck => cmd_self_check(),
+        HeadlessCmd::ListActions => cmd_list_actions(),
+        HeadlessCmd::SessionProbe => cmd_session_probe(),
+        // ui-state / ui-input / ui-drive / event-provider 在 run() 里已走管道客户端；execute()
+        // 是纯本地解码路径，到这里只可能是内部误用——明确报错，绝不静默回空。
+        HeadlessCmd::UiState
+        | HeadlessCmd::UiInput
+        | HeadlessCmd::UiDrive
+        | HeadlessCmd::EventProvider => Err((EXIT_FAIL, "管道动词必须走专用客户端".to_string())),
+    }
+}
+
+/// 只读自检：账本是否降级，以及最近至多 20 条已提交记录（原样嵌为 JSON 数组元素）。
+/// 不写盘、不联网、不改授权；没有账本目录是正常的新装状态，返回空列表与 ok。
+fn cmd_self_check() -> Result<String, (i32, String)> {
+    let recent = crate::platform::oplog::recent_records(20).map_err(|e| (EXIT_FAIL, e))?;
+    let degraded = crate::platform::oplog::degraded_reason();
+    let status = if degraded.is_some() { "degraded" } else { "ok" };
+    let reason = degraded.map(|r| quote(&r)).unwrap_or_else(|| "null".into());
+    let mut fields = format!(
+        ",\"audit\":{{\"status\":{},\"degraded_reason\":{reason},\"recent_count\":{},\"recent\":[",
+        quote(status),
+        recent.len()
+    );
+    fields.push_str(&recent.join(","));
+    fields.push_str("]}");
+    let provider_summary = run_builtin_provider(
+        vec![
+            ProviderStep::Progress {
+                completed: 100,
+                total: 100,
+            },
+            ProviderStep::Terminal {
+                outcome: RunOutcome::Succeeded,
+                stage: None,
+                elapsed_ms: 12,
+            },
+        ],
+        None,
+    )
+    .unwrap_or_default();
+    let panel_event_count = builtin_panel_probe().run().len();
+    let mut leases = SessionRegistry::new(1_000, 2);
+    let lease = leases.issue("self-check", BTreeSet::new(), 0).ok();
+    let crashed_reclaimed = lease.is_some_and(|token| leases.reclaim_crashed(token, 10).is_ok());
+    fields.push_str(&format!(
+        ",\"session\":{{\"providerSummary\":{},\"panelEventCount\":{},\"leaseCrashedReclaimed\":{}}}",
+        quote(&provider_summary),
+        panel_event_count,
+        crashed_reclaimed
+    ));
+    Ok(fields)
+}
+
+/// 跑一份内置 provider 脚本直到终态；摘要是单行 key=value，便于诊断入口直接读。
+fn run_builtin_provider(steps: Vec<ProviderStep>, cancel_at: Option<u64>) -> Option<String> {
+    let mut provider =
+        ScriptedProvider::new(RunId(9_001), RunKind::Command, Default::default(), steps);
+    if let Some(at_ms) = cancel_at {
+        let _ack = provider.request_cancel(at_ms);
+    }
+    while provider.next(0).is_some() {}
+    provider.summary().map(|summary| summary.to_string())
+}
+
+/// `--session-probe`：真跑事件流、租约迁移与内置面板生命周期，回一行可读 JSON。
+fn cmd_session_probe() -> Result<String, (i32, String)> {
+    let normal_steps = vec![
+        ProviderStep::Progress {
+            completed: 25,
+            total: 100,
+        },
+        ProviderStep::Heartbeat { elapsed_ms: 50 },
+        ProviderStep::Progress {
+            completed: 100,
+            total: 100,
+        },
+        ProviderStep::Terminal {
+            outcome: RunOutcome::Succeeded,
+            stage: None,
+            elapsed_ms: 120,
+        },
+    ];
+    let cancelled_steps = vec![
+        ProviderStep::Progress {
+            completed: 20,
+            total: 100,
+        },
+        ProviderStep::Heartbeat { elapsed_ms: 40 },
+        ProviderStep::Terminal {
+            outcome: RunOutcome::Cancelled,
+            stage: Some(RunStage::AwaitResponse),
+            elapsed_ms: 90,
+        },
+        ProviderStep::Progress {
+            completed: 100,
+            total: 100,
+        },
+        ProviderStep::Heartbeat { elapsed_ms: 200 },
+    ];
+    let normal = run_builtin_provider(normal_steps, None)
+        .ok_or((EXIT_FAIL, "正常 provider 没有终态".to_string()))?;
+    let cancelled = run_builtin_provider(cancelled_steps, Some(60))
+        .ok_or((EXIT_FAIL, "取消 provider 没有终态".to_string()))?;
+
+    let mut leases = SessionRegistry::new(1_000, 4);
+    let issued = leases
+        .issue(
+            "session-probe",
+            BTreeSet::from([SessionPermission::PublishPanelContent]),
+            0,
+        )
+        .ok();
+    let renewed = issued.and_then(|token| leases.renew(token, 100, 5_000).ok());
+    let stale_rejected =
+        issued.is_some_and(|token| leases.revoke(token, 100) == Err(SessionError::StaleToken));
+    let revoked = renewed.is_some_and(|token| leases.revoke(token, 200).is_ok());
+
+    let mut reaps = SessionRegistry::new(100, 2);
+    let expired = reaps.issue("expire", BTreeSet::new(), 0).ok();
+    let expired_reaped = expired.is_some_and(|token| reaps.reap_expired(100) == vec![token.id]);
+    let crashed = reaps.issue("crash", BTreeSet::new(), 100).ok();
+    let crashed_reclaimed = crashed.is_some_and(|token| reaps.reclaim_crashed(token, 110).is_ok());
+
+    let mut panel = builtin_panel_probe();
+    let panel_events = panel.run();
+    let panel_text = panel_events
+        .iter()
+        .find_map(|event| match event {
+            PanelEvent::Content(ViewModel::Text(text)) => Some(text.text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let samples = vec![
+        ReadyBlock::Text {
+            title: None,
+            text: "text".to_string(),
+        },
+        ReadyBlock::Table {
+            title: None,
+            rows: vec![("k".to_string(), "v".to_string())],
+        },
+    ];
+    let view_models: Vec<String> = samples
+        .into_iter()
+        .map(|block| quote(view_model_from_ready_block(block).kind().as_str()))
+        .collect();
+
+    Ok(format!(
+        ",\"provider\":{{\"normal\":{},\"cancelled\":{}}},\
+         \"lease\":{{\"issued\":{},\"renewed\":{},\"stale_rejected\":{},\
+         \"revoked\":{},\"expired_reaped\":{},\"crashed_reclaimed\":{}}},\
+         \"panel\":{{\"event_count\":{},\"text\":{}}},\
+         \"viewModels\":[{}]",
+        quote(&normal),
+        quote(&cancelled),
+        issued.is_some(),
+        renewed.is_some(),
+        stale_rejected,
+        revoked,
+        expired_reaped,
+        crashed_reclaimed,
+        panel_events.len(),
+        quote(&panel_text),
+        view_models.join(",")
+    ))
+}
+
+/// 内置测试 provider：作为真子进程连宿主管道，发多帧事件再发最终响应。
+/// 只在 `--event-provider` 下启动；老插件完全看不到这条路径。
+fn cmd_event_provider(req: &Headless) -> (i32, String) {
+    let result = event_provider_roundtrip(req);
+    match result {
+        Ok(fields) => (
+            EXIT_OK,
+            format_response(Some(HeadlessCmd::EventProvider), EXIT_OK, &fields),
+        ),
+        Err(message) => (
+            EXIT_FAIL,
+            format_response(
+                Some(HeadlessCmd::EventProvider),
+                EXIT_FAIL,
+                &format!(",\"error\":{}", quote(&message)),
+            ),
+        ),
+    }
+}
+
+fn event_provider_roundtrip(req: &Headless) -> Result<String, String> {
+    let pipe_name = req.path.to_string_lossy();
+    if pipe_name.is_empty() {
+        return Err("内置事件 provider 缺少管道名".to_string());
+    }
+    let mut conn = pipe::Connection::connect(&pipe_name, 5_000)?;
+    let request_bytes = conn.read_frame()?;
+    let request_text =
+        String::from_utf8(request_bytes).map_err(|e| format!("请求不是 UTF-8：{e}"))?;
+    let request = json::parse(&request_text).map_err(|e| format!("请求不是合法 JSON：{e}"))?;
+    let protocol = request
+        .get("protocol")
+        .and_then(json::Value::as_u64)
+        .unwrap_or(2);
+    let scenario = request
+        .get("args")
+        .and_then(json::Value::as_array)
+        .and_then(|args| args.first())
+        .and_then(json::Value::as_str)
+        .unwrap_or("multi_ok");
+
+    let mut frames = 0usize;
+    for frame in [
+        r#"{"event":"progress","completed":20,"total":100}"#,
+        r#"{"event":"heartbeat","elapsed_ms":50}"#,
+        r#"{"event":"progress","completed":60,"total":100}"#,
+    ] {
+        conn.write_frame(frame.as_bytes())?;
+        frames += 1;
+    }
+
+    let final_frame = if scenario == "multi_cancel" {
+        let cancel = conn.read_frame()?;
+        let cancel_text =
+            String::from_utf8(cancel).map_err(|e| format!("取消帧不是 UTF-8：{e}"))?;
+        let cancel_event = json::parse(&cancel_text).ok().and_then(|root| {
+            root.get("event")
+                .and_then(json::Value::as_str)
+                .map(str::to_string)
+        });
+        if cancel_event.as_deref() != Some("cancel_request") {
+            return Err("插件收到非取消请求帧".to_string());
+        }
+        conn.write_frame(br#"{"event":"cancel_ack","accepted":true}"#)?;
+        frames += 1;
+        // 故意补发迟到事件：宿主必须在取消 ACK 后忽略它们。
+        conn.write_frame(br#"{"event":"progress","completed":100,"total":100}"#)?;
+        conn.write_frame(br#"{"event":"heartbeat","elapsed_ms":300}"#)?;
+        frames += 2;
+        format!("{{\"protocol\":{protocol},\"ok\":false,\"error\":\"cancelled by test\"}}")
+    } else {
+        format!(
+            "{{\"protocol\":{protocol},\"ok\":true,\"text\":\"done\",\"outputs\":[{{\"type\":\"text\",\"text\":\"multi-frame\"}}]}}"
+        )
+    };
+    conn.write_frame(final_frame.as_bytes())?;
+    frames += 1;
+    Ok(format!(
+        ",\"scenario\":{},\"frames\":{}",
+        quote(scenario),
+        frames
+    ))
+}
+
+/// `--list-actions`：只读列出已安装插件的动作与工具定义，不建窗、不联网、不写盘。
+fn cmd_list_actions() -> Result<String, (i32, String)> {
+    let cfg = crate::core::config::Config::load();
+    let exts = crate::extensions::discover_configured(&cfg);
+    list_actions_json_from(&ActionRegistry::build(&exts))
+}
+
+/// 从同一份 [`ActionRegistry`] 投影机器可读动作目录；纯函数，单测可直接盯住。
+fn list_actions_json_from(registry: &ActionRegistry) -> Result<String, (i32, String)> {
+    let bindings = registry.bindings();
+    let mut fields = format!(",\"count\":{},\"actions\":[", bindings.len());
+    for (i, binding) in bindings.iter().enumerate() {
+        if i > 0 {
+            fields.push(',');
+        }
+        let spec = &binding.spec;
+        let reason = match &binding.unsupported_reason {
+            Some(r) => quote(r),
+            None => "null".into(),
+        };
+        let schema = action::input_schema_json(spec);
+        fields.push_str(&format!(
+            "{{\"id\":{},\"version\":{},\"plugin\":{},\"runKey\":{},\"title\":{},\
+             \"description\":{},\"mode\":{},\"legacy\":{},\"supported\":{},\
+             \"unsupportedReason\":{},\"params\":{},\"inputs\":{},\"outputs\":{},\
+             \"toolDefinition\":{{\"name\":{},\"description\":{},\"inputSchema\":{}}}}}",
+            quote(&spec.id),
+            spec.version,
+            quote(&binding.extension.manifest.id),
+            quote(&binding.extension.run_key),
+            quote(&spec.title),
+            quote(&spec.description),
+            quote(spec.mode.as_str()),
+            binding.legacy,
+            binding.supported,
+            reason,
+            action_params_json(&spec.params),
+            action_inputs_json(&spec.inputs),
+            action_outputs_json(&spec.outputs),
+            quote(&tool_name(&spec.id)),
+            quote(&spec.description),
+            schema,
+        ));
+    }
+    fields.push(']');
+    Ok(fields)
+}
+
+fn tool_name(id: &str) -> String {
+    let mut out: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if out.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn action_params_json(params: &[action::ParamSpec]) -> String {
+    let mut out = String::from("[");
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let default = match &p.default {
+            None => "null".to_string(),
+            Some(action::ParamValue::Bool(b)) => b.to_string(),
+            Some(action::ParamValue::Int(n)) => n.to_string(),
+            Some(action::ParamValue::Text(s)) => quote(s),
+        };
+        let min = p
+            .min
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        let max = p
+            .max
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        let choices = p
+            .choices
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{{\"key\":{},\"label\":{},\"type\":{},\"required\":{},\
+             \"default\":{},\"min\":{},\"max\":{},\"choices\":[{choices}]}}",
+            quote(&p.key),
+            quote(&p.label),
+            quote(p.ty.as_str()),
+            p.required,
+            default,
+            min,
+            max,
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn action_inputs_json(inputs: &[action::InputSpec]) -> String {
+    let mut out = String::from("[");
+    for (i, input) in inputs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let max_pixels = input
+            .max_pixels
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        let max_bytes = input
+            .max_bytes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        out.push_str(&format!(
+            "{{\"name\":{},\"type\":{},\"required\":{},\"maxPixels\":{},\"maxBytes\":{}}}",
+            quote(&input.name),
+            quote(input.ty.as_str()),
+            input.required,
+            max_pixels,
+            max_bytes,
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn action_outputs_json(outputs: &[action::OutputSpec]) -> String {
+    let mut out = String::from("[");
+    for (i, output) in outputs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let max_pixels = output
+            .max_pixels
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        let max_bytes = output
+            .max_bytes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into());
+        out.push_str(&format!(
+            "{{\"type\":{},\"required\":{},\"multiple\":{},\
+             \"maxPixels\":{},\"maxBytes\":{},\"mediaType\":{}}}",
+            quote(output.ty.as_str()),
+            output.required,
+            output.multiple,
+            max_pixels,
+            max_bytes,
+            quote(&output.media_type),
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn exit_code_for_action_error(code: &str) -> i32 {
+    match code {
+        "ok" => EXIT_OK,
+        "invalid_request" | "unsupported" | "not_found" | "ambiguous" => EXIT_ARG,
+        _ => EXIT_FAIL,
+    }
+}
+
+fn action_error_fields(action: &str, code: &str, message: &str) -> String {
+    format!(
+        ",\"action\":{},\"status\":{},\"error\":{{\"code\":{},\"message\":{}}}",
+        quote(action),
+        quote(code),
+        quote(code),
+        quote(message)
+    )
+}
+
+fn validated_params_json(values: &[(String, action::ParamValue)]) -> String {
+    let mut out = String::from("{");
+    for (i, (key, value)) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let encoded = match value {
+            action::ParamValue::Bool(b) => b.to_string(),
+            action::ParamValue::Int(n) => n.to_string(),
+            action::ParamValue::Text(s) => quote(s),
+        };
+        out.push_str(&format!("{}:{}", quote(key), encoded));
+    }
+    out.push('}');
+    out
+}
+
+/// `--subscription-summary <json>...`：只读解析并合并多份订阅，展示统一目录效果；不联网、不下载。
+pub fn subscription_summary(paths: &[PathBuf]) -> (i32, String) {
+    if paths.is_empty() {
+        return (
+            EXIT_ARG,
+            format_response_named(
+                Some("subscription-summary"),
+                EXIT_ARG,
+                ",\"error\":\"用法：rupix.exe --subscription-summary <订阅 JSON> [--subscription-summary <订阅 JSON> ...]\"",
+            ),
+        );
+    }
+    let mut subs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                return (
+                    EXIT_FAIL,
+                    format_response_named(
+                        Some("subscription-summary"),
+                        EXIT_FAIL,
+                        &format!(
+                            ",\"error\":{}",
+                            quote(&format!("读订阅 {} 失败：{e}", path.display()))
+                        ),
+                    ),
+                );
+            }
+        };
+        match crate::core::subscription::parse(&text) {
+            Ok(sub) => subs.push(sub),
+            Err(e) => {
+                return (
+                    EXIT_FAIL,
+                    format_response_named(
+                        Some("subscription-summary"),
+                        EXIT_FAIL,
+                        &format!(
+                            ",\"error\":{}",
+                            quote(&format!("订阅 {} 无效：{e}", path.display()))
+                        ),
+                    ),
+                );
+            }
         }
     }
+    let summary = crate::core::subscription::summary_json(&subs);
+    // summary_json 已是一行合法 JSON 对象；剥掉外层花括号后并进统一信封。
+    let inner = summary
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    (EXIT_OK, format!("{{{inner}}}"))
+}
+
+/// `--run-plugin <action|run_key> [图片] [--action-arg key=value ...]`：
+/// 统一走 [`ActionRegistry`] 的 lookup/execute，复用真实进程与账本；不弹窗、
+/// 不写剪贴板/设置、不打开外部文件。无参数调用仍是老 run_key 语义。
+pub fn run_plugin(
+    plugin_id: &str,
+    image_path: Option<&Path>,
+    action_args: &[String],
+) -> (i32, String) {
+    match execute_plugin(plugin_id, image_path, action_args) {
+        Ok((code, fields)) => (
+            code,
+            format_response_named(Some("run-plugin"), code, &fields),
+        ),
+        Err((code, fields)) => (
+            code,
+            format_response_named(Some("run-plugin"), code, &fields),
+        ),
+    }
+}
+
+fn needs_image_decode(spec: &action::ActionSpec) -> bool {
+    spec.inputs
+        .iter()
+        .any(|input| input.ty == action::InputType::ImageRgba8)
+}
+
+fn run_plugin_identity_fields(ext: &crate::extensions::Extension) -> String {
+    format!(
+        "\"plugin\":{},\"runKey\":{}",
+        quote(&ext.manifest.id),
+        quote(&ext.run_key)
+    )
+}
+
+fn execute_plugin(
+    id: &str,
+    image_path: Option<&Path>,
+    action_args: &[String],
+) -> Result<(i32, String), (i32, String)> {
+    let fail = |code: &str, message: String| -> (i32, String) {
+        (
+            exit_code_for_action_error(code),
+            action_error_fields(id, code, &message),
+        )
+    };
+    if id.trim().is_empty() {
+        return Err(fail(
+            "invalid_request",
+            "用法：rupix.exe --run-plugin <action 或 run_key> [图片] [--action-arg key=value ...]"
+                .into(),
+        ));
+    }
+    let raw_args =
+        action::parse_cli_action_args(action_args).map_err(|e| fail("invalid_request", e))?;
+    let cfg = crate::core::config::Config::load();
+    let exts = crate::extensions::discover_configured(&cfg);
+    let registry = ActionRegistry::build(&exts);
+    let binding = registry.lookup(id).map_err(|e| fail(e.code, e.message))?;
+    if !binding.supported {
+        let reason = binding
+            .unsupported_reason
+            .as_deref()
+            .unwrap_or("当前不支持该动作");
+        return Err(fail("unsupported", reason.to_string()));
+    }
+    let declared_image =
+        image_path.is_some() && (binding.legacy || needs_image_decode(&binding.spec));
+    let effective_image_path = if declared_image {
+        image_path.map(Path::to_path_buf)
+    } else {
+        None
+    };
+
+    let pix = match (declared_image, image_path) {
+        (true, Some(path)) => {
+            let decoded = crate::core::decode::probe_decode(path, 0, 0)
+                .map_err(|e| fail("payload_rejected", format!("图片解码失败：{e}")))?;
+            if decoded.region.is_some() {
+                return Err(fail(
+                    "invalid_request",
+                    "无头插件只接受整图，不接受切片解码结果".into(),
+                ));
+            }
+            let b = decoded.bitmap;
+            if !crate::extensions::run::pixels_within_limit(b.width, b.height) {
+                let message = "图片超过插件输入像素上限（8 MP）";
+                return Err((
+                    EXIT_LIMIT,
+                    action_error_fields(id, "payload_rejected", message),
+                ));
+            }
+            Some(crate::core::viewer::ForPlugin {
+                path: path.to_path_buf(),
+                width: b.width,
+                height: b.height,
+                rgba: std::sync::Arc::new(b.rgba),
+                natural: decoded.natural,
+                orient: (0, false, false),
+            })
+        }
+        _ => None,
+    };
+    let (invocation, events, summary) = registry
+        .execute_once_with_events(id, &raw_args, effective_image_path, pix)
+        .map_err(|e| fail(e.code, e.message))?;
+    let spec = &invocation.binding.spec;
+    let JobOutput::Text {
+        text,
+        outputs,
+        output_error,
+        ..
+    } = invocation.output
+    else {
+        return Err(fail("host_error", "该插件没有返回命令型结果".into()));
+    };
+    if let Some(e) = output_error {
+        return Err(fail("payload_rejected", format!("插件输出无法显示：{e}")));
+    }
+    let validated = validated_params_json(&invocation.values);
+    let identity = run_plugin_identity_fields(&invocation.binding.extension);
+    let mut fields = format!(
+        ",\"action\":{},{},\"legacy\":{},\
+         \"status\":{},\"params\":{},\"text\":{},\"outputs\":[",
+        quote(&spec.id),
+        identity,
+        invocation.binding.legacy,
+        quote("ok"),
+        validated,
+        quote(&text)
+    );
+    for (i, block) in outputs.iter().enumerate() {
+        if i > 0 {
+            fields.push(',');
+        }
+        match block {
+            crate::core::ext_protocol::ReadyBlock::Text { title, text } => {
+                let title = title
+                    .as_ref()
+                    .map(|s| quote(s))
+                    .unwrap_or_else(|| "null".into());
+                fields.push_str(&format!(
+                    "{{\"type\":\"text\",\"title\":{title},\"text\":{}}}",
+                    quote(text)
+                ));
+            }
+            crate::core::ext_protocol::ReadyBlock::Table { title, rows } => {
+                let title = title
+                    .as_ref()
+                    .map(|s| quote(s))
+                    .unwrap_or_else(|| "null".into());
+                fields.push_str(&format!(
+                    "{{\"type\":\"table\",\"title\":{title},\"rows\":["
+                ));
+                for (j, (k, v)) in rows.iter().enumerate() {
+                    if j > 0 {
+                        fields.push(',');
+                    }
+                    fields.push_str(&format!("[{},{}]", quote(k), quote(v)));
+                }
+                fields.push_str("]}");
+            }
+            crate::core::ext_protocol::ReadyBlock::Image {
+                title,
+                width,
+                height,
+                ..
+            } => {
+                let title = title
+                    .as_ref()
+                    .map(|s| quote(s))
+                    .unwrap_or_else(|| "null".into());
+                fields.push_str(&format!(
+                    "{{\"type\":\"image\",\"title\":{title},\"width\":{width},\"height\":{height},\"inline\":false}}"
+                ));
+            }
+        }
+    }
+    fields.push_str("]}");
+    let summary_text = summary.map(|s| s.to_string()).unwrap_or_default();
+    let view_models: Vec<String> = outputs
+        .iter()
+        .cloned()
+        .map(|block| quote(view_model_from_ready_block(block).kind().as_str()))
+        .collect();
+    fields.push_str(&format!(
+        ",\"eventCount\":{},\"summary\":{},\"viewModels\":[{}]",
+        events.len(),
+        quote(&summary_text),
+        view_models.join(",")
+    ));
+    Ok((EXIT_OK, fields))
+}
+
+/// `--generate <exe 或已安装动作 id> --output <路径>`：真实生成器的无窗口入口。
+///
+/// 只有候选 PNG 通过生成契约、目标经过显式保存裁决并真实提交后，才回 `status:"ok"`；
+/// 失败仍是 stdout 恰好一行 JSON，退出码与 `code` 同值。
+pub fn generate(req: &Generate) -> (i32, String) {
+    match execute_generate(req) {
+        Ok((code, fields)) => (code, format_response_named(Some("generate"), code, &fields)),
+        Err((code, fields)) => (code, format_response_named(Some("generate"), code, &fields)),
+    }
+}
+
+fn generator_exit_code(kind: GeneratorErrorKind) -> i32 {
+    match kind {
+        GeneratorErrorKind::InvalidRequest
+        | GeneratorErrorKind::Unsupported
+        | GeneratorErrorKind::AlreadyExists => EXIT_ARG,
+        GeneratorErrorKind::BudgetExceeded => EXIT_LIMIT,
+        _ => EXIT_FAIL,
+    }
+}
+
+fn generator_failure_fields(action: &str, failure: GeneratorFailure) -> (i32, String) {
+    let code = generator_exit_code(failure.kind);
+    (
+        code,
+        action_error_fields(action, failure.code(), &failure.detail),
+    )
+}
+
+fn execute_generate(req: &Generate) -> Result<(i32, String), (i32, String)> {
+    let fail = |action: &str, kind: GeneratorErrorKind, detail: String| {
+        generator_failure_fields(action, GeneratorFailure::new(kind, detail))
+    };
+    if req.width == 0
+        || req.height == 0
+        || req.width > 256
+        || req.height > 256
+        || !matches!(req.scheme.as_str(), "mono" | "ocean" | "sunset")
+    {
+        return Err(fail(
+            &req.action_id,
+            GeneratorErrorKind::InvalidRequest,
+            "生成参数必须落在 width/height 1..=256 且 scheme 为 mono/ocean/sunset".into(),
+        ));
+    }
+    let Some(parent) = req.output.parent() else {
+        return Err(fail(
+            &req.action_id,
+            GeneratorErrorKind::InvalidRequest,
+            "保存目标缺少父目录".into(),
+        ));
+    };
+    if parent.as_os_str().is_empty() || !parent.is_dir() {
+        return Err(fail(
+            &req.action_id,
+            GeneratorErrorKind::InvalidRequest,
+            format!("保存目录不存在：{}", parent.display()),
+        ));
+    }
+
+    let (entry, cwd, action_id) = if req.entry.is_file() {
+        let cwd = req.entry.parent().unwrap_or_else(|| Path::new("."));
+        (req.entry.clone(), cwd.to_path_buf(), req.action_id.clone())
+    } else {
+        let cfg = crate::core::config::Config::load();
+        let exts = crate::extensions::discover_configured(&cfg);
+        let registry = ActionRegistry::build(&exts);
+        let key = req.entry.to_string_lossy();
+        let binding = registry.lookup(key.as_ref()).map_err(|e| {
+            fail(
+                &req.action_id,
+                GeneratorErrorKind::InvalidRequest,
+                e.message,
+            )
+        })?;
+        if !binding.supported {
+            return Err(fail(
+                &binding.spec.id,
+                GeneratorErrorKind::Unsupported,
+                binding
+                    .unsupported_reason
+                    .clone()
+                    .unwrap_or_else(|| "该生成动作当前不受支持".into()),
+            ));
+        }
+        (
+            binding
+                .extension
+                .dir
+                .join(&binding.extension.manifest.entry),
+            binding.extension.dir.clone(),
+            binding.spec.id.clone(),
+        )
+    };
+
+    let budget = ResourceBudget::default();
+    let args = vec![
+        format!("width={}", req.width),
+        format!("height={}", req.height),
+        format!("scheme={}", req.scheme),
+    ];
+    let capture = run_local_generator(
+        &LocalGeneratorRequest {
+            entry,
+            cwd,
+            action_id: action_id.clone(),
+            protocol: 2,
+            args,
+        },
+        budget,
+    )
+    .map_err(|e| generator_failure_fields(&action_id, e))?;
+
+    let (width, height, _) =
+        crate::core::ext_protocol::decode_png_rgba(&capture.png).map_err(|e| {
+            generator_failure_fields(
+                &action_id,
+                GeneratorFailure::new(GeneratorErrorKind::BadFormat, e),
+            )
+        })?;
+    let candidate = CandidateImage {
+        resource_id: format!("{action_id}#1"),
+        generation: 1,
+        format: CandidateFormat::Png,
+        carrier: CandidateCarrier::Inline,
+        width,
+        height,
+        declared_alpha: None,
+        bytes: capture.png.clone(),
+    };
+    let image = validate_candidate(
+        &candidate,
+        budget,
+        ExecutionState {
+            elapsed_ms: capture.elapsed_ms,
+            cancelled: false,
+        },
+    )
+    .map_err(|e| generator_failure_fields(&action_id, e))?;
+
+    let plan = image
+        .save_plan(&SaveRequest {
+            target: req.output.clone(),
+            mode: if req.overwrite {
+                SaveMode::ExplicitOverwrite
+            } else {
+                SaveMode::NewFile
+            },
+            target_exists: req.output.exists(),
+        })
+        .map_err(|e| generator_failure_fields(&action_id, e))?;
+    let saved = commit_save_plan_audited(&plan, &capture.png, &action_id)
+        .map_err(|e| generator_failure_fields(&action_id, e))?;
+
+    let analysis_fields = if req.analyze {
+        let input = image
+            .as_input("source")
+            .map_err(|e| generator_failure_fields(&action_id, e))?;
+        let analysis = analyze_input(&input);
+        format!(
+            ",\"analysis\":{{\"kind\":{},\"width\":{},\"height\":{},\"pixels\":{},\"alpha_pixels\":{},\"checksum\":{}}}",
+            quote("image.rgba8.summary"),
+            analysis.width,
+            analysis.height,
+            analysis.pixels,
+            analysis.alpha_pixels,
+            analysis.checksum
+        )
+    } else {
+        String::new()
+    };
+    let generator_id = action_id.split('.').next().unwrap_or("generator");
+    let resource = format!(
+        "{{\"id\":{},\"generation\":{},\"type\":{},\"width\":{},\"height\":{},\"alpha\":{},\"bytes\":{}}}",
+        quote(&image.resource_id),
+        image.generation,
+        quote(image.format.as_str()),
+        image.width,
+        image.height,
+        image.has_alpha,
+        image.byte_len
+    );
+    let saved_json = format!(
+        "{{\"path\":{},\"bytes\":{},\"overwrite\":{},\"committed\":true}}",
+        quote(&saved.path.display().to_string()),
+        saved.bytes,
+        saved.replaced
+    );
+    let text_field = capture
+        .text
+        .map(|text| format!(",\"generator_text\":{}", quote(&text)))
+        .unwrap_or_default();
+    Ok((
+        EXIT_OK,
+        format!(
+            ",\"action\":{},\"generator\":{},\"status\":{},\"pid\":{},\"resource\":{},\"saved\":{},\"elapsed_ms\":{}{}{}",
+            quote(&action_id),
+            quote(generator_id),
+            quote("ok"),
+            capture.pid,
+            resource,
+            saved_json,
+            capture.elapsed_ms,
+            analysis_fields,
+            text_field
+        ),
+    ))
 }
 
 /// `list-formats`：这台机器现在认哪些后缀。
@@ -858,6 +1772,149 @@ mod tests {
         assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(false));
         assert_eq!(v.get("cmd").and_then(|x| x.as_str()), Some("ui-drive"));
         assert_eq!(v.get("code").and_then(|x| x.as_i64()), Some(2));
+    }
+
+    fn action_registry_fixture() -> crate::extensions::run::ActionRegistry {
+        use crate::core::ext::Manifest;
+        use crate::extensions::Extension;
+        let manifest = Manifest::parse(
+            r#"{"schema":1,"id":"headless.list","name":"列表夹具","version":"1.0.0",
+                "protocol":1,"min_host":"0.0.1","kind":"command","entry":"x.exe",
+                "capabilities":[],"platforms":["windows-x64"],
+                "actions":[{"id":"headless.list.check","version":1,"title":"检查","mode":"once",
+                  "params":[{"key":"level","label":"级别","type":"int","min":0,"max":9}],
+                  "inputs":[],"outputs":[{"type":"text"}]}]}"#,
+        )
+        .expect("夹具清单");
+        let ext = Extension {
+            manifest,
+            dir: std::path::PathBuf::new(),
+            enabled: true,
+            blocked: false,
+            isolated: false,
+            command_id: None,
+            display_name: "列表夹具".into(),
+            package_name: "列表夹具".into(),
+            run_key: "headless.list".into(),
+        };
+        crate::extensions::run::ActionRegistry::build(&[ext])
+    }
+
+    #[test]
+    fn run_plugin_success_identity_uses_manifest_id_and_run_key() {
+        use crate::core::ext::Manifest;
+        use crate::extensions::Extension;
+        let manifest = Manifest::parse(
+            r#"{"schema":1,"id":"fixture.manifest","name":"身份夹具","version":"1.0.0",
+                "protocol":1,"min_host":"0.0.1","kind":"command","entry":"x.exe",
+                "capabilities":[],"platforms":["windows-x64"]}"#,
+        )
+        .expect("夹具清单");
+        let ext = Extension {
+            manifest,
+            dir: std::path::PathBuf::new(),
+            enabled: true,
+            blocked: false,
+            isolated: false,
+            command_id: None,
+            display_name: "身份夹具".into(),
+            package_name: "身份夹具".into(),
+            run_key: "fixture.runkey".into(),
+        };
+        let fields = run_plugin_identity_fields(&ext);
+        let line = format!("{{{fields}}}");
+        let v = crate::core::json::parse(&line).expect("身份字段必须是合法 JSON");
+        assert_eq!(
+            v.get("plugin").and_then(|x| x.as_str()),
+            Some("fixture.manifest")
+        );
+        assert_eq!(
+            v.get("runKey").and_then(|x| x.as_str()),
+            Some("fixture.runkey")
+        );
+    }
+
+    #[test]
+    fn run_plugin_resolves_binding_before_decoding_image() {
+        let missing = std::path::Path::new("aud-p2-03-does-not-exist.png");
+        let (code, line) = run_plugin("aud.p203.absent.action", Some(missing), &[]);
+        assert_eq!(code, EXIT_ARG, "找不到动作应先于图片解码报错");
+        let v = crate::core::json::parse(&line).expect("一行合法 JSON");
+        let err = v.get("error").expect("error 字段");
+        assert_eq!(err.get("code").and_then(|x| x.as_str()), Some("not_found"));
+        assert!(
+            !err.get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .contains("图片解码失败"),
+            "不该为未声明图片输入的动作先解码整图"
+        );
+    }
+
+    #[test]
+    fn run_plugin_image_decode_follows_declared_inputs() {
+        let mut spec = action_registry_fixture().bindings()[0].spec.clone();
+        assert!(
+            !needs_image_decode(&spec),
+            "没有 image.rgba8 输入的声明动作不该解码整图"
+        );
+        spec.inputs.push(action::InputSpec {
+            name: "image".into(),
+            ty: action::InputType::ImageRgba8,
+            required: false,
+            max_pixels: None,
+            max_bytes: None,
+        });
+        assert!(needs_image_decode(&spec), "声明了 image.rgba8 才解码整图");
+    }
+
+    #[test]
+    fn list_actions_json_derives_tool_input_schema_from_one_descriptor() {
+        let registry = action_registry_fixture();
+        let fields = list_actions_json_from(&registry).expect("列表应是纯只读成功");
+        let line = format_response_named(Some("list-actions"), EXIT_OK, &fields);
+        assert_eq!(line.lines().count(), 1);
+        assert_eq!(
+            crate::core::json::parse(&line)
+                .expect("一行合法 JSON")
+                .get("cmd")
+                .and_then(|x| x.as_str()),
+            Some("list-actions")
+        );
+        let v = crate::core::json::parse(&line).expect("一行合法 JSON");
+        assert_eq!(v.get("code").and_then(|x| x.as_i64()), Some(0));
+        assert_eq!(v.get("count").and_then(|x| x.as_i64()), Some(1));
+        let actions = v
+            .get("actions")
+            .and_then(|x| x.as_array())
+            .expect("actions 数组");
+        assert_eq!(actions.len(), 1);
+        let action = &actions[0];
+        assert_eq!(
+            action.get("id").and_then(|x| x.as_str()),
+            Some("headless.list.check")
+        );
+        assert_eq!(action.get("legacy").and_then(|x| x.as_bool()), Some(false));
+        let tool = action.get("toolDefinition").expect("工具定义字段");
+        assert_eq!(
+            tool.get("name").and_then(|x| x.as_str()),
+            Some("headless_list_check")
+        );
+        let schema = tool.get("inputSchema").expect("inputSchema 字段");
+        let props = schema.get("properties").expect("properties 字段");
+        assert!(
+            props.get("level").is_some(),
+            "同一 descriptor 投影到工具 schema"
+        );
+    }
+
+    #[test]
+    fn action_error_exit_codes_are_stable() {
+        assert_eq!(exit_code_for_action_error("ok"), EXIT_OK);
+        assert_eq!(exit_code_for_action_error("invalid_request"), EXIT_ARG);
+        assert_eq!(exit_code_for_action_error("unsupported"), EXIT_ARG);
+        assert_eq!(exit_code_for_action_error("not_found"), EXIT_ARG);
+        assert_eq!(exit_code_for_action_error("host_error"), EXIT_FAIL);
     }
 
     /// ui-drive 序列注入动词同样不许把会话目录清理或删目录（跨进程自测链路要活到后续步骤）。

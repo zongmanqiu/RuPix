@@ -152,13 +152,13 @@ pub fn about_page(h: &Handles) -> Element {
     let progress_unknown = Element::progress_indeterminate()
         .width(PROGRESS_W)
         .visible_when(move || up.downloading.get() && up.progress.get() < 0.0);
-    // 当前更新源：灰字只读。切换入口仍在解码器页的「来源」下拉（同一份 config）。
-    let source_hint = Element::label_signal(h.download_source.map(|s| {
-        let name = if *s == 0 { "Gitee" } else { "GitHub" };
-        format!("更新源：{name}")
-    }))
-    .font_size(SIZE_BODY)
-    .fg(to_color(TEXT_SECONDARY));
+    // ini 键：download_source（关于页「更新源」，0 = Gitee / 1 = GitHub）。
+    // 复用 `h.download_source`，由 `Handles::sync` 写回同一份 `Config::download_source`。
+    let source_select = Element::dropdown(
+        vec!["Gitee".to_string(), "GitHub".to_string()],
+        h.download_source,
+    )
+    .width(CONTROL_GROUP_W);
 
     let update_card = Element::col()
         .spacing(8)
@@ -173,7 +173,7 @@ pub fn about_page(h: &Handles) -> Element {
                 .child(progress)
                 .child(progress_unknown)
                 .child(Element::leaf().width(8))
-                .child(source_hint)
+                .child(source_select)
                 .cross(Align::Center),
         )
         .child(

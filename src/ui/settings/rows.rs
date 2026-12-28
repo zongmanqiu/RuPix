@@ -230,7 +230,8 @@ pub fn section_card(name: &str, expanded: Signal<bool>, body: Element) -> Elemen
 /// `.cross(Align::Start)` 让值折成多行时标签仍贴在首行左侧。
 ///
 /// 两个详情窗（已安装的「!」与可下载的「!」）共用这一份，省得各写一遍版式再走散。
-pub fn info_row(label: &'static str, value: String) -> Element {
+pub fn info_row(label: impl Into<String>, value: String) -> Element {
+    let label: String = label.into();
     Element::row()
         .fill()
         .cross(Align::Start)
@@ -253,6 +254,9 @@ pub fn info_row(label: &'static str, value: String) -> Element {
 /// 导航 tab 切换回调：（事件上下文, 目标 tab 序号）。
 pub type OnSwitch = Rc<dyn Fn(&mut EventCtx, usize)>;
 
+/// 左侧导航栏标签（页序唯一真源）。
+pub(crate) const NAV_LABELS: [&str; 5] = ["选项", "快捷键", "扩展", "下载", "关于"];
+
 /// 左侧导航栏。
 pub fn nav_rail(tab: Signal<usize>, on_switch: OnSwitch) -> Element {
     const NAV_W: i32 = 88;
@@ -264,9 +268,6 @@ pub fn nav_rail(tab: Signal<usize>, on_switch: OnSwitch) -> Element {
         .height_match()
         .bg(to_color(NAV_BG));
 
-    // ★「解码器」= 原「解码器」与「解码」两页合并（2026-10-25）：解码器的生命周期与
-    //   后缀归属本来就是一枚硬币的两面，分页只会让人来回切。
-    const NAV_LABELS: [&str; 5] = ["选项", "快捷键", "解码器", "插件", "关于"];
     for (idx, label) in NAV_LABELS.iter().enumerate() {
         let selected = tab.map(move |t| *t == idx);
         col = col.child(

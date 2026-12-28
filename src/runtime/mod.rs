@@ -47,12 +47,15 @@ use windui::prelude::*;
 
 use crate::core::config::{Config, InitWindow};
 use crate::core::decode::{DecodeSink, Decoder, Done, MetaEvent};
+use crate::core::session::{PanelCloseReason, ViewModel};
 use crate::core::viewer::Viewer;
+use crate::extensions::session::BuiltinPanelProbe;
 use crate::platform::dir_watch::{DirEvent, DirWatcher};
 use crate::ui::canvas::handle_key;
 use crate::ui::chrome::{Chrome, CopyWait};
 use crate::ui::companion::{pair_step, Pane};
 use crate::ui::settings::Hub;
+use crate::ui::view_model::ViewModelCard;
 use crate::ui::window::build_root;
 
 /// 兜底轮询的间隔（悬浮层显隐 / 启动动作补刀 / 回包收取 / 动画节拍）。
@@ -232,6 +235,59 @@ fn note_image_change(last: &RefCell<Option<PathBuf>>, current: &Option<PathBuf>)
     true
 }
 
+fn view_title(view: &ViewModel) -> String {
+    match view {
+        ViewModel::Text(v) => v
+            .title
+            .clone()
+            .unwrap_or_else(|| "内置参考面板".to_string()),
+        ViewModel::Table(v) => v.title.clone().unwrap_or_else(|| "订阅状态".to_string()),
+        ViewModel::Form(v) => v.title.clone().unwrap_or_else(|| "参数".to_string()),
+        ViewModel::Image(v) => v.title.clone().unwrap_or_else(|| "图片视图".to_string()),
+        ViewModel::Region(v) => v.title.clone().unwrap_or_else(|| "区域标注".to_string()),
+    }
+}
+
+/// 把当前图 / 关闭事件只投给声明了订阅的内置参考面板，并把产出的 ViewModel 交给信息面板。
+fn sync_builtin_panel(
+    chrome: &Chrome,
+    panel: &RefCell<BuiltinPanelProbe>,
+    generation: &Cell<u64>,
+    current: &Option<PathBuf>,
+) -> bool {
+    if let Some(path) = current {
+        let gen = generation.get().saturating_add(1);
+        generation.set(gen);
+        let path_text = path.to_string_lossy().into_owned();
+        let events = panel.borrow_mut().on_current_image(&path_text, gen);
+        if events.is_empty() {
+            return false;
+        }
+        let cards: Vec<ViewModelCard> = {
+            let panel = panel.borrow();
+            panel
+                .views()
+                .iter()
+                .enumerate()
+                .map(|(index, view)| ViewModelCard {
+                    key: format!("rupix.builtin.panel:{index}"),
+                    title: view_title(view),
+                    view: view.clone(),
+                })
+                .collect()
+        };
+        chrome.info.set_panel_views(cards);
+        true
+    } else {
+        let events = panel.borrow_mut().on_close(PanelCloseReason::ImageClosed);
+        if events.is_empty() {
+            return false;
+        }
+        chrome.info.set_panel_views(Vec::new());
+        true
+    }
+}
+
 /// 换图时关掉**绑定在旧图上的表单窗**：跳转与 RAW 参数。
 ///
 /// 两个窗都是"打开时把旧图的数字抄进输入框、提交时按旧图解释"的一次性表单：
@@ -357,13 +413,16 @@ fn apply_theme(
 /// `surface`（深色档 = slate-800 `#1E293B` 深蓝灰），既不随 theme.ini 变，
 /// 切深/浅也只有内置两套，用户看着就是「一直深蓝」。
 /// 注意菜单底要**不透明**：`pill_bg` 带 alpha（深色 `#1C1C1EE1`），直接当菜单底会透出画面。
-fn framework_theme_for(base: crate::ui::tokens::Theme) -> windui::theme::Theme {
+fn framework_theme_for(_base: crate::ui::tokens::Theme) -> windui::theme::Theme {
     use crate::ui::tokens as tk;
-    let mut t = match base {
-        crate::ui::tokens::Theme::Dark => windui::theme::Theme::dark(),
-        crate::ui::tokens::Theme::Light => windui::theme::Theme::default(),
+    // `_base` 已由 apply_theme 先推到 tokens；下面的菜单色读 live tokens 即可。
+    // 设置页与对话框的框架控件（下拉/勾选/输入框/滚动条）共享同一个全局 ThemeHandle，
+    // 必须恒为白底浅控件；看图窗的深浅只通过下面的 `t.menu.*` 单独灌进 tokens 浮层色，
+    // 不能让深色主窗把白底设置页里的控件一起染黑。
+    let mut t = windui::theme::Theme {
+        font_family: Some(tk::FAMILY_UI.to_string()),
+        ..Default::default()
     };
-    t.font_family = Some(tk::FAMILY_UI.to_string());
     let opaque = |c: windui::geometry::Color| windui::geometry::Color::rgb(c.r, c.g, c.b);
     t.menu.bg = Some(opaque(tk::pill_bg()));
     t.menu.border = Some(tk::pill_sep());
@@ -613,6 +672,10 @@ struct WinRt {
     /// 上一拍看到的当前图片路径。换图时用来关掉**绑定在旧图上的表单窗**
     /// （跳转 / RAW 参数）：它们把旧图的数字/总数抄进了输入框，留着只会对不上号。
     last_image_path: RefCell<Option<PathBuf>>,
+    /// 首枚真正接入的宿主内置参考面板：只收声明订阅，向信息面板交 ViewModel。
+    builtin_panel: RefCell<BuiltinPanelProbe>,
+    /// 当前图代次：单调递增，旧代次通知不再投递。
+    panel_generation: Cell<u64>,
     size_settle: Cell<u32>,
     size_seen: Cell<(InitWindow, u32, u32)>,
     window_pending: Cell<Option<(InitWindow, u32, u32)>>,
@@ -638,6 +701,10 @@ impl Drop for WinRt {
     /// `HWND` 上继续投 `WM_TIMER`。
     fn drop(&mut self) {
         self.wake_hwnd.store(0, Ordering::Relaxed);
+        let _ = self
+            .builtin_panel
+            .borrow_mut()
+            .on_close(PanelCloseReason::PanelClosed);
         // 托盘「退出」走 `quit_app → DestroyWindow`，不经过 `WM_CLOSE`；窗口在这里
         // 被销毁时把当前阅读位置落盘，否则 `run()` 返回后 `flush_reading` 的
         // `Weak::upgrade` 全部失败，最后一次进度丢失（M01）。
@@ -720,6 +787,8 @@ impl WinRt {
             borderless_applied,
             natural_size,
             last_image_path: RefCell::new(None),
+            builtin_panel: RefCell::new(BuiltinPanelProbe::new()),
+            panel_generation: Cell::new(0),
             size_settle: Cell::new(0),
             size_seen: Cell::new({
                 let c = config.borrow();
@@ -1051,9 +1120,25 @@ impl WinRt {
                     if config.borrow().plugin_result_open {
                         if let Some(url) = open_url {
                             match crate::platform::shell::open_target(&url) {
-                                Ok(()) => log::info!("[plugin-open] id={} kind=url", job.id),
+                                Ok(()) => {
+                                    log::info!("[plugin-open] id={} kind=url", job.id);
+                                    crate::extensions::run::record_host_action(
+                                        Some(job.run_id.0),
+                                        &job.plugin_id,
+                                        crate::core::oplog::HostActionKind::OpenUrl,
+                                        true,
+                                        None,
+                                    );
+                                }
                                 Err(e) => {
                                     log::warn!("[plugin-open] id={} kind=url err={e}", job.id);
+                                    crate::extensions::run::record_host_action(
+                                        Some(job.run_id.0),
+                                        &job.plugin_id,
+                                        crate::core::oplog::HostActionKind::OpenUrl,
+                                        false,
+                                        None,
+                                    );
                                     ctx.toast_err(format!("打开网址失败：{e}"));
                                 }
                             }
@@ -1068,9 +1153,23 @@ impl WinRt {
                                     // 宿主自己开新窗：行为与多开开关无关，也不再赌系统关联。
                                     open_window(shared, ctx, Some(p));
                                     log::info!("[plugin-open] id={} kind=image window=new", job.id);
+                                    crate::extensions::run::record_host_action(
+                                        Some(job.run_id.0),
+                                        &job.plugin_id,
+                                        crate::core::oplog::HostActionKind::OpenImage,
+                                        true,
+                                        None,
+                                    );
                                 }
                                 Err(e) => {
                                     log::warn!("[plugin-open] id={} kind=image err={e}", job.id);
+                                    crate::extensions::run::record_host_action(
+                                        Some(job.run_id.0),
+                                        &job.plugin_id,
+                                        crate::core::oplog::HostActionKind::OpenImage,
+                                        false,
+                                        None,
+                                    );
                                     ctx.toast_err(format!("打开图片失败：{e}"));
                                 }
                             }
@@ -1092,6 +1191,13 @@ impl WinRt {
                         .viewer
                         .borrow_mut()
                         .install_edited_displayed(&path, width, height, rgba, orient);
+                    crate::extensions::run::record_host_action(
+                        Some(job.run_id.0),
+                        &job.plugin_id,
+                        crate::core::oplog::HostActionKind::EditApply,
+                        applied,
+                        None,
+                    );
                     if applied {
                         log::info!(
                             "[plugin-edit] id={} file={} size={}x{} rot={} flip={} verdict=applied",
@@ -1141,6 +1247,17 @@ impl WinRt {
         //   变成"这个格式永远打不开"，而用户根本不知道是自己哪次操作造成的。
         for id in crate::core::decode::take_hung_decoders() {
             crate::decoders::add_disabled(&id);
+            let ev = crate::core::oplog::AuditEvent::DecoderLifecycle(
+                crate::core::oplog::DecoderLifecycle {
+                    op_id: crate::platform::oplog::next_op_id(),
+                    decoder_id: id.clone(),
+                    event: crate::core::oplog::DecoderEvent::HungDisabled,
+                    detail: Some("decode timeout; disabled for this session".into()),
+                },
+            );
+            if let Err(e) = crate::platform::oplog::append(&ev) {
+                log::warn!("[oplog] event={} verdict=degraded err={e}", ev.name());
+            }
             log::warn!("[decode-hang] id={id} verdict=disabled-for-this-session");
             ctx.toast_err(format!(
                 "解码器「{id}」解图超时，本次运行不再使用它（重启后自动恢复）"
@@ -1259,6 +1376,14 @@ impl WinRt {
         // 那两个窗的输入值属于旧图，重绑无意义，关掉后下一次点入口按新图重建。
         if note_image_change(&self.last_image_path, &cur_path) {
             close_image_bound_forms(ctx, &self.viewer);
+            if sync_builtin_panel(
+                &self.chrome,
+                &self.builtin_panel,
+                &self.panel_generation,
+                &cur_path,
+            ) {
+                ctx.mark_layout_dirty();
+            }
         }
         if rebind_rotate(&self.chrome, cur_path.as_deref()) {
             ctx.mark_dirty_all();
@@ -2582,7 +2707,6 @@ mod tests {
         //   已经改过全局值。先把令牌钉到深色，后面的断言才与执行顺序无关。
         crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
         let theme_src = ThemeHandle::detached(windui::theme::Theme::dark());
-        let dark_bg = windui::theme::Theme::dark().palette.bg;
         let light_bg = windui::theme::Theme::default().palette.bg;
         let mut cfg = Config::default();
         // 首次必须把框架主题推下去（否则框架停在内置浅色 default），此后同值不再推。
@@ -2602,8 +2726,8 @@ mod tests {
         );
         assert_eq!(
             theme_src.current().palette.bg,
-            dark_bg,
-            "框架主题初始应为深色"
+            light_bg,
+            "设置页控件恒为浅色，不随主窗初始深色变黑"
         );
 
         cfg.ui_theme = UiTheme::Light;
@@ -2616,7 +2740,7 @@ mod tests {
         assert_eq!(
             theme_src.current().palette.bg,
             light_bg,
-            "m385：框架主题源必须跟着 ui_theme 翻浅，滚动条/分隔条才不会留在浅色套"
+            "框架控件底色始终浅色；主窗菜单由 t.menu.* 跟随 ui_theme"
         );
 
         // 复原：全局状态不留给后面的用例。
@@ -2625,8 +2749,8 @@ mod tests {
         assert_eq!(crate::ui::tokens::theme(), crate::ui::tokens::Theme::Dark);
         assert_eq!(
             theme_src.current().palette.bg,
-            dark_bg,
-            "框架主题复原到深色"
+            light_bg,
+            "切回深色主窗时设置页控件仍保持浅色"
         );
     }
 
@@ -2637,12 +2761,11 @@ mod tests {
     #[test]
     fn framework_theme_follows_even_when_tokens_already_switched() {
         let theme_src = ThemeHandle::detached(windui::theme::Theme::dark());
-        let dark_bg = windui::theme::Theme::dark().palette.bg;
         let light_bg = windui::theme::Theme::default().palette.bg;
         let mut cfg = Config::default();
         let mut pushed = None;
         assert!(apply_theme(&cfg, &theme_src, &mut pushed));
-        assert_eq!(theme_src.current().palette.bg, dark_bg);
+        assert_eq!(theme_src.current().palette.bg, light_bg);
 
         // 重放菜单项回调：令牌当场先换，配置随后才被 tick 读到。
         crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Light);
@@ -2659,6 +2782,23 @@ mod tests {
 
         // 复原：全局令牌不留给后面的用例。
         crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
+    }
+
+    /// 设置页 / 对话框永远是白底深字；即使看图窗口 `ui_theme=dark`，
+    /// 全局框架控件的 palette 也必须保持浅色，否则下拉框 / 勾选框会在白页里发黑。
+    /// 主窗右键菜单仍通过 `t.menu.*` 单独跟随 tokens 浮层色。
+    #[test]
+    fn settings_controls_stay_light_when_viewer_is_dark() {
+        crate::ui::tokens::set_theme(crate::ui::tokens::Theme::Dark);
+        let t = framework_theme_for(crate::ui::tokens::Theme::Dark);
+        let light = windui::theme::Theme::default();
+        assert_eq!(t.palette.bg, light.palette.bg, "设置页控件底色不随主窗变深");
+        assert_eq!(
+            t.palette.surface, light.palette.surface,
+            "下拉/卡片不得发黑"
+        );
+        let opaque = |c: windui::geometry::Color| windui::geometry::Color::rgb(c.r, c.g, c.b);
+        assert_eq!(t.menu.bg, Some(opaque(crate::ui::tokens::pill_bg())));
     }
 
     /// m385：右键菜单底色必须取 tokens 的浮层色（pill_bg，强制不透明），

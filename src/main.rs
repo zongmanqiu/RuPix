@@ -74,6 +74,32 @@ fn main() {
         println!("{line}");
         std::process::exit(code);
     }
+    if let Some(rp) = args.run_plugin.as_ref() {
+        let (code, line) = rupix_lib::headless::run_plugin(
+            &rp.plugin_id,
+            rp.image_path.as_deref(),
+            &rp.action_args,
+        );
+        println!("{line}");
+        std::process::exit(code);
+    }
+    if args.generate_flag && args.generate.is_none() {
+        let (code, line) = rupix_lib::headless::arg_error(
+            "用法：rupix.exe --generate <exe 或已安装动作 id> --output <路径> [--width N] [--height N] [--scheme mono|ocean|sunset] [--overwrite] [--analyze]",
+        );
+        println!("{line}");
+        std::process::exit(code);
+    }
+    if let Some(g) = args.generate.as_ref() {
+        let (code, line) = rupix_lib::headless::generate(g);
+        println!("{line}");
+        std::process::exit(code);
+    }
+    if !args.subscription_summary.is_empty() {
+        let (code, line) = rupix_lib::headless::subscription_summary(&args.subscription_summary);
+        println!("{line}");
+        std::process::exit(code);
+    }
 
     // 探针：离屏解码走与打开图片相同的解码链路，打印结果后退出，不建窗口。
     if let Some(p) = args.probe.as_ref() {

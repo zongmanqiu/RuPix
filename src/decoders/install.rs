@@ -44,6 +44,7 @@ use super::catalog;
 use super::dllmeta::{inspect, Inspect};
 use super::remote::{version_cmp, RemoteEntry};
 use super::SourceId;
+use crate::core::download::{DownloadItem, DownloadKind};
 use crate::platform::seh::invoke;
 
 /// 单枚 DLL 的上限。现有最大一枚 7.9 MB；32 MiB 是"这明显不是解码器"的闸。
@@ -125,29 +126,97 @@ pub fn start(e: &RemoteEntry, src: SourceId) -> Result<(), String> {
     if !e.abi_ok() {
         return Err(format!("它要求 abi {}，本宿主收不了", e.abi));
     }
-    if !e.downloadable_for(src) {
+    let Some(url) = e.download_url(src) else {
         return Err("这一枚在当前来源还没有发布地址".to_string());
+    };
+    start_url(
+        &e.id,
+        &e.name,
+        &e.version,
+        &e.file_name(),
+        url,
+        e.size,
+        None,
+    )
+}
+
+fn safe_name(s: &str, what: &str) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 96
+        || s.contains("..")
+        || !s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("{what} 不合法：{s}"));
     }
+    Ok(())
+}
+
+/// 从统一订阅目录的一枚解码器条目发起安装：`<id>_<version>.dll`，
+/// 校验 http/https 后复用同一套 staging / ABI 自述 / 失败回滚链路。
+pub fn start_from_download(item: &DownloadItem, endpoint: &str) -> Result<(), String> {
+    if item.kind != DownloadKind::Decoder {
+        return Err("条目不是解码器".into());
+    }
+    safe_name(&item.id, "解码器 id")?;
+    safe_name(&item.version, "解码器版本")?;
+    crate::core::subscription::safe_url(endpoint)?;
+    let file = format!("{}_{}.dll", item.id, item.version);
+    let local = crate::core::paths::docs_dir().and_then(|docs| {
+        [format!("{}_{}.zip", item.id, item.version), file.clone()]
+            .into_iter()
+            .map(|name| docs.join(name))
+            .find(|p| p.is_file())
+    });
+    start_url(
+        &item.id,
+        &item.name,
+        &item.version,
+        &file,
+        endpoint,
+        0,
+        local,
+    )
+}
+
+fn start_url(
+    id: &str,
+    name: &str,
+    version: &str,
+    file: &str,
+    url: &str,
+    total: u64,
+    local: Option<PathBuf>,
+) -> Result<(), String> {
     {
         let mut g = SLOT.lock().unwrap_or_else(|x| x.into_inner());
         if let Some(r) = &g.running {
             return Err(format!("正在下载「{}」，等它完成", r.name));
         }
         g.running = Some(Running {
-            id: e.id.clone(),
-            name: e.name.clone(),
+            id: id.to_string(),
+            name: name.to_string(),
             got: 0,
-            total: e.size,
+            total,
         });
     }
-    let job = e.clone();
+    let job = InstallJob {
+        id: id.to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+        file: file.to_string(),
+        url: url.to_string(),
+        local,
+    };
     let spawned = std::thread::Builder::new()
         .name("decoder-install".into())
         .spawn(move || {
             // 线程体 panic 不能把 `running` 永久留在 true（UI 会一直显示"下载中"，
             // 后续安装全被 Busy 拒绝，只能重启）。catch_unwind 兜住 install 整段。
             let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&job, src)))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install_url(&job)))
                     .unwrap_or_else(|_| Err("安装线程异常退出（已隔离，目录未改动）".to_string()));
             let mut g = SLOT.lock().unwrap_or_else(|x| x.into_inner());
             g.running = None;
@@ -282,20 +351,36 @@ fn restore_old(target: &Path, package_dir: &Path, old_dll: &Path, old_dir: &Path
     }
 }
 
-/// 下载并安装一枚解码器。URL 可以是新的 ZIP 包，也可以是旧的裸 DLL（兼容期）。
-fn install(e: &RemoteEntry, src: SourceId) -> Result<PathBuf, String> {
+struct InstallJob {
+    id: String,
+    name: String,
+    version: String,
+    file: String,
+    url: String,
+    local: Option<PathBuf>,
+}
+
+/// 下载并安装一枚解码器。URL 可以是新的 ZIP 包，也可以是旧的裸 DLL（兼容期）；
+/// 远程取不到时若有同版本本地包，按离线可用口径回退它（与插件安装同款）。
+fn install_url(job: &InstallJob) -> Result<PathBuf, String> {
     let dir = catalog::ensure_dir().map_err(|err| format!("建解码器目录失败：{err}"))?;
-    let file = e.file_name();
-
-    let url = e
-        .download_url(src)
-        .ok_or_else(|| "这一枚在当前来源没有下载地址".to_string())?;
-    let bytes = crate::platform::http::get_with_progress(url, MAX_DLL_BYTES, |got| {
-        report(&e.id, got);
-    })?;
-
-    let package = if is_zip_url(url) {
-        unpack_zip(&bytes, &e.id, &e.version, &file)?
+    let (bytes, local_zip) =
+        match crate::platform::http::get_with_progress(&job.url, MAX_DLL_BYTES, |got| {
+            report(&job.id, got);
+        }) {
+            Ok(bytes) => (bytes, false),
+            Err(err) => match &job.local {
+                Some(path) => (
+                    std::fs::read(path).map_err(|e| format!("读本地解码器包失败：{e}"))?,
+                    path.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip")),
+                ),
+                None => return Err(err),
+            },
+        };
+    let zip = local_zip || is_zip_url(&job.url);
+    let package = if zip {
+        unpack_zip(&bytes, &job.id, &job.version, &job.file)?
     } else {
         // Backward compatibility with the old bare-DLL release assets.
         PackageFiles {
@@ -312,7 +397,14 @@ fn install(e: &RemoteEntry, src: SourceId) -> Result<PathBuf, String> {
     // 代价是清单与远端资产万一脱节（size 对不上）不再当场报错——但那正是原来最招人烦的一类
     // 假警报（每次重编 DLL 字节都变，忘了重算清单就报"大小不符"），已不值得为它买单。
 
-    place_package(&dir, &file, &e.id, &e.version, &package.dll, &package.docs)
+    place_package(
+        &dir,
+        &job.file,
+        &job.id,
+        &job.version,
+        &package.dll,
+        &package.docs,
+    )
 }
 
 /// 把**已经下载好的一枚包**落进解码器目录：**先验自述，后换目录**。

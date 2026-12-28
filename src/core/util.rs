@@ -37,9 +37,74 @@ pub fn fmt_bytes(n: u64) -> String {
     format!("{v:.1} {unit}")
 }
 
+/// 扩展包大小统一按 MB 两位小数显示（下载前订阅 JSON 与已安装信息窗共用同一口径）。
+pub fn fmt_mb(n: u64) -> String {
+    format!("{:.2} MB", n as f64 / 1_048_576.0)
+}
+
+/// 比较两串版本号（点分段、逐段比数字）。
+///
+/// # 为什么要自己比，而不是比字符串
+///
+/// 版本号是要**排序**的东西：`"0.10.0" < "0.9.0"` 在字符串序里成立，在版本序里正好相反。
+/// 文件名里的版本（`parse_dll_version`）与清单里的版本（作者手写的 `version`）来源不同、
+/// 写法也可能不同（`1.0` / `1.0.0`），只有逐段数值比较才判得对。
+///
+/// # 规则
+///
+/// - 按 `.` 切段，逐段取**数字前缀**比大小，缺的段当 `0`（`1.0` == `1.0.0`）；
+/// - 数字后面的尾巴按「有无」比：**没有尾巴的更大**（`1.0.0` > `1.0.0-beta`），
+///   两段都有尾巴则按字符串比；
+/// - 数字解析不了（超 `u64`、空段、非数字开头）当 0——版本号是给人看的短串，
+///   不为它引入错误类型；比不出来的后果最多是"没认出该升级"，不会写坏文件。
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn parts(v: &str) -> Vec<(u64, String)> {
+        v.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|seg| {
+                let n = seg.chars().take_while(char::is_ascii_digit).count();
+                let num = seg[..n].parse().unwrap_or(0);
+                (num, seg[n..].to_string())
+            })
+            .collect()
+    }
+
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (na, sa) = pa.get(i).cloned().unwrap_or((0, String::new()));
+        let (nb, sb) = pb.get(i).cloned().unwrap_or((0, String::new()));
+        match na.cmp(&nb) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+        let tail = match (sa.is_empty(), sb.is_empty()) {
+            (true, true) => Ordering::Equal,
+            // 发布版 > 它的预发布（`1.0.0` > `1.0.0-beta`）。
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => sa.cmp(&sb),
+        };
+        if tail != Ordering::Equal {
+            return tail;
+        }
+    }
+    Ordering::Equal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fmt_mb_uses_two_decimals_for_all_package_sizes() {
+        assert_eq!(fmt_mb(2323968), "2.22 MB");
+        assert_eq!(fmt_mb(207916), "0.20 MB");
+        assert_eq!(fmt_mb(4096), "0.00 MB");
+        assert_eq!(fmt_mb(0), "0.00 MB");
+    }
 
     /// 单位边界的取整必须正确：状态栏与属性卡直接把它显示给用户，
     /// 而两处共用这一个实现（分层的硬约束，见模块头）。
@@ -65,5 +130,23 @@ mod tests {
     fn fmt_bytes_has_a_gb_step() {
         let s = fmt_bytes(3 * 1024 * 1024 * 1024);
         assert!(s.ends_with("GB"), "实际: {s}");
+    }
+
+    /// 版本比较：**逐段比数字**，不是比字符串。解码器与插件两侧升级判定共用此唯一实现。
+    #[test]
+    fn version_cmp_compares_numbers_not_text() {
+        use std::cmp::Ordering;
+
+        assert_eq!(version_cmp("0.1.0", "0.1.0"), Ordering::Equal);
+        assert_eq!(version_cmp("0.9.0", "0.10.0"), Ordering::Less);
+        assert_eq!(version_cmp("0.10.0", "0.9.0"), Ordering::Greater);
+        assert_eq!(version_cmp("1.0.0", "1.0.1"), Ordering::Less);
+        assert_eq!(version_cmp("2.0.0", "0.9.9"), Ordering::Greater);
+        assert_eq!(version_cmp("1.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(version_cmp("1", "1.0.0"), Ordering::Equal);
+        assert_eq!(version_cmp("1.0.0", "1.0.0-beta"), Ordering::Greater);
+        assert_eq!(version_cmp("1.0.0-beta", "1.0.0"), Ordering::Less);
+        assert_eq!(version_cmp("v0.2.0", "0.1.0"), Ordering::Greater);
+        assert_eq!(version_cmp("x.y", "0"), Ordering::Less);
     }
 }

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "id": "legacy.contract",
+  "name": "Legacy contract fixture",
+  "version": "0.1.0",
+  "protocol": 1,
+  "min_host": "0.1.0",
+  "kind": "command",
+  "entry": "run.exe",
+  "args": ["--legacy"],
+  "capabilities": ["image.read"],
+  "platforms": ["windows-x64"]
+}

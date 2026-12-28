@@ -10,7 +10,9 @@
 ## 一、它是什么、不是什么
 
 RuPix 本体不实现 MCP 协议，不常驻、不监听端口、不弹 GUI 窗口、不进单实例闸门。
-它只提供五个**不开窗也能调用**的命令行动词；MCP 会话由独立适配器持有：
+它提供五个**不开窗也能调用**的只读动词，外加三个动作动词：
+`--list-actions`（只读发现动作与工具 schema）、`--run-plugin`（同步执行已安装命令型
+插件的无副作用路径）和 `--generate`（显式调用生成器并保存候选 PNG）。MCP 会话仍由独立适配器持有：
 
 ```
 AI 客户端 ──stdio JSON-RPC──> 独立适配器（仓外组件，本包不提供）
@@ -32,6 +34,29 @@ AI 客户端 ──stdio JSON-RPC──> 独立适配器（仓外组件，本包
 | `--thumbnail` | 文件 | 240×180 框内缩略图的 PNG（base64 内联） |
 | `--render` | 文件，可选 `宽 高` | 按框渲染的 PNG（base64 内联）、原图尺寸与帧数；缺宽高按原尺寸 |
 | `--list-formats` | 无 | 内置扩展名、各解码器自述（含 health / enabled）、唯一扩展名并集与计数；**不读文件** |
+| `--list-actions` | 无 | 已安装插件的 legacy / 显式动作目录，含 `inputSchema` 与 `toolDefinition`；**只读发现** |
+| `--run-plugin` | `<action 或 run_key>`、可选图片、可重复 `--action-arg key=value` | 统一动作入口的同步执行结果；不弹窗、不写设置/剪贴板、不打开外部文件 |
+| `--generate` | `<exe 或已安装动作 id>`、`--output <路径>`，可选 `--width` / `--height` / `--scheme` / `--overwrite` / `--analyze` | 真实 generator 进程回传候选 PNG，经宿主验证后按显式意图原子保存；回资源信息、保存结果与可选分析结果 |
+
+**动作发现与执行**：
+
+- `--list-actions` 的 `actions[]` 每项都有 `id` / `version` / `plugin` / `runKey` /
+  `title` / `mode` / `legacy` / `supported` / `params` / `inputs` / `outputs` /
+  `toolDefinition`。`toolDefinition.inputSchema` 与 GUI/CLI 校验用的是同一份动作
+  descriptor，仓外适配器应直接取它当工具入参 schema，不要另抄。
+- `legacy:true` 表示插件没有写 `actions`，宿主用现行 `run_key` 生成兼容动作；
+  `supported:false` 表示可发现但不可执行（如 `session`），不要注册成可调用工具。
+- `--run-plugin analyze.levels --action-arg level=3 <图片>` 用完整 action id 调用；
+  老写法 `--run-plugin analyze:levels <图片>` 仍按 run_key 执行，参数为空即旧行为。
+  `--action-arg` 可重复，值按 schema 转成 bool/int/字符串；未知键、越界、缺必填
+  项在起进程前回 `code=2`，不会启动插件。
+- 成功响应带 `status:"ok"`、`action`、`plugin`、`params`、`text`、`outputs`；失败带
+  `status` 与 `error.code`（`invalid_request` / `unsupported` / `not_found` /
+  `rejected` / `timeout` / `protocol_error` / `transport_error` / `payload_rejected` /
+  `host_error` 等）。退出码 `0` 成功、`2` 请求/发现错误、`3` 运行失败、`4` 像素上限。
+- 当前动作动词执行命令型插件；`--generate` 是用户/客户端显式指定的写盘入口：
+  默认只新建，`--overwrite` 才覆盖，成功响应带 `resource` 与 `saved` 字段。候选输出
+  在验证并通过保存后才算已提交。
 
 **`--list` 认压缩包（m305）**：把 `.zip` / `.cbz` / `.7z` / `.cb7` / `.rar` / `.cbr` / `.tar`
 等容器路径直接传给 `--list`，宿主展开它的**根层**到 `<exe>/temp/rupix-zip-*/L*/`，
@@ -65,7 +90,8 @@ AI 客户端 ──stdio JSON-RPC──> 独立适配器（仓外组件，本包
 
 ## 三、接进 AI 客户端
 
-1. 先取得或实现一个适配器：把 §二 五个动词映射成 MCP 工具。**这一步不在本包内完成**。
+1. 先取得或实现一个适配器：把 §二 的只读动词映射成 MCP 工具；动作工具（若启用）
+   必须由 `--list-actions` 的 `toolDefinition` 派生。**这一步不在本包内完成**。
 2. 在客户端的 MCP 配置里加一条 stdio server，指向**你放置的适配器**：
 
 ```json
@@ -101,7 +127,8 @@ AI 客户端 ──stdio JSON-RPC──> 独立适配器（仓外组件，本包
 | `rupix_render` | `--render` | `path`，可选 `width` + `height` | image + text |
 | `rupix_list_formats` | `--list-formats` | 无 | text |
 
-工具名、入参 schema、annotations、错误语义都由适配器决定；稳定不变的是 §二 那五个动词。
+动作工具名、入参 schema、annotations、错误语义可沿用 `toolDefinition`，也可以由适配器
+自行包装；稳定不变的是 §二 那些宿主动词与它们的一行 JSON 契约。
 适配器应把工具内失败做成 `isError: true` + 可读文本，协议级失败才用 JSON-RPC `error`。
 
 ## 四、换一个 AI 来验收：把下面这段原样发给它
@@ -135,6 +162,8 @@ rupix.exe --metadata "<某张图片>"       > out-meta.json
 rupix.exe --thumbnail "<某张图片>"      > out-thumb.json
 rupix.exe --render "<某张图片>" 320 240 > out-render.json
 rupix.exe --list-formats                  > out-formats.json
+rupix.exe --list-actions                  > out-actions.json
+rupix.exe --run-plugin analyze.levels --action-arg level=3 "<某张图片>" > out-action.json
 ```
 
 五个检查点：
@@ -215,7 +244,9 @@ rupix.exe --ui-drive "{\"actions\":[{\"kind\":\"wheel\",\"dx\":0,\"dy\":120},{\"
 
 ## 七、安全边界
 
-- 五个动词只读；命令面不开端口、不注册服务、不碰注册表，写盘范围见 §二。
+- 五个只读动词与 `--list-actions` 不写盘；`--run-plugin` 只执行已安装命令型插件的
+  无副作用路径（不写剪贴板/设置、不打开外部文件）；`--generate` 只写 `--output` 指定的
+  目标，默认不覆盖。命令面不开端口、不注册服务、不碰注册表。
 - 路径必须是本机真实存在的文件或目录；上限（清单条数、像素总量）由宿主拒绝，回 `code=4`。
 - 单客户端 stdio 形态，不是全局后台服务：多个 AI 客户端各起各的适配器，彼此不共享状态。
   把整包拷到只读介质也能用（诊断物与缓存写不进去时静默降级）；但 `--list` 读包

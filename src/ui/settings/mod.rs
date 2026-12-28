@@ -24,13 +24,15 @@ use crate::core::config::{
     DblClick, InitWindow, SourceId, UiTheme, Wheel,
 };
 use crate::core::hotkey::{Action, Hotkey};
-use crate::core::util::fmt_bytes;
+use crate::core::util::fmt_mb;
 use crate::decoders::catalog;
 use crate::decoders::{install, parse_dll_version, Catalog, DecoderEntry, Health, RemoteEntry};
 
 mod about;
 mod decoders;
 mod decoders_tab;
+mod download_page;
+mod extensions_page;
 mod extensions_tab;
 mod exts;
 mod options;
@@ -50,6 +52,13 @@ pub(crate) use about::*;
 //   裸写 `decoders::` 会先撞上本模块的同名子模块。凡要指**宿主层**一律写全 `crate::decoders::`。
 pub(crate) use decoders::*;
 pub(crate) use decoders_tab::*;
+pub use download_page::{
+    add_custom_subscription, dispatch_download, download_info_key, download_page, download_signals,
+    filter_download_items, host_confirm, import_local_json, installed_decoder_id,
+    load_local_subscriptions, remove_subscription, row_download_command, start_refresh_custom,
+    DownloadCommand, DownloadSignals,
+};
+pub use extensions_page::extensions_page;
 pub(crate) use extensions_tab::*;
 pub use exts::ExtRow;
 pub(crate) use exts::*;
@@ -70,22 +79,97 @@ pub(crate) use shortcuts::*;
 //   子模块仍靠 `use super::*` 取到这些名字，行版式代码一行都不用动。
 use super::tokens::{to_color, *};
 
+/// 导航标签的唯一真源，供集成测试读同一份常量。
+pub fn nav_labels_for_test() -> [&'static str; 5] {
+    rows::NAV_LABELS
+}
+
+/// 无头布局契约测试共用的一套信号：取值与真实配置无关，只用来把整页 widget 树建出来。
+pub fn test_handles() -> Handles {
+    let (ext_rows_all, ext_filter, ext_view) = decode_signals();
+    Handles {
+        stay: sig(false),
+        minimal_mode: sig(false),
+        checker: sig(false),
+        filmstrip: sig(false),
+        long_fit: sig(false),
+        plugin_result_open: sig(false),
+        long_image_preview: sig(false),
+        dcb: signal(0),
+        slide_secs: signal("3".into()),
+        anim_speed: signal(2),
+        wheel: signal(0),
+        ctrl_wheel: signal(0),
+        alt_wheel: signal(3),
+        shift_wheel: signal(3),
+        init_win: signal(0),
+        borderless: sig(false),
+        win_size: signal(String::new()),
+        prefetch: sig(false),
+        anim_autoplay: sig(true),
+        to_tray: sig(false),
+        space_preview: sig(false),
+        space_hold_close: sig(false),
+        drag_image: sig(false),
+        show_toolbar_buttons: sig(true),
+        allow_multiple: sig(false),
+        opacity: signal(0.75),
+        opacity_label: signal(String::new()),
+        tab: signal(0),
+        decoder_count: signal(String::new()),
+        decoder_state: signal(String::new()),
+        decoders: signal(Vec::<DecoderEntry>::new()),
+        decoder_view: signal(Vec::<DecoderEntry>::new()),
+        decoder_filter: signal(String::new()),
+        decoders_seen: sig(false),
+        remote: signal(Vec::new()),
+        remote_state: signal(String::new()),
+        install_progress: signal(None),
+        remote_filter: signal(String::new()),
+        remote_view: signal(Vec::new()),
+        remote_status: signal(String::new()),
+        ext_rows_all,
+        ext_view,
+        ext_count: signal(0),
+        ext_filter,
+        card_installed: sig(true),
+        card_download: sig(true),
+        card_preferred: sig(true),
+        card_keys: sig(true),
+        card_mouse: sig(true),
+        card_plugins: sig(true),
+        card_appearance: sig(true),
+        card_window: sig(true),
+        card_browse: sig(true),
+        card_system: sig(true),
+        card_ext_installed: sig(true),
+        card_ext_available: sig(true),
+        ui_theme: signal(0),
+        download_source: signal(0),
+        update: UpdateState::new(),
+        plugin: PluginUi::new(&Config::default()),
+    }
+}
+
 /// 设置窗的页序。
 const TAB_OPTIONS: usize = 0;
 const TAB_SHORTCUTS: usize = 1;
-/// 「解码器」页 = 原「解码器」+「解码」两页合并（2026-10-25）：三张可折叠卡片
-/// （已安装 / 可下载 / 首选解码器）在一页里。
-const TAB_DECODERS: usize = 2;
-const TAB_EXTENSIONS: usize = 3;
+const TAB_EXTENSIONS: usize = 2;
+const TAB_DOWNLOADS: usize = 3;
 const TAB_ABOUT: usize = 4;
 
 const _: () = assert!(
     TAB_OPTIONS == 0
         && TAB_SHORTCUTS == 1
-        && TAB_DECODERS == 2
-        && TAB_EXTENSIONS == 3
+        && TAB_EXTENSIONS == 2
+        && TAB_DOWNLOADS == 3
         && TAB_ABOUT == 4
+        && rows::NAV_LABELS.len() == TAB_ABOUT + 1
 );
+
+// 旧测试里的过渡别名；生产代码一律用 TAB_EXTENSIONS。
+const TAB_DECODERS: usize = TAB_EXTENSIONS;
+const _: () = assert!(TAB_DECODERS == TAB_EXTENSIONS);
 
 /// 打开中的设置窗信号句柄。
 pub type Hub = Rc<RefCell<Option<Handles>>>;
@@ -108,10 +192,10 @@ pub enum Card {
     KeysMouse,
     KeysPlugins,
     DecodersInstalled,
-    DecodersDownload,
     DecodersPreferred,
     PluginsInstalled,
-    PluginsAvailable,
+    DownloadSubscriptions,
+    DownloadCatalog,
 }
 
 impl Card {
@@ -125,10 +209,10 @@ impl Card {
         Card::KeysMouse,
         Card::KeysPlugins,
         Card::DecodersInstalled,
-        Card::DecodersDownload,
         Card::DecodersPreferred,
         Card::PluginsInstalled,
-        Card::PluginsAvailable,
+        Card::DownloadSubscriptions,
+        Card::DownloadCatalog,
     ];
 
     /// 稳定标识（写进 `ui_cards`，分号分隔）。**改名等于让老用户的折叠状态失效**
@@ -143,10 +227,10 @@ impl Card {
             Card::KeysMouse => "keys.mouse",
             Card::KeysPlugins => "keys.plugins",
             Card::DecodersInstalled => "decoders.installed",
-            Card::DecodersDownload => "decoders.download",
             Card::DecodersPreferred => "decoders.preferred",
             Card::PluginsInstalled => "plugins.installed",
-            Card::PluginsAvailable => "plugins.available",
+            Card::DownloadSubscriptions => "download.subscriptions",
+            Card::DownloadCatalog => "download.catalog",
         }
     }
 }
@@ -332,10 +416,10 @@ impl Handles {
             Card::KeysMouse => self.card_mouse,
             Card::KeysPlugins => self.card_plugins,
             Card::DecodersInstalled => self.card_installed,
-            Card::DecodersDownload => self.card_download,
             Card::DecodersPreferred => self.card_preferred,
             Card::PluginsInstalled => self.card_ext_installed,
-            Card::PluginsAvailable => self.card_ext_available,
+            Card::DownloadSubscriptions => self.card_download,
+            Card::DownloadCatalog => self.card_ext_available,
         }
     }
 
@@ -611,14 +695,13 @@ impl Handles {
         }
     }
 
-    /// 解码器页的刷新门（与旧 `refresh_decoders` 同口径：只在「刚切到本页」时扫一次）。
+    /// 扩展页的解码器刷新门（与旧 `refresh_decoders` 同口径：只在「刚切到本页」时扫一次）。
     ///
-    /// ★ 一次扫**三张卡的数据**：解码器列表与后缀行同源（同一次 `catalog::scan()` 的
-    /// 读数分两路派生；`list_decoders` 会逐个 LoadLibrary，扫两遍就是白付两遍代价），
-    /// 「可下载」读随包清单（零网络）。分开扫会在三张卡上留下不同时刻的快照；
-    /// 关窗再开（标签页停在解码器）也靠这里把本地清单重新读一遍。
+    /// ★ 一次扫**两张卡的数据**：已安装解码器与首选解码器同源（同一次 `catalog::scan()`
+    /// 的读数分两路派生；`list_decoders` 会逐个 LoadLibrary，扫两遍就是白付两遍代价）。
+    /// 分开扫会在两张卡上留下不同时刻的快照；关窗再开（标签页停在扩展页）也靠这里重扫。
     pub fn refresh_decoders(&self, c: &Config) {
-        if self.tab.get() != TAB_DECODERS {
+        if self.tab.get() != TAB_EXTENSIONS {
             if self.decoders_seen.get() {
                 self.decoders_seen.set(false);
             }
@@ -632,7 +715,7 @@ impl Handles {
         self.remote_load_local();
     }
 
-    /// 切到解码器页的入口（导航回调）：标哨兵 + 立刻扫一轮。
+    /// 切到扩展页的入口（导航回调）：标哨兵 + 立刻扫一轮。
     pub fn enter_decoders(&self, c: &Config) {
         self.decoders_seen.set(true);
         self.refresh_decoder_cards(c);
@@ -930,7 +1013,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             ext_filter,
             // 各张卡的初始展开态：按 ini 里那组"收起的卡"（空 = 全部展开）。
             card_installed: sig(expanded(Card::DecodersInstalled)),
-            card_download: sig(expanded(Card::DecodersDownload)),
+            card_download: sig(expanded(Card::DownloadSubscriptions)),
             card_preferred: sig(expanded(Card::DecodersPreferred)),
             card_keys: sig(expanded(Card::KeysKeyboard)),
             card_mouse: sig(expanded(Card::KeysMouse)),
@@ -940,7 +1023,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             card_browse: sig(expanded(Card::OptionsBrowse)),
             card_system: sig(expanded(Card::OptionsSystem)),
             card_ext_installed: sig(expanded(Card::PluginsInstalled)),
-            card_ext_available: sig(expanded(Card::PluginsAvailable)),
+            card_ext_available: sig(expanded(Card::DownloadCatalog)),
             ui_theme: signal(c.ui_theme.ui_index()),
             download_source: signal(c.download_source.ui_index()),
             update: UpdateState::new(),
@@ -968,6 +1051,8 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
     // m363：全局搜索浮层的信号单例（必须在窗口外建，content 闭包跑在 SignalScope 里）。
     let search = search_ui::search_ui();
     search.close();
+    // 下载页信号同样在窗口外建好，避免落在 content 闭包的 SignalScope 里被回收。
+    let _ = download_signals();
     // m363：静态表齐全性自检（缺登记只记日志）+ 动态行登记——
     // 快捷键动作名（纯静态可枚举，开窗时一次登记）。
     // 解码器 / 插件条目随各页构建时按当前视图登记（见 decoders_tab / extensions_tab）。
@@ -987,6 +1072,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
     let sc_search = search;
     // 设置窗只展示下载进度、消费清单刷新；安装结果由主 runtime 唯一消费。
     let hub_tick: Hub = hub.clone();
+    let cfg_tick = config.clone();
     Window::new("设置", 640, 480)
         .resizable(false)
         .centered(true)
@@ -1008,10 +1094,18 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
                 h.install_progress.set(p);
                 ctx.mark_dirty();
             }
+            let mut dirty = false;
             if h.remote_poll() {
-                ctx.mark_dirty();
+                dirty = true;
             }
             if h.plugin.poll() {
+                dirty = true;
+            }
+            if download_signals().poll(&cfg_tick) {
+                dirty = true;
+            }
+            if dirty {
+                download_signals().enter(&cfg_tick.borrow());
                 ctx.mark_dirty();
             }
         })
@@ -1120,8 +1214,8 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             let pages = [
                 options_page(&h, config.clone()),
                 shortcuts_page(&h, config.clone(), capturing, texts),
-                decoders_page(&h, config.clone()),
                 extensions_page(&config, &h),
+                download_page(&config, &h),
                 about_page(&h),
             ];
             let mut stack = Element::stack().fill().weight(1.0);
@@ -1132,13 +1226,20 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             let cfg_switch = config.clone();
             let on_switch: OnSwitch = {
                 Rc::new(move |ctx, idx| {
-                    if idx == TAB_DECODERS {
+                    if idx == TAB_EXTENSIONS {
+                        // 进「扩展」页：已安装解码器与首选解码器共扫一次，
+                        // 已安装插件只读本地目录，自检只读账本，全都零网络。
                         h.enter_decoders(&cfg_switch.borrow());
-                        ctx.mark_dirty();
-                    } else if idx == TAB_EXTENSIONS {
                         // 插件可能在设置窗关着时被自动隔离 / 外部增删：进页先重读，
                         // 否则「解除隔离」按钮永远不出现（M50）。
                         h.plugin.reload(&cfg_switch);
+                        // F-04：只读运行记录同样在进页时取一次公开账本快照；
+                        // `reload_audit` 不写盘、不联网，也不会改任何授权状态。
+                        h.plugin.reload_audit();
+                        ctx.mark_dirty();
+                    } else if idx == TAB_DOWNLOADS {
+                        // 进「下载」页只读本地订阅缓存，不自动联网；刷新与下载全靠显式点击。
+                        download_signals().enter(&cfg_switch.borrow());
                         ctx.mark_dirty();
                     }
                 })
@@ -1269,75 +1370,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 布局用例共用的一套信号：取值与真实配置无关，只用来把整页的 widget 树建出来。
-    ///
-    /// `pub(crate)`：`extensions_tab` 的页面构建用例也要一套（插件页的卡片展开态
-    /// 自 m243 起挂在 `Handles` 上，不再能只靠 `PluginUi` 把页建出来）。
-    pub(crate) fn test_handles() -> Handles {
-        let (ext_rows_all, ext_filter, ext_view) = decode_signals();
-        Handles {
-            stay: sig(false),
-            minimal_mode: sig(false),
-            checker: sig(false),
-            filmstrip: sig(false),
-            long_fit: sig(false),
-            plugin_result_open: sig(false),
-            long_image_preview: sig(false),
-            dcb: signal(0),
-            slide_secs: signal("3".into()),
-            anim_speed: signal(2),
-            wheel: signal(0),
-            ctrl_wheel: signal(0),
-            alt_wheel: signal(3),
-            shift_wheel: signal(3),
-            init_win: signal(0),
-            borderless: sig(false),
-            win_size: signal(String::new()),
-            prefetch: signal(false),
-            anim_autoplay: sig(true),
-            to_tray: sig(false),
-            space_preview: sig(false),
-            space_hold_close: sig(false),
-            drag_image: sig(false),
-            show_toolbar_buttons: sig(true),
-            allow_multiple: sig(false),
-            opacity: signal(0.75),
-            opacity_label: signal(String::new()),
-            tab: signal(0),
-            decoder_count: signal(String::new()),
-            decoder_state: signal(String::new()),
-            decoders: signal(Vec::<DecoderEntry>::new()),
-            decoder_view: signal(Vec::<DecoderEntry>::new()),
-            decoder_filter: signal(String::new()),
-            decoders_seen: sig(false),
-            remote: signal(Vec::new()),
-            remote_state: signal(String::new()),
-            install_progress: signal(None),
-            remote_filter: signal(String::new()),
-            remote_view: signal(Vec::new()),
-            remote_status: signal(String::new()),
-            ext_rows_all,
-            ext_view,
-            ext_count: signal(0),
-            ext_filter,
-            card_installed: sig(true),
-            card_download: sig(true),
-            card_preferred: sig(true),
-            card_keys: sig(true),
-            card_mouse: sig(true),
-            card_plugins: sig(true),
-            card_appearance: sig(true),
-            card_window: sig(true),
-            card_browse: sig(true),
-            card_system: sig(true),
-            card_ext_installed: sig(true),
-            card_ext_available: sig(true),
-            ui_theme: signal(0),
-            download_source: signal(0),
-            update: UpdateState::new(),
-            plugin: PluginUi::new(&Config::default()),
-        }
-    }
+    pub(crate) use super::test_handles;
 
     /// 设置页卡片的展开态落盘（m243）：界面 → 配置按 [`Card::id`] 收集，配置 → 界面按
     /// 同一张表回填。两向合起来才是用户要的"关窗再开还是刚才那样"。
@@ -1348,28 +1381,31 @@ pub(crate) mod tests {
         // 出厂状态：全展开 ⇒ 盘上那串是空的（一个 id 都不写）。
         h.sync(&mut c);
         assert!(c.ui_cards_collapsed.is_empty(), "默认不该有收起的卡");
-        // 收起两张，**故意选不同页**：枚举与字段要是按位置瞎对，这四行会串页。
+        // 收起三张，**故意选不同页**：枚举与字段要是按位置瞎对，这几行会串页。
         h.card(Card::OptionsWindow).set(false);
-        h.card(Card::PluginsAvailable).set(false);
+        h.card(Card::DownloadSubscriptions).set(false);
+        h.card(Card::DownloadCatalog).set(false);
         h.sync(&mut c);
         assert_eq!(
             c.ui_cards_collapsed,
             vec![
                 "options.window".to_string(),
-                "plugins.available".to_string()
+                "download.subscriptions".to_string(),
+                "download.catalog".to_string()
             ],
             "收起集必须按 Card::ALL 的顺序落进 ui_cards"
         );
         // 再跑一帧不许重复标脏——`sync` 是每帧轮询，标脏就是每帧重绘 + 每帧落盘。
         assert!(!h.sync(&mut c), "状态没变时 sync 不许标脏");
-        // 配置 → 界面：换一套信号模拟"关窗再开"，`push` 得把那两张重新收起来。
+        // 配置 → 界面：换一套信号模拟"关窗再开"，`push` 得把那三张重新收起来。
         let h2 = test_handles();
         h2.push(&c);
         assert!(
             !h2.card(Card::OptionsWindow).get(),
             "重开设置页时 options.window 应仍是收起"
         );
-        assert!(!h2.card(Card::PluginsAvailable).get());
+        assert!(!h2.card(Card::DownloadSubscriptions).get());
+        assert!(!h2.card(Card::DownloadCatalog).get());
         assert!(h2.card(Card::KeysMouse).get(), "没被收起的卡必须展开");
         // ini 里那串清掉（用户手删 / 全部展开）⇒ 下一次 push 全部恢复展开。
         c.ui_cards_collapsed.clear();
@@ -1476,8 +1512,8 @@ pub(crate) mod tests {
         let pages: Vec<Element> = vec![
             options_page(&h, config.clone()),
             shortcuts_page(&h, config.clone(), capturing, texts),
-            decoders_page(&h, config.clone()),
             extensions_page(&config, &h),
+            download_page(&config, &h),
             about_page(&h),
         ];
         let mut stack = Element::stack().fill().weight(1.0);
@@ -1496,8 +1532,14 @@ pub(crate) mod tests {
         tree.layout_root(size, &mut NullTextEngine);
 
         let stack_id = tree.get(root).expect("row 根").children[1];
-        let names = ["options", "shortcuts", "decoders", "about"];
-        for (i, name) in names.iter().enumerate() {
+        let named = [
+            (0usize, "options"),
+            (1, "shortcuts"),
+            (2, "extensions"),
+            (3, "download"),
+            (4, "about"),
+        ];
+        for (i, name) in named {
             let page_id = tree.get(stack_id).expect("stack").children[i];
             let page_abs = tree.abs_bounds(page_id);
             // 首内容元素：scroll 页面 children[0] 是内层 col（其首子才是内容）；
@@ -1574,7 +1616,8 @@ pub(crate) mod tests {
         // 2026-12-12：撤掉贴左方案，缩略图条三选一改回勾选——仍是同一行，行数不变。
         // m392：看图卡 +1（新增「插件结果自动打开」勾选，与 scan open.url 同口径的开关），整页 22→23 行。
         // m393（C9）：看图卡再 +1（新增「大图预览先出」开关），整页 23→24 行。
-        let want = [8, 6, 8, 2];
+        // 2026-12-22：「下载源」从选项 ▸ 系统移到「关于 ▸ 版本更新」下拉，系统卡 2→1，整页 24→23。
+        let want = [8, 6, 8, 1];
         let mut rows = 0;
         for (i, (card, n)) in cards.iter().zip(want).enumerate() {
             let node = tree.get(*card).expect("卡");
@@ -1588,7 +1631,7 @@ pub(crate) mod tests {
             assert_eq!(got, n, "卡 {i} 行数不对（分组串位了？）");
             rows += got;
         }
-        assert_eq!(rows, 24, "24 项一项都不能在分组里丢");
+        assert_eq!(rows, 23, "23 项一项都不能在分组里丢");
 
         // m328：卡序变成 看图 / 界面 / 窗口 / 系统，窗口卡是第 3 张。
         let expanded_card_h = tree.get(cards[2]).expect("窗口卡").bounds.h;

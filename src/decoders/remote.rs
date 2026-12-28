@@ -151,57 +151,9 @@ pub enum InstallState {
     Ahead,
 }
 
-/// 比较两串版本号（点分段、逐段比数字）。
-///
-/// # 为什么要自己比，而不是比字符串
-///
-/// 版本号是要**排序**的东西：`"0.10.0" < "0.9.0"` 在字符串序里成立，在版本序里正好相反。
-/// 文件名里的版本（`parse_dll_version`）与清单里的版本（作者手写的 `version`）来源不同、
-/// 写法也可能不同（`1.0` / `1.0.0`），只有逐段数值比较才判得对。
-///
-/// # 规则
-///
-/// - 按 `.` 切段，逐段取**数字前缀**比大小，缺的段当 `0`（`1.0` == `1.0.0`）；
-/// - 数字后面的尾巴按「有无」比：**没有尾巴的更大**（`1.0.0` > `1.0.0-beta`），
-///   两段都有尾巴则按字符串比；
-/// - 数字解析不了（超 `u64`、空段、非数字开头）当 0——版本号是给人看的短串，
-///   不为它引入错误类型；比不出来的后果最多是"没认出该升级"，不会写坏文件。
-pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    fn parts(v: &str) -> Vec<(u64, String)> {
-        v.trim()
-            .trim_start_matches(['v', 'V'])
-            .split('.')
-            .map(|seg| {
-                let n = seg.chars().take_while(char::is_ascii_digit).count();
-                let num = seg[..n].parse().unwrap_or(0);
-                (num, seg[n..].to_string())
-            })
-            .collect()
-    }
-
-    let (pa, pb) = (parts(a), parts(b));
-    for i in 0..pa.len().max(pb.len()) {
-        let (na, sa) = pa.get(i).cloned().unwrap_or((0, String::new()));
-        let (nb, sb) = pb.get(i).cloned().unwrap_or((0, String::new()));
-        match na.cmp(&nb) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-        let tail = match (sa.is_empty(), sb.is_empty()) {
-            (true, true) => Ordering::Equal,
-            // 发布版 > 它的预发布（`1.0.0` > `1.0.0-beta`）。
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => sa.cmp(&sb),
-        };
-        if tail != Ordering::Equal {
-            return tail;
-        }
-    }
-    Ordering::Equal
-}
+/// 版本比较的唯一真源在 `core::util`（解码器与插件两侧共用，避免口径漂移）；
+/// 这里再发布一次，保持既有 `decoders::remote::version_cmp` 公开路径不变。
+pub use crate::core::util::version_cmp;
 
 /// 「已下载」的判定：**同 id + 同版本**，两条全中就算。
 ///
@@ -943,31 +895,6 @@ mod tests {
             InstallState::Absent,
             "文件名读不出版本号 ⇒ 退回「没装」，不猜"
         );
-    }
-
-    /// 版本比较：**逐段比数字**，不是比字符串。
-    ///
-    /// 这条钉的是「0.10.0 比 0.9.0 新」——字符串序会给出相反答案，而那正好是界面判
-    /// 「升级 / 已下载」的唯一依据。
-    #[test]
-    fn version_cmp_compares_numbers_not_text() {
-        use std::cmp::Ordering;
-
-        assert_eq!(version_cmp("0.1.0", "0.1.0"), Ordering::Equal);
-        assert_eq!(version_cmp("0.9.0", "0.10.0"), Ordering::Less);
-        assert_eq!(version_cmp("0.10.0", "0.9.0"), Ordering::Greater);
-        assert_eq!(version_cmp("1.0.0", "1.0.1"), Ordering::Less);
-        assert_eq!(version_cmp("2.0.0", "0.9.9"), Ordering::Greater);
-        // 缺段当 0：`1.0` 与 `1.0.0` 是同一版（写法不同而已，不该判升级）。
-        assert_eq!(version_cmp("1.0", "1.0.0"), Ordering::Equal);
-        assert_eq!(version_cmp("1", "1.0.0"), Ordering::Equal);
-        // 预发布尾巴：发布版更大。
-        assert_eq!(version_cmp("1.0.0", "1.0.0-beta"), Ordering::Greater);
-        assert_eq!(version_cmp("1.0.0-beta", "1.0.0"), Ordering::Less);
-        // 前缀 `v` 不算数值，两串都带也能比。
-        assert_eq!(version_cmp("v0.2.0", "0.1.0"), Ordering::Greater);
-        // 解析不出数字的段：数字按 0 算、尾巴非空 ⇒ 排在同数字的发布版之前，且**不会崩**。
-        assert_eq!(version_cmp("x.y", "0"), Ordering::Less);
     }
 
     /// 随包清单必须在 `<exe>/docs/decoders.json`：发布目录整体搬走时它跟着走。

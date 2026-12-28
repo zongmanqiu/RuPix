@@ -13,22 +13,36 @@
 //! 「取消」；超时与取消都会终止进程并打断阻塞中的 accept，不留悬挂线程或句柄。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::core::ext::{Capability, Kind};
+use crate::core::action::{self, InputType, ParamValue};
+use crate::core::ext::{Capability, Kind, Manifest};
 use crate::core::ext_protocol::{ImageRef, Request, Response, Selection};
+use crate::core::ext_run::{RunId, RunKind, RunOutcome, RunStage};
+use crate::core::oplog::{
+    AuditEvent, HostAction, HostActionKind, PluginRunFinished, PluginRunStarted,
+};
+use crate::core::session::{
+    parse_plugin_event, EventSummary, PluginEvent, ResourceLimits, RunEvent, RunEventLog,
+    CANCEL_REQUEST_FRAME,
+};
 use crate::core::viewer::ForPlugin;
 use crate::extensions::Extension;
-use crate::platform::{job, pipe, process, shared_mem};
+use crate::platform::{job, oplog as audit_log, pipe, process, shared_mem};
+
+type ValidatedArgs = Vec<(String, ParamValue)>;
 
 /// 等插件连上管道的上限。
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 收到响应后给进程自然退出的时间；到点仍活着就终止。
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// 支持事件帧的插件收到 cancel_request 后回 ACK 的宽限期；超时仍走原有强杀。
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
 /// 送插件的整图像素上限（8MP ≈ 3200×2500）：**编辑型与命令型共用同一根闸**。
 /// 双向共享内存各 32 MB 封顶，鸟瞰重采也只在这一档做。更大的图先放大到原图档再说
 /// （UI 会置灰并说明）。
@@ -140,9 +154,15 @@ pub enum JobOutput {
     },
 }
 
-/// 一次后台调用的结果。
+/// 一次后台调用的结果。`result` 保留给界面/调用方消费载荷或人话错误；
+/// 账本、日志与统计只看宿主签发的 [`RunId`] 和闭合的 [`RunOutcome`] / [`RunStage`]。
 #[derive(Debug, Clone)]
 pub struct JobOutcome {
+    /// 宿主为这次调用新发的身份，不复用插件自报的 id / run_key。
+    pub run_id: RunId,
+    pub kind: RunKind,
+    /// 清单里的稳定包 id（账本/宿主动作按它归属）；`plugin` 是展示名。
+    pub plugin_id: String,
     pub plugin: String,
     pub id: String,
     /// 编辑型的源文件路径（命令型 None）。
@@ -153,18 +173,37 @@ pub struct JobOutcome {
     /// 不解引用、不持有所有权；窗关掉后这个数就只作废，不再有意义。
     /// `0` = 无归属（设置窗发起的调用），由当拍第一扇扫到的窗接手。
     pub origin: usize,
-    pub result: Result<JobOutput, String>,
+    pub result: Result<JobOutput, Failure>,
     /// 本次结果是否来自被取消的调用：runtime 的 poll 臂据此静默吞掉
     /// 取消结果（不弹失败 toast、不移卡——旧任务被取消是为了给新任务让路）。
     pub cancelled: bool,
+    pub outcome: RunOutcome,
+    /// 失败停止的阶段；成功为 `None`。
+    pub stage: Option<RunStage>,
+    /// 从宿主登记这次运行到收尾入队的墙钟毫秒数（含排队/进程退出等待）。
+    pub elapsed_ms: u64,
+    /// 宿主侧真实事件流（阶段进度、心跳、取消 ACK、终态），不含插件私有协议。
+    pub events: Vec<RunEvent>,
+    /// 终态摘要；没有终态时为 `None`。
+    pub summary: Option<EventSummary>,
 }
 
 static JOBS: OnceLock<Mutex<Vec<JobOutcome>>> = OnceLock::new();
 static SEQ: AtomicU32 = AtomicU32::new(0);
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_run_id() -> RunId {
+    RunId(RUN_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
+}
 
 /// 在跑的一次调用。取消必须能从 UI 线程摸到子进程与 accept worker，
 /// 所以它们登记在表里，而不是留在 run_* 的栈上。
 struct JobHandle {
+    run_id: RunId,
+    kind: RunKind,
+    started: Instant,
+    /// 仅真实入口绑定；单测直接 register 的桩任务没有上下文，不写真实账本。
+    audit: OnceLock<RunAuditContext>,
     child: Mutex<Option<process::Child>>,
     /// 正在等插件连上来的管道名（M25）——叫醒那次等待**只**需要它。
     ///
@@ -175,6 +214,95 @@ struct JobHandle {
     /// 进程组兜底：宿主异常退出时内核杀整组子进程（KILL_ON_JOB_CLOSE）。
     job: Mutex<Option<job::Job>>,
     cancelled: AtomicBool,
+    /// 取消、超时或传输/协议失败中，谁先被观察到就锁定谁；迟到的事件不能改写结果。
+    first_cause: Mutex<Option<RunOutcome>>,
+    /// 宿主侧阶段事件流：与既有进程/管道/账本同一运行身份，不另发 RunId。
+    events: Mutex<RunEventLog>,
+}
+
+#[derive(Debug, Clone)]
+struct RunAuditContext {
+    run_key: String,
+    plugin_id: String,
+    version: String,
+}
+
+fn emit_audit(event: &AuditEvent) {
+    if let Err(e) = audit_log::append(event) {
+        log::warn!("[oplog] event={} verdict=degraded err={e}", event.name());
+    }
+}
+
+/// 记录一个**实际发生**的宿主动作（提交或失败）；调用点必须已完成动作，不预测结果。
+pub fn record_host_action(
+    run_id: Option<u64>,
+    plugin_id: &str,
+    action: HostActionKind,
+    committed: bool,
+    detail: Option<String>,
+) {
+    emit_audit(&AuditEvent::HostAction(HostAction {
+        op_id: audit_log::next_op_id(),
+        run_id,
+        plugin_id: plugin_id.to_string(),
+        action,
+        committed,
+        detail,
+    }));
+}
+
+fn begin_run_audit(job: &JobHandle, ext: &Extension) {
+    let context = RunAuditContext {
+        run_key: ext.run_key.clone(),
+        plugin_id: ext.manifest.id.clone(),
+        version: ext.manifest.version.clone(),
+    };
+    let _ = job.audit.set(context.clone());
+    emit_audit(&AuditEvent::PluginRunStarted(PluginRunStarted {
+        run_id: job.run_id.0,
+        run_key: context.run_key,
+        plugin_id: context.plugin_id,
+        version: context.version,
+        kind: job.kind,
+        capabilities: ext
+            .manifest
+            .capabilities
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect(),
+    }));
+}
+
+fn finish_run_audit(
+    job: &JobHandle,
+    outcome: RunOutcome,
+    stage: Option<RunStage>,
+    elapsed_ms: u64,
+) {
+    let Some(context) = job.audit.get() else {
+        return;
+    };
+    emit_audit(&AuditEvent::PluginRunFinished(PluginRunFinished {
+        run_id: job.run_id.0,
+        run_key: context.run_key.clone(),
+        plugin_id: context.plugin_id.clone(),
+        version: context.version.clone(),
+        kind: job.kind,
+        outcome,
+        stage,
+        elapsed_ms,
+    }));
+}
+
+impl JobHandle {
+    fn claim_outcome(&self, proposed: RunOutcome) -> RunOutcome {
+        let mut cause = lock(&self.first_cause);
+        *cause.get_or_insert(proposed)
+    }
+
+    fn claimed_outcome(&self) -> Option<RunOutcome> {
+        *lock(&self.first_cause)
+    }
 }
 
 static RUNNING: OnceLock<Mutex<HashMap<String, Arc<JobHandle>>>> = OnceLock::new();
@@ -188,18 +316,72 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn run_elapsed_ms(job: &JobHandle) -> u64 {
+    job.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// 宿主侧阶段进度：不是插件自报百分比，旧插件一个字节不改也能得到有界进度流。
+fn note_progress(job: &JobHandle, completed: u64, total: u64) {
+    let _ = lock(&job.events).push(RunEvent::Progress {
+        run_id: job.run_id,
+        progress: crate::core::session::Progress::from_counts(completed, total),
+    });
+}
+
+fn note_heartbeat(job: &JobHandle) {
+    let elapsed_ms = run_elapsed_ms(job);
+    let _ = lock(&job.events).push(RunEvent::Heartbeat {
+        run_id: job.run_id,
+        elapsed_ms,
+    });
+}
+
+fn note_cancel_ack(job: &JobHandle) {
+    let _ = lock(&job.events).request_cancel(run_elapsed_ms(job));
+}
+
+/// 插件事件帧只改事件流，不改既有 outcome/stage；ACK 的 run_id 由宿主重写。
+fn note_plugin_event(job: &JobHandle, event: PluginEvent) {
+    let event = match event {
+        PluginEvent::Progress(progress) => RunEvent::PluginProgress {
+            run_id: job.run_id,
+            progress,
+        },
+        PluginEvent::Heartbeat { elapsed_ms } => RunEvent::Heartbeat {
+            run_id: job.run_id,
+            elapsed_ms,
+        },
+        PluginEvent::CancelAck(ack) => RunEvent::CancelAck {
+            run_id: job.run_id,
+            ack: crate::core::session::CancelAck {
+                run_id: job.run_id,
+                accepted: ack.accepted,
+                reject: ack.reject,
+            },
+        },
+    };
+    let _ = lock(&job.events).push(event);
+}
+
 /// 同一插件同时只允许一个实例：管道名带序号本可并存，但「菜单条目变取消」
 /// 以 id 为键，并存会把 UI 状态搞乱。
-fn register(id: &str) -> Result<Arc<JobHandle>, String> {
+fn register(id: &str, kind: RunKind) -> Result<Arc<JobHandle>, String> {
     let mut g = lock(running());
     if g.contains_key(id) {
         return Err(format!("插件 {id} 正在运行，请等它结束或先取消"));
     }
+    let run_id = next_run_id();
     let job = Arc::new(JobHandle {
+        run_id,
+        kind,
+        started: Instant::now(),
+        audit: OnceLock::new(),
         child: Mutex::new(None),
         accept_pipe: Mutex::new(None),
         job: Mutex::new(None),
         cancelled: AtomicBool::new(false),
+        first_cause: Mutex::new(None),
+        events: Mutex::new(RunEventLog::new(run_id, kind, 0, ResourceLimits::default())),
     });
     g.insert(id.to_string(), job.clone());
     Ok(job)
@@ -246,15 +428,29 @@ fn wake_accept(job: &JobHandle) -> bool {
     true
 }
 
-/// 用户取消：置停止位 → 自连顶开可能挂着的 accept 等待 → 杀整组进程。
-/// 返回是否真的取消了任务。
+/// 用户取消：置停止位 → 顶开 accept 等待 → 给事件帧插件一个 ACK 宽限期。
+/// 没进响应阶段的旧任务仍立即收尸；宽限期到点无条件强杀，绝不无限等待。
 pub fn cancel(id: &str) -> bool {
     let Some(job) = lock(running()).remove(id) else {
         return false;
     };
+    let waiting_accept = lock(&job.accept_pipe).is_some();
+    // 先锁定取消原因再置位：超时线程若已先认领 Timeout，后到的取消不能把它改写成用户取消。
+    job.claim_outcome(RunOutcome::Cancelled);
     job.cancelled.store(true, Ordering::SeqCst);
+    note_cancel_ack(&job);
     wake_accept(&job);
-    kill_child(&job);
+    if waiting_accept {
+        kill_child(&job);
+        return true;
+    }
+    let watchdog = job.clone();
+    let _ = std::thread::Builder::new()
+        .name("rupix-cancel-grace".to_string())
+        .spawn(move || {
+            std::thread::sleep(CANCEL_GRACE);
+            kill_child(&watchdog);
+        });
     true
 }
 
@@ -283,33 +479,59 @@ fn isolations() -> &'static Mutex<Vec<String>> {
 ///   它的设计就是拒绝，宿主却把它和"崩溃、超时、协议坏"一起记三振，于是连点三次就把一枚
 ///   完全健康的插件推进隔离队列——2026-11-07 真机报障的正是这个。`strike=false` 的那一类
 ///   只出提示，不动隔离计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub text: String,
     pub strike: bool,
+    pub outcome: RunOutcome,
+    pub stage: RunStage,
 }
 
 impl Failure {
+    fn new(outcome: RunOutcome, stage: RunStage, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            strike: true,
+            outcome,
+            stage,
+        }
+    }
+
+    fn cancelled(stage: RunStage) -> Self {
+        Self {
+            text: "已取消".into(),
+            strike: false,
+            outcome: RunOutcome::Cancelled,
+            stage,
+        }
+    }
+
     /// 插件自己的答复（`ok:false`）：说清楚，但不算它坏。
     fn reported(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             strike: false,
+            outcome: RunOutcome::PluginReportedFailure,
+            stage: RunStage::ValidateResponse,
         }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
 impl From<String> for Failure {
     fn from(text: String) -> Self {
-        Self { text, strike: true }
+        Self::new(RunOutcome::HostError, RunStage::Unknown, text)
     }
 }
 
 impl From<&str> for Failure {
     fn from(text: &str) -> Self {
-        Self {
-            text: text.to_string(),
-            strike: true,
-        }
+        Self::new(RunOutcome::HostError, RunStage::Unknown, text)
     }
 }
 
@@ -343,6 +565,17 @@ pub fn take_isolations() -> Vec<String> {
 /// 启动前的公共门禁：启停/隔离/版本/入口 + 能力最小化的图片入口检查。
 ///
 /// 2026-10-29 用户口径：**安装即视为同意**，不再有首用授权检查。
+/// GUI 入口也读同一份动作契约：声明了 session / 未实现资源类型的动作不再偷偷开进程。
+/// 老插件没有 `actions`，这里就是空操作，菜单与热键行为逐字不变。
+fn declared_action_gate(ext: &Extension) -> Result<(), String> {
+    for spec in action::declared_actions(&ext.manifest.id, ext.command_id.as_deref()) {
+        if let Some(reason) = action::unsupported_reason(&spec) {
+            return Err(format!("动作 `{}` 当前不可执行：{reason}", spec.id));
+        }
+    }
+    Ok(())
+}
+
 fn gate(ext: &Extension, wants_image: bool) -> Result<(), String> {
     if !ext.enabled {
         return Err(format!("插件 {} 已停用", ext.manifest.id));
@@ -429,6 +662,7 @@ pub fn start_command(
     if ext.manifest.kind != Kind::Command {
         return Err("该插件不是命令型".into());
     }
+    declared_action_gate(&ext)?;
     gate(&ext, image_path.is_some())?;
     // 能力最小化 + 上限 + 抽样：判据全在 `pixels_to_send`，不在 UI 再抄一遍。
     let declared = ext.manifest.has_capability(Capability::ImageRead);
@@ -442,7 +676,8 @@ pub fn start_command(
         had_image,
         image.as_ref(),
     );
-    let job = register(&ext.run_key)?;
+    let job = register(&ext.run_key, RunKind::Command)?;
+    begin_run_audit(&job, &ext);
     let name = ext.display_name.clone();
     let id = ext.run_key.clone();
     let package_id = ext.manifest.id.clone();
@@ -451,14 +686,522 @@ pub fn start_command(
     let cleanup_id = id.clone();
     std::thread::Builder::new()
         .spawn(move || {
-            let result = run_command(&ext, image_path, selection, image, &job);
+            let result = run_command(&ext, image_path, selection, image, &job, true);
             finish(&id, &package_id, name, &job, target, origin, result);
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
+            let elapsed_ms = cleanup_job
+                .started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            finish_run_audit(
+                &cleanup_job,
+                RunOutcome::HostError,
+                Some(RunStage::Launch),
+                elapsed_ms,
+            );
             format!("启动插件任务线程失败：{e}")
         })?;
     Ok(())
+}
+
+/// 内置事件 provider 的一次真实子进程运行：结果、事件流与终态摘要一并交出。
+#[derive(Debug, Clone)]
+pub struct BuiltinProviderRun {
+    pub result: Result<JobOutput, Failure>,
+    pub events: Vec<RunEvent>,
+    pub summary: Option<EventSummary>,
+    pub run_key: String,
+}
+
+/// 用当前 exe 作为真子进程跑内置事件 provider，验证多帧协议而不依赖插件仓。
+pub fn run_builtin_event_provider(
+    scenario: &str,
+    _cancel_after_ms: Option<u64>,
+) -> BuiltinProviderRun {
+    let run_key = format!("rupix.event-provider:{scenario}");
+    let extension = match builtin_event_provider_extension(scenario) {
+        Ok(ext) => ext,
+        Err(failure) => {
+            return BuiltinProviderRun {
+                result: Err(failure),
+                events: Vec::new(),
+                summary: None,
+                run_key,
+            }
+        }
+    };
+    if scenario == "multi_cancel" {
+        let cancel_key = run_key.clone();
+        let _ = std::thread::Builder::new()
+            .name("rupix-event-provider-cancel".to_string())
+            .spawn(move || {
+                // 等宿主真看到第一帧进度再取消，确保走多帧 ACK 路径而不是 accept 期强杀。
+                for _ in 0..200 {
+                    if run_progress_percent(&cancel_key).is_some_and(|percent| percent >= 20) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = cancel(&cancel_key);
+            });
+    }
+    let (result, events, summary) = run_command_headless_with_events(&extension, None, None, None);
+    BuiltinProviderRun {
+        result,
+        events,
+        summary,
+        run_key,
+    }
+}
+
+fn builtin_event_provider_extension(scenario: &str) -> Result<Extension, Failure> {
+    let fail = |detail: String| Failure::new(RunOutcome::HostError, RunStage::PrepareInput, detail);
+    let current = std::env::current_exe().map_err(|e| fail(format!("取不到当前 exe：{e}")))?;
+    // 集成测试里 current_exe 是 test harness；真 provider 必须是同批构建出的 rupix.exe。
+    let exe_name = format!("rupix{}", std::env::consts::EXE_SUFFIX);
+    let exe = current
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|release| release.join(&exe_name))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or(current);
+    let dir = exe
+        .parent()
+        .ok_or_else(|| fail("当前 exe 没有父目录".into()))?;
+    let entry = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| fail("当前 exe 名不是 UTF-8".into()))?;
+    let manifest_text = format!(
+        r#"{{"schema":1,"id":"rupix.event-provider","name":"Event Provider",
+            "version":"1.0.0","protocol":2,"min_host":"0.1.0","kind":"command",
+            "entry":"{entry}","args":["--event-provider"],"capabilities":[],
+            "platforms":["windows-x64"]}}"#
+    );
+    let mut manifest = crate::core::ext::Manifest::parse(&manifest_text)
+        .map_err(|e| fail(format!("内置 provider 清单非法：{e}")))?;
+    manifest.args.push(scenario.to_string());
+    Ok(Extension {
+        manifest,
+        dir: dir.to_path_buf(),
+        enabled: true,
+        blocked: false,
+        isolated: false,
+        command_id: None,
+        display_name: "Event Provider".to_string(),
+        package_name: "Event Provider".to_string(),
+        run_key: format!("rupix.event-provider:{scenario}"),
+    })
+}
+
+/// 只给可靠性测试使用的故障插件运行结果：终态事件、摘要与失败原因同源返回。
+#[derive(Debug, Clone)]
+pub struct FaultPluginRun {
+    pub result: Result<JobOutput, Failure>,
+    pub events: Vec<RunEvent>,
+    pub summary: Option<EventSummary>,
+    pub run_key: String,
+}
+
+/// 用 `examples/fault_plugin.exe` 跑一次真实子进程故障场景，走与正式插件相同的
+/// 进程、管道、Job 和账本链路；`timeout_ms` 由调用方给短值，保证红灯可复跑。
+pub fn run_fault_plugin(
+    entry: &Path,
+    scenario: &str,
+    timeout_ms: u64,
+    run_key: &str,
+) -> FaultPluginRun {
+    let failure =
+        |detail: String| Failure::new(RunOutcome::HostError, RunStage::PrepareInput, detail);
+    let dir = entry
+        .parent()
+        .ok_or_else(|| failure("故障插件入口缺少父目录".to_string()));
+    let dir = match dir {
+        Ok(d) => d,
+        Err(e) => {
+            return FaultPluginRun {
+                result: Err(e),
+                events: Vec::new(),
+                summary: None,
+                run_key: run_key.to_string(),
+            }
+        }
+    };
+    let exe_name = match entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| failure("故障插件入口名不是 UTF-8".to_string()))
+    {
+        Ok(name) => name,
+        Err(e) => {
+            return FaultPluginRun {
+                result: Err(e),
+                events: Vec::new(),
+                summary: None,
+                run_key: run_key.to_string(),
+            }
+        }
+    };
+    let manifest_text = format!(
+        r#"{{"schema":1,"id":"{run_key}","name":"Fault Plugin","version":"1.0.0","protocol":2,"min_host":"0.1.0","kind":"command","entry":"{exe_name}","args":["{scenario}"],"capabilities":[],"platforms":["windows-x64"],"timeout_ms":{timeout_ms}}}"#
+    );
+    let extension = match Manifest::parse(&manifest_text) {
+        Ok(manifest) => Extension {
+            manifest,
+            dir: dir.to_path_buf(),
+            enabled: true,
+            blocked: false,
+            isolated: false,
+            command_id: None,
+            display_name: "Fault Plugin".to_string(),
+            package_name: "Fault Plugin".to_string(),
+            run_key: run_key.to_string(),
+        },
+        Err(e) => {
+            return FaultPluginRun {
+                result: Err(failure(format!("故障插件清单非法：{e}"))),
+                events: Vec::new(),
+                summary: None,
+                run_key: run_key.to_string(),
+            }
+        }
+    };
+    let (result, events, summary) = run_command_headless_with_events(&extension, None, None, None);
+    FaultPluginRun {
+        result,
+        events,
+        summary,
+        run_key: run_key.to_string(),
+    }
+}
+
+/// 供内置取消测试器观察进度是否已到宿主，避免过早取消退化成 accept 期强杀。
+pub fn run_progress_percent(id: &str) -> Option<u8> {
+    let jobs = lock(running());
+    let job = jobs.get(id)?;
+    let events = lock(&job.events);
+    let mut percent = None;
+    for event in events.events() {
+        if let RunEvent::Progress { progress, .. } = event {
+            percent = Some(progress.percent());
+        }
+    }
+    percent
+}
+
+/// 无头同步执行一枚命令型插件：共用真实进程/管道/共享内存与账本，结果直接返回给调用方，
+/// 不进 UI 结果队列；剪贴板、设置写回、打开文件等桌面副作用一律不执行。
+pub fn run_command_headless(
+    ext: &Extension,
+    image_path: Option<PathBuf>,
+    selection: Option<Selection>,
+    image: Option<ForPlugin>,
+) -> Result<JobOutput, Failure> {
+    let (result, _, _) = run_command_headless_with_events(ext, image_path, selection, image);
+    result
+}
+
+/// 与 [`run_command_headless`] 同一条真实进程链路，但把宿主事件流一并交给调用方。
+/// 即使运行失败也交出事件与摘要，便于取消/超时诊断不丢证据。
+pub(crate) fn run_command_headless_with_events(
+    ext: &Extension,
+    image_path: Option<PathBuf>,
+    selection: Option<Selection>,
+    image: Option<ForPlugin>,
+) -> (
+    Result<JobOutput, Failure>,
+    Vec<RunEvent>,
+    Option<EventSummary>,
+) {
+    let empty = || (Vec::new(), None);
+    if ext.manifest.kind != Kind::Command {
+        return (
+            Err(Failure::new(
+                RunOutcome::HostError,
+                RunStage::PrepareInput,
+                "无头执行当前只支持 command 型插件",
+            )),
+            Vec::new(),
+            None,
+        );
+    }
+    let gate_result = gate(ext, image_path.is_some())
+        .map_err(|e| Failure::new(RunOutcome::HostError, RunStage::PrepareInput, e));
+    let gate_failure = gate_result.err();
+    if let Some(failure) = gate_failure {
+        let (events, summary) = empty();
+        return (Err(failure), events, summary);
+    }
+    let declared = ext.manifest.has_capability(Capability::ImageRead);
+    let accepts_sampled = ext.manifest.has_capability(Capability::ImageSampled);
+    let image = pixels_to_send(declared, accepts_sampled, image);
+    let job = match register(&ext.run_key, RunKind::Command) {
+        Ok(job) => job,
+        Err(e) => {
+            let (events, summary) = empty();
+            return (
+                Err(Failure::new(
+                    RunOutcome::HostError,
+                    RunStage::PrepareInput,
+                    e,
+                )),
+                events,
+                summary,
+            );
+        }
+    };
+    begin_run_audit(&job, ext);
+    let result = run_command(ext, image_path, selection, image, &job, false);
+    deregister(&ext.run_key, &job);
+    let elapsed_ms = run_elapsed_ms(&job);
+    let outcome = match &result {
+        Ok(_) => RunOutcome::Succeeded,
+        Err(f) => job.claim_outcome(f.outcome),
+    };
+    let stage = result.as_ref().err().map(|f| f.stage);
+    let (events, summary) = {
+        let mut log = lock(&job.events);
+        let _ = log.push(RunEvent::Terminal {
+            run_id: job.run_id,
+            outcome,
+            stage,
+            elapsed_ms,
+        });
+        (
+            log.events().copied().collect(),
+            EventSummary::from_log(&log),
+        )
+    };
+    finish_run_audit(&job, outcome, stage, elapsed_ms);
+    (result, events, summary)
+}
+
+/// 动作执行/校验失败的稳定机器可读错误；`code` 与 CLI JSON 的 `error.code` 同值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionDispatchError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ActionDispatchError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_request",
+            message: message.into(),
+        }
+    }
+
+    fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            code: "unsupported",
+            message: message.into(),
+        }
+    }
+
+    /// 运行期失败沿用 [`RunOutcome`] 的闭合词汇，不新造一套分叉。
+    pub fn from_failure(failure: &Failure) -> Self {
+        let code = match failure.outcome {
+            RunOutcome::Succeeded => "host_error",
+            RunOutcome::PluginReportedFailure => "rejected",
+            RunOutcome::ProtocolError => "protocol_error",
+            RunOutcome::TransportError => "transport_error",
+            RunOutcome::Timeout => "timeout",
+            RunOutcome::Cancelled => "cancelled",
+            RunOutcome::PayloadRejected => "payload_rejected",
+            RunOutcome::HostError => "host_error",
+        };
+        Self {
+            code,
+            message: failure.text.clone(),
+        }
+    }
+}
+
+impl From<String> for ActionDispatchError {
+    fn from(message: String) -> Self {
+        Self::invalid(message)
+    }
+}
+
+/// 一条可发现、可校验、可执行的动作绑定。
+#[derive(Debug, Clone)]
+pub struct ActionBinding {
+    pub spec: action::ActionSpec,
+    /// 承载这条动作的已安装插件条目；执行时复用它的 run_key / 进程 / 账本。
+    pub extension: Extension,
+    /// 无 `actions` 声明时由 run_key 自动生成的兼容动作。
+    pub legacy: bool,
+    /// 可解析但当前执行器不支持（session / 未实现的资源类型 / 非命令型）。
+    pub supported: bool,
+    pub unsupported_reason: Option<String>,
+}
+
+/// 已安装插件的动作注册表：GUI 菜单、CLI、未来 MCP 都从这里查同一份契约。
+#[derive(Debug, Clone)]
+pub struct ActionRegistry {
+    bindings: Vec<ActionBinding>,
+}
+
+impl ActionRegistry {
+    /// 从当前已发现插件构建。显式声明优先；没有声明的命令补一条 legacy 动作。
+    pub fn build(exts: &[Extension]) -> Self {
+        let mut bindings = Vec::new();
+        for ext in exts {
+            let declared = action::declared_actions(&ext.manifest.id, ext.command_id.as_deref());
+            if declared.is_empty() {
+                if ext.manifest.kind == Kind::Command {
+                    let spec = action::legacy_action(&ext.run_key, &ext.display_name);
+                    bindings.push(ActionBinding {
+                        spec,
+                        extension: ext.clone(),
+                        legacy: true,
+                        supported: true,
+                        unsupported_reason: None,
+                    });
+                }
+                continue;
+            }
+            for spec in declared {
+                let mut reason = action::unsupported_reason(&spec).map(str::to_string);
+                if ext.manifest.kind != Kind::Command {
+                    reason = Some("当前只从命令行执行 command 型动作，editor 仍走 GUI".into());
+                }
+                bindings.push(ActionBinding {
+                    spec,
+                    extension: ext.clone(),
+                    legacy: false,
+                    supported: reason.is_none(),
+                    unsupported_reason: reason,
+                });
+            }
+        }
+        bindings.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+        Self { bindings }
+    }
+
+    pub fn bindings(&self) -> &[ActionBinding] {
+        &self.bindings
+    }
+
+    /// 动作 id 优先；legacy 动作还认 run_key 与唯一匹配的包 id（旧 `--run-plugin` 口径）。
+    pub fn lookup(&self, id: &str) -> Result<&ActionBinding, ActionDispatchError> {
+        if let Some(binding) = self.bindings.iter().find(|b| b.spec.id == id) {
+            return Ok(binding);
+        }
+        if let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|b| b.legacy && b.extension.run_key == id)
+        {
+            return Ok(binding);
+        }
+        let by_package: Vec<_> = self
+            .bindings
+            .iter()
+            .filter(|b| b.legacy && b.extension.manifest.id == id)
+            .collect();
+        match by_package.len() {
+            0 => Err(ActionDispatchError {
+                code: "not_found",
+                message: format!("未找到已安装插件动作：{id}"),
+            }),
+            1 => Ok(by_package[0]),
+            _ => Err(ActionDispatchError {
+                code: "ambiguous",
+                message: format!("插件 id「{id}」含多个命令，请用 run_key 或完整 action id"),
+            }),
+        }
+    }
+
+    /// 查表 + 参数校验；不启动进程，UI 与 CLI 可用同一入口先做只读判断。
+    pub fn validate(
+        &self,
+        id: &str,
+        args: &[(String, String)],
+    ) -> Result<(&ActionBinding, ValidatedArgs), ActionDispatchError> {
+        let binding = self.lookup(id)?;
+        if !binding.supported {
+            return Err(ActionDispatchError::unsupported(
+                binding
+                    .unsupported_reason
+                    .clone()
+                    .unwrap_or_else(|| "该动作当前不受支持".into()),
+            ));
+        }
+        let values = action::validate_args(&binding.spec, args)?;
+        Ok((binding, values))
+    }
+
+    /// 统一执行入口：校验通过后复用 `run_command_headless` 的真实进程与账本，
+    /// 不另起执行器、不写剪贴板/设置/外部文件。
+    pub fn execute_once(
+        &self,
+        id: &str,
+        args: &[(String, String)],
+        image_path: Option<PathBuf>,
+        image: Option<ForPlugin>,
+    ) -> Result<ActionInvocation, ActionDispatchError> {
+        let (binding, values) = self.validate(id, args)?;
+        for input in &binding.spec.inputs {
+            if input.ty == InputType::ImageRgba8 && input.required && image_path.is_none() {
+                return Err(ActionDispatchError::invalid(format!(
+                    "动作 `{}` 需要图片输入 `{}`",
+                    binding.spec.id, input.name
+                )));
+            }
+        }
+        let output = run_command_headless(&binding.extension, image_path, None, image)
+            .map_err(|f| ActionDispatchError::from_failure(&f))?;
+        Ok(ActionInvocation {
+            binding: binding.clone(),
+            values,
+            output,
+        })
+    }
+
+    /// 与 [`Self::execute_once`] 同一条校验与真实进程链路，另外交出宿主事件流与终态摘要。
+    pub fn execute_once_with_events(
+        &self,
+        id: &str,
+        args: &[(String, String)],
+        image_path: Option<PathBuf>,
+        image: Option<ForPlugin>,
+    ) -> Result<(ActionInvocation, Vec<RunEvent>, Option<EventSummary>), ActionDispatchError> {
+        let (binding, values) = self.validate(id, args)?;
+        for input in &binding.spec.inputs {
+            if input.ty == InputType::ImageRgba8 && input.required && image_path.is_none() {
+                return Err(ActionDispatchError::invalid(format!(
+                    "动作 `{}` 需要图片输入 `{}`",
+                    binding.spec.id, input.name
+                )));
+            }
+        }
+        let (output_result, events, summary) =
+            run_command_headless_with_events(&binding.extension, image_path, None, image);
+        let output =
+            output_result.map_err(|failure| ActionDispatchError::from_failure(&failure))?;
+        Ok((
+            ActionInvocation {
+                binding: binding.clone(),
+                values,
+                output,
+            },
+            events,
+            summary,
+        ))
+    }
+}
+
+/// 一次统一动作执行的产物：动作契约 + 既有 `JobOutput`（不新造结果格式）。
+#[derive(Debug, Clone)]
+pub struct ActionInvocation {
+    pub binding: ActionBinding,
+    /// 已按 schema 校验过的本次参数快照。
+    pub values: Vec<(String, ParamValue)>,
+    pub output: JobOutput,
 }
 
 /// 在后台启动一次编辑型插件调用。立即返回，结果用 `poll` 取。
@@ -471,6 +1214,7 @@ pub fn start_editor(ext: Extension, image: ForPlugin, origin: usize) -> Result<(
     if ext.manifest.kind != Kind::Editor {
         return Err("该插件不是编辑型".into());
     }
+    declared_action_gate(&ext)?;
     gate(&ext, true)?;
     if !ext.manifest.has_capability(Capability::ImageWrite) {
         return Err(format!(
@@ -484,7 +1228,8 @@ pub fn start_editor(ext: Extension, image: ForPlugin, origin: usize) -> Result<(
             EDITOR_MAX_PIXELS / 1_000_000
         ));
     }
-    let job = register(&ext.run_key)?;
+    let job = register(&ext.run_key, RunKind::Editor)?;
+    begin_run_audit(&job, &ext);
     let name = ext.display_name.clone();
     let id = ext.run_key.clone();
     let package_id = ext.manifest.id.clone();
@@ -499,6 +1244,17 @@ pub fn start_editor(ext: Extension, image: ForPlugin, origin: usize) -> Result<(
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
+            let elapsed_ms = cleanup_job
+                .started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            finish_run_audit(
+                &cleanup_job,
+                RunOutcome::HostError,
+                Some(RunStage::Launch),
+                elapsed_ms,
+            );
             format!("启动插件任务线程失败：{e}")
         })?;
     Ok(())
@@ -514,7 +1270,8 @@ pub fn start_settings(ext: Extension) -> Result<(), String> {
         return Err(format!("插件 {} 没有提供设置界面", ext.manifest.name));
     }
     gate(&ext, false)?;
-    let job = register(&ext.run_key)?;
+    let job = register(&ext.run_key, RunKind::Settings)?;
+    begin_run_audit(&job, &ext);
     let name = ext.display_name.clone();
     let id = ext.run_key.clone();
     let package_id = ext.manifest.id.clone();
@@ -528,6 +1285,17 @@ pub fn start_settings(ext: Extension) -> Result<(), String> {
         })
         .map_err(|e| {
             deregister(&cleanup_id, &cleanup_job);
+            let elapsed_ms = cleanup_job
+                .started
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            finish_run_audit(
+                &cleanup_job,
+                RunOutcome::HostError,
+                Some(RunStage::Launch),
+                elapsed_ms,
+            );
             format!("启动插件任务线程失败：{e}")
         })?;
     Ok(())
@@ -545,9 +1313,33 @@ fn finish(
     result: Result<JobOutput, Failure>,
 ) {
     deregister(id, job);
+    let elapsed_ms = job.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (outcome, stage) = match &result {
+        Ok(_) if job.claimed_outcome() == Some(RunOutcome::Cancelled) => {
+            (RunOutcome::Cancelled, None)
+        }
+        Ok(_) => (RunOutcome::Succeeded, None),
+        Err(f) => (job.claim_outcome(f.outcome), Some(f.stage)),
+    };
+    // 只认最终胜出的原因：超时后迟到的取消不能把本次结果从超时改写成取消。
+    let was_cancelled = outcome == RunOutcome::Cancelled;
+    let (events, summary) = {
+        let mut log = lock(&job.events);
+        let _ = log.push(RunEvent::Terminal {
+            run_id: job.run_id,
+            outcome,
+            stage,
+            elapsed_ms,
+        });
+        (
+            log.events().copied().collect(),
+            EventSummary::from_log(&log),
+        )
+    };
+    finish_run_audit(job, outcome, stage, elapsed_ms);
     let counts = result.as_ref().err().map(|f| f.strike).unwrap_or(false);
     // 三振按**包 id** 记：同一包任一命令连续失败都是包坏了，整包隔离。
-    let isolated_now = record_outcome(package_id, result.is_ok(), cancelled(job), counts);
+    let isolated_now = record_outcome(package_id, result.is_ok(), was_cancelled, counts);
     if isolated_now {
         log::warn!(
             "插件 {package_id} 连续失败 {} 次，已推入隔离队列",
@@ -556,12 +1348,16 @@ fn finish(
     }
     if let Err(f) = &result {
         log::warn!(
-            "插件 {package_id} 调用失败（{}）：{}",
+            "插件 {package_id} 调用失败（{}，run_id={} outcome={} stage={} elapsed_ms={}）：{}",
             if f.strike {
                 "计入隔离"
             } else {
                 "设计内拒绝，不记账"
             },
+            job.run_id.0,
+            outcome.as_str(),
+            f.stage.as_str(),
+            elapsed_ms,
             f.text
         );
     }
@@ -575,14 +1371,26 @@ fn finish(
         q.drain(..drop_n);
     }
     q.push(JobOutcome {
+        run_id: job.run_id,
+        kind: job.kind,
+        plugin_id: job
+            .audit
+            .get()
+            .map(|c| c.plugin_id.clone())
+            .unwrap_or_else(|| package_id.to_string()),
         plugin: name,
         id: id.to_string(),
         target,
         origin,
-        result: result.map_err(|f| f.text),
+        result,
         // 与三振同一个取消位口径：用户取消过的调用如实记账，
         // runtime 对它静默（不 toast、不移卡）。
-        cancelled: cancelled(job),
+        cancelled: was_cancelled,
+        outcome,
+        stage,
+        elapsed_ms,
+        events,
+        summary,
     });
 }
 
@@ -638,7 +1446,7 @@ fn split_for(jobs: Vec<JobOutcome>, origin: usize) -> (Vec<JobOutcome>, Vec<JobO
 }
 
 /// 起插件进程并纳入 Job Object。返回 pid（accept 的 PID 校验用）。
-fn spawn_plugin(ext: &Extension, pipe_name: &str, job: &JobHandle) -> Result<u32, String> {
+fn spawn_plugin(ext: &Extension, pipe_name: &str, job: &JobHandle) -> Result<u32, Failure> {
     let mut args = ext.manifest.args.clone();
     args.push("--rupix-pipe".into());
     args.push(pipe_name.to_string());
@@ -646,8 +1454,13 @@ fn spawn_plugin(ext: &Extension, pipe_name: &str, job: &JobHandle) -> Result<u32
     // 回插件自己声明的版本（宿主在 MIN..=MAX 内接受了它），不硬塞宿主最新版。
     args.push(ext.manifest.protocol.to_string());
     let entry = ext.dir.join(&ext.manifest.entry);
-    let child = process::spawn_logged(&entry, &args, &ext.dir, &ext.manifest.id)
-        .map_err(|e| format!("启动插件失败：{e}"))?;
+    let child = process::spawn_logged(&entry, &args, &ext.dir, &ext.manifest.id).map_err(|e| {
+        Failure::new(
+            RunOutcome::TransportError,
+            RunStage::Launch,
+            format!("启动插件失败：{e}"),
+        )
+    })?;
     let pid = child.pid();
     // 进程组兜底：宿主异常退出时内核杀整组子进程。失败只降级（记 warn 继续），
     // 不让一层额外保护挡住正常调用。
@@ -668,15 +1481,20 @@ fn accept_plugin(
     pipe_name: &str,
     expected_pid: u32,
     job: &JobHandle,
-) -> Result<pipe::Connection, String> {
-    let server =
-        pipe::PipeServer::create(pipe_name).map_err(|e| format!("创建插件管道失败：{e}"))?;
+) -> Result<pipe::Connection, Failure> {
+    let server = pipe::PipeServer::create(pipe_name).map_err(|e| {
+        Failure::new(
+            RunOutcome::TransportError,
+            RunStage::Connect,
+            format!("创建插件管道失败：{e}"),
+        )
+    })?;
     // 唤醒凭据先登记，再起会阻塞的线程（M25）：反过来写就留出一段"取消无处落地"的空窗，
     // 那一拍里的取消既叫不醒线程（它还没进 `ConnectNamedPipe`）、也没名字可自连。
     *lock(&job.accept_pipe) = Some(pipe_name.to_string());
     if cancelled(job) {
         *lock(&job.accept_pipe) = None;
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::Connect));
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -688,25 +1506,32 @@ fn accept_plugin(
             // 超时/取消：自连把那次等待顶开——worker 随后返回，它的 `Drop` 关句柄、
             // 线程自己走掉。不顶开 = 每失败一次泄漏一个阻塞线程 + 一枚打开的管道句柄
             // （§七 退出路径阻塞的同族问题）。
+            let outcome = job.claim_outcome(RunOutcome::Timeout);
             wake_accept(job);
-            return Err(if cancelled(job) {
-                "已取消".into()
+            return Err(if outcome == RunOutcome::Cancelled {
+                Failure::cancelled(RunStage::Connect)
             } else {
-                "插件连接管道超时".into()
+                Failure::new(outcome, RunStage::Connect, "插件连接管道超时")
             });
         }
     };
     // 到这儿这次等待已经结束了（连接成功，或 worker 自己带着错误返回）：凭据作废。
     *lock(&job.accept_pipe) = None;
     let conn = waited.map_err(|e| {
-        if cancelled(job) {
-            "已取消".to_string()
+        let outcome = job.claim_outcome(RunOutcome::TransportError);
+        if outcome == RunOutcome::Cancelled {
+            Failure::cancelled(RunStage::Connect)
         } else {
-            format!("插件未连接管道：{e}")
+            Failure::new(outcome, RunStage::Connect, format!("插件未连接管道：{e}"))
         }
     })?;
     if conn.client_pid() != expected_pid {
-        return Err("插件管道被陌生进程连接，已拒绝".into());
+        let outcome = job.claim_outcome(RunOutcome::ProtocolError);
+        return Err(Failure::new(
+            outcome,
+            RunStage::Connect,
+            "插件管道被陌生进程连接，已拒绝",
+        ));
     }
     Ok(conn)
 }
@@ -720,7 +1545,7 @@ fn spawn_then_accept(
     ext: &Extension,
     pipe_name: &str,
     job: &JobHandle,
-) -> Result<pipe::Connection, String> {
+) -> Result<pipe::Connection, Failure> {
     let pid = spawn_plugin(ext, pipe_name, job)?;
     accept_plugin(pipe_name, pid, job).inspect_err(|_| kill_child(job))
 }
@@ -760,7 +1585,8 @@ fn run_command(
     image_path: Option<PathBuf>,
     selection: Option<Selection>,
     image: Option<Outgoing>,
-    job: &JobHandle,
+    job: &Arc<JobHandle>,
+    host_side_effects: bool,
 ) -> Result<JobOutput, Failure> {
     let mut req = Request::new(ext.run_key.clone(), "run", ext.manifest.protocol);
     // WinRT StorageFile 只接受绝对路径；相对路径按**宿主**当前目录解析（不是插件目录）。
@@ -778,7 +1604,8 @@ fn run_command(
     //   老插件（只要路径的那种）行为因此完全是子集。
     let _shm = match image {
         Some(out) => {
-            let (reference, shm) = publish_image(out.px.width, out.px.height, &out.px.rgba)?;
+            let (reference, shm) = publish_image(out.px.width, out.px.height, &out.px.rgba)
+                .map_err(|e| Failure::new(RunOutcome::HostError, RunStage::PrepareInput, e))?;
             req.image = Some(reference);
             // 原图尺寸 + 步长：插件据此算"这份像素覆盖原图多少"，报告才可能诚实。
             req.source = Some(out.px.natural);
@@ -791,8 +1618,10 @@ fn run_command(
     attach_settings(ext, &mut req);
     let resp = run_action(ext, req, false, job)?;
 
-    // 设置写回（能力最小化）：只有声明 `settings.write` 的插件能让宿主落盘。
-    persist_settings(ext, &resp);
+    // 设置写回（能力最小化）：只有声明 `settings.write` 的插件能让宿主落盘；无头调用不产生副作用。
+    if host_side_effects {
+        persist_settings(ext, &resp);
+    }
 
     // 只回结构化 `outputs`、没给 `text` 的插件：不许把「完成」这类占位词写进
     // 用户剪贴板（旧实现会覆盖用户原有剪贴板内容，见 2026-11-24 审计 M26）。
@@ -801,29 +1630,45 @@ fn run_command(
     // 剪贴板（能力最小化）：只有声明 `clipboard.write` 的插件，宿主才把结果
     // 自动写进系统剪贴板（OCR 类插件的常见诉求）。写失败只 warn——
     // 结果已经在结果窗里了，剪贴板写不进去不是这次调用的失败。
-    let copied = if had_text && ext.manifest.has_capability(Capability::ClipboardWrite) {
-        match crate::platform::clipboard::copy_text(&text) {
-            Ok(()) => {
-                log::info!("插件 {} 的结果已写入剪贴板", ext.manifest.id);
-                true
+    let copied =
+        if host_side_effects && had_text && ext.manifest.has_capability(Capability::ClipboardWrite)
+        {
+            match crate::platform::clipboard::copy_text(&text) {
+                Ok(()) => {
+                    log::info!("插件 {} 的结果已写入剪贴板", ext.manifest.id);
+                    record_host_action(
+                        Some(job.run_id.0),
+                        &ext.manifest.id,
+                        HostActionKind::ClipboardWrite,
+                        true,
+                        None,
+                    );
+                    true
+                }
+                Err(e) => {
+                    log::warn!("插件 {} 的结果没能写入剪贴板：{e}", ext.manifest.id);
+                    record_host_action(
+                        Some(job.run_id.0),
+                        &ext.manifest.id,
+                        HostActionKind::ClipboardWrite,
+                        false,
+                        Some(e),
+                    );
+                    false
+                }
             }
-            Err(e) => {
-                log::warn!("插件 {} 的结果没能写入剪贴板：{e}", ext.manifest.id);
-                false
-            }
-        }
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     // 打开动作（能力最小化）：插件没声明对应能力就**根本不看**这两个字段。
     // URL 只认 http/https；图片的 base64 解不出就只记 warn——结果窗里的文本照样给。
-    let open_url = if ext.manifest.has_capability(Capability::OpenUrl) {
+    let open_url = if host_side_effects && ext.manifest.has_capability(Capability::OpenUrl) {
         resp.open_url
             .filter(|u| crate::platform::shell::is_openable_url(u))
     } else {
         None
     };
-    let open_image = if ext.manifest.has_capability(Capability::OpenFile) {
+    let open_image = if host_side_effects && ext.manifest.has_capability(Capability::OpenFile) {
         match resp.open_image {
             Some((ext_name, data)) => match crate::core::b64::decode(&data) {
                 Ok(bytes) => Some((ext_name, bytes)),
@@ -856,7 +1701,7 @@ fn run_command(
 ///
 /// 交互形态与编辑型一致：**不设响应超时**——用户在插件的设置窗口里待多久都行，
 /// 取消走插件菜单。回传的设置照旧合并落盘（`persist_settings`）。
-fn run_settings(ext: &Extension, job: &JobHandle) -> Result<JobOutput, Failure> {
+fn run_settings(ext: &Extension, job: &Arc<JobHandle>) -> Result<JobOutput, Failure> {
     let mut req = Request::new(ext.run_key.clone(), "settings", ext.manifest.protocol);
     attach_settings(ext, &mut req);
     let resp = run_action(ext, req, true, job)?;
@@ -864,6 +1709,126 @@ fn run_settings(ext: &Extension, job: &JobHandle) -> Result<JobOutput, Failure> 
         persist_settings(ext, &resp);
     }
     Ok(JobOutput::Settings)
+}
+
+/// 发一帧请求、收一帧响应，并把失败精确落到发送/接收/解码阶段。
+fn exchange_response(conn: &mut pipe::Connection, body: &[u8]) -> Result<Response, Failure> {
+    conn.write_frame(body).map_err(|e| {
+        Failure::new(
+            RunOutcome::TransportError,
+            RunStage::Send,
+            format!("插件响应无效：{e}"),
+        )
+    })?;
+    let bytes = conn.read_frame().map_err(|e| {
+        Failure::new(
+            RunOutcome::TransportError,
+            RunStage::ReceiveResponse,
+            format!("插件响应无效：{e}"),
+        )
+    })?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        Failure::new(
+            RunOutcome::ProtocolError,
+            RunStage::DecodeResponse,
+            format!("插件响应无效：响应不是 UTF-8：{e}"),
+        )
+    })?;
+    Response::parse(&text).map_err(|e| {
+        Failure::new(
+            RunOutcome::ProtocolError,
+            RunStage::DecodeResponse,
+            format!("插件响应无效：{e}"),
+        )
+    })
+}
+
+#[derive(Debug)]
+enum ResponseFrame {
+    Event(PluginEvent),
+    Final(Response),
+}
+
+/// 一帧只能有一个身份：事件帧夹带 `ok` 就是混帧，拒绝比猜哪个字段生效更安全。
+fn classify_response_frame(text: &str) -> Result<ResponseFrame, Failure> {
+    let fail = |detail: String| {
+        Failure::new(
+            RunOutcome::ProtocolError,
+            RunStage::DecodeResponse,
+            format!("插件响应无效：{detail}"),
+        )
+    };
+    let root = crate::core::json::parse(text).map_err(|e| fail(format!("JSON 解析失败：{e}")))?;
+    let has_event = root.get("event").and_then(|v| v.as_str()).is_some();
+    let has_terminal = root.get("ok").and_then(|v| v.as_bool()).is_some();
+    if has_event && has_terminal {
+        return Err(fail("事件帧与终局响应混帧".to_string()));
+    }
+    if has_event {
+        let event = parse_plugin_event(text).ok_or_else(|| fail("事件帧字段不合法".to_string()))?;
+        Ok(ResponseFrame::Event(event))
+    } else {
+        let response = Response::parse(text).map_err(fail)?;
+        Ok(ResponseFrame::Final(response))
+    }
+}
+
+/// 命令型插件的多帧收包：事件帧喂同源事件流，第一帧非事件帧仍按老响应解析。
+fn exchange_response_with_events(
+    conn: &mut pipe::Connection,
+    body: &[u8],
+    job: &JobHandle,
+) -> Result<Response, Failure> {
+    conn.write_frame(body).map_err(|e| {
+        Failure::new(
+            RunOutcome::TransportError,
+            RunStage::Send,
+            format!("插件响应无效：{e}"),
+        )
+    })?;
+    let mut cancel_frame_sent = false;
+    let mut ack_seen = false;
+    const MAX_EVENT_FRAMES: usize = 64;
+    for _ in 0..MAX_EVENT_FRAMES {
+        let bytes = conn.read_frame().map_err(|e| {
+            Failure::new(
+                RunOutcome::TransportError,
+                RunStage::ReceiveResponse,
+                format!("插件响应无效：{e}"),
+            )
+        })?;
+        let text = String::from_utf8(bytes).map_err(|e| {
+            Failure::new(
+                RunOutcome::ProtocolError,
+                RunStage::DecodeResponse,
+                format!("插件响应无效：响应不是 UTF-8：{e}"),
+            )
+        })?;
+        match classify_response_frame(&text)? {
+            ResponseFrame::Event(event) => {
+                if matches!(event, PluginEvent::CancelAck(_)) {
+                    ack_seen = true;
+                }
+                if !ack_seen {
+                    note_plugin_event(job, event);
+                }
+                if cancelled(job) && !cancel_frame_sent {
+                    if let Err(e) = conn.write_frame(CANCEL_REQUEST_FRAME.as_bytes()) {
+                        log::warn!("[plugin-event] cancel_request 写入失败：{e}");
+                    } else {
+                        cancel_frame_sent = true;
+                    }
+                }
+                continue;
+            }
+            ResponseFrame::Final(response) => return Ok(response),
+        }
+    }
+    Err(Failure::new(
+        RunOutcome::ProtocolError,
+        RunStage::DecodeResponse,
+        format!("插件事件帧超过 {MAX_EVENT_FRAMES} 条"),
+    ))
 }
 
 /// 一次「起进程 → 连管道 → 发一帧 → 收一帧」的公共骨架。
@@ -874,48 +1839,58 @@ fn run_action(
     ext: &Extension,
     req: Request,
     interactive: bool,
-    job: &JobHandle,
+    job: &Arc<JobHandle>,
 ) -> Result<Response, Failure> {
     let pname = pipe_name(&ext.run_key);
     let mut conn = spawn_then_accept(ext, &pname, job)?;
     if cancelled(job) {
         kill_child(job);
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::Send));
     }
+    note_progress(job, 40, 100);
+    note_heartbeat(job);
     let body = req.to_json();
 
     let (tx_resp, rx_resp) = mpsc::channel();
+    let event_job = Arc::clone(job);
     let _io_worker = std::thread::spawn(move || {
-        let result = conn
-            .write_frame(body.as_bytes())
-            .and_then(|()| conn.read_frame())
-            .and_then(|b| String::from_utf8(b).map_err(|e| format!("响应不是 UTF-8：{e}")))
-            .and_then(|s| Response::parse(&s));
+        let result = exchange_response_with_events(&mut conn, body.as_bytes(), &event_job);
         let _ = tx_resp.send(result);
     });
 
     // 响应超时由插件自己声明（manifest.timeout_ms，缺省 30s，上限 30 分钟）：
     // 宿主不替插件猜它要跑多久——猜短了腰斩，猜长了干等。
     let timeout = ext.manifest.response_timeout();
+    note_progress(job, 60, 100);
     let resp = if interactive {
         // 交互任务：取消走插件菜单（杀进程断管道，这条 recv 随即返回错误）。
         match rx_resp.recv() {
             Ok(r) => r,
             Err(_) => {
                 kill_child(job);
-                return Err("插件响应通道已断".into());
+                return Err(Failure::new(
+                    RunOutcome::HostError,
+                    RunStage::ReceiveResponse,
+                    "插件响应通道已断",
+                ));
             }
         }
     } else {
         match rx_resp.recv_timeout(timeout) {
             Ok(r) => r,
             Err(_) => {
+                // 先认领超时原因，再杀进程处理善后：善后期间迟到的取消不能翻案。
+                let outcome = job.claim_outcome(RunOutcome::Timeout);
                 // 终止子进程会断开管道，io_worker 的 read 随之返回并退出线程。
                 kill_child(job);
-                return Err(if cancelled(job) {
-                    "已取消".into()
+                return Err(if outcome == RunOutcome::Cancelled {
+                    Failure::cancelled(RunStage::AwaitResponse)
                 } else {
-                    format!("插件响应超时（{} 秒）", timeout.as_secs()).into()
+                    Failure::new(
+                        outcome,
+                        RunStage::AwaitResponse,
+                        format!("插件响应超时（{} 秒）", timeout.as_secs()),
+                    )
                 });
             }
         }
@@ -923,14 +1898,15 @@ fn run_action(
     let resp = match resp {
         Ok(r) => r,
         Err(e) => {
+            let outcome = job.claim_outcome(e.outcome);
             kill_child(job);
-            return Err(if cancelled(job) {
-                "已取消".into()
-            } else {
-                format!("插件响应无效：{e}").into()
-            });
+            if outcome == RunOutcome::Cancelled {
+                return Err(Failure::cancelled(e.stage));
+            }
+            return Err(Failure::new(outcome, e.stage, e.text));
         }
     };
+    note_progress(job, 90, 100);
 
     // 收尾：给 2s 自然退出，仍活着就终止；取消过的这步是幂等的。
     if let Some(c) = lock(&job.child).as_mut() {
@@ -940,13 +1916,15 @@ fn run_action(
     }
 
     if cancelled(job) {
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::Commit));
     }
     if !resp.ok {
         // ★ 这是**插件按协议回的答复**，不是它坏了：只出提示，不记三振。
-        return Err(Failure::reported(
-            resp.error.unwrap_or_else(|| "插件返回失败".into()),
-        ));
+        let failure = Failure::reported(resp.error.unwrap_or_else(|| "插件返回失败".into()));
+        return Err(match job.claim_outcome(failure.outcome) {
+            RunOutcome::Cancelled => Failure::cancelled(failure.stage),
+            _ => failure,
+        });
     }
     Ok(resp)
 }
@@ -979,7 +1957,11 @@ fn publish_image(
     Ok((reference, shm))
 }
 
-fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobOutput, Failure> {
+fn run_editor(
+    ext: &Extension,
+    image: ForPlugin,
+    job: &Arc<JobHandle>,
+) -> Result<JobOutput, Failure> {
     let ForPlugin {
         path: image_path,
         width: w,
@@ -990,16 +1972,17 @@ fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobO
         natural: _,
     } = image;
     // 宿主建可读写映射（P0.1b-1 底座），写进当前解码档的整图像素（屏上朝向那一份）。
-    let (reference, _shm) = publish_image(w, h, &rgba)?;
+    let (reference, _shm) = publish_image(w, h, &rgba)
+        .map_err(|e| Failure::new(RunOutcome::HostError, RunStage::PrepareInput, e))?;
     if cancelled(job) {
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::PrepareInput));
     }
 
     let pname = pipe_name(&ext.run_key);
     let mut conn = spawn_then_accept(ext, &pname, job)?;
     if cancelled(job) {
         kill_child(job);
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::Send));
     }
 
     let mut req = Request::new(ext.run_key.clone(), "run", ext.manifest.protocol);
@@ -1010,31 +1993,39 @@ fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobO
     attach_settings(ext, &mut req);
 
     let (tx_resp, rx_resp) = mpsc::channel();
+    let body = req.to_json();
     let _io_worker = std::thread::spawn(move || {
-        let result = conn
-            .write_frame(req.to_json().as_bytes())
-            .and_then(|()| conn.read_frame())
-            .and_then(|b| String::from_utf8(b).map_err(|e| format!("响应不是 UTF-8：{e}")))
-            .and_then(|s| Response::parse(&s))
+        let result = (|| -> Result<(Response, Option<Vec<u8>>), Failure> {
+            let r = exchange_response(&mut conn, body.as_bytes())?;
             // 在 worker 里打开插件回传的映射并**当场拷出像素**：SharedImage 内含
             // 裸指针不能跨线程，映射对象随 worker 里的句柄存活到拷贝完成。
-            .and_then(|r| match &r.image {
+            match &r.image {
                 Some(img) => {
-                    let shm = shared_mem::SharedImage::open(&img.name)
-                        .map_err(|e| format!("读取编辑结果失败：{e}"))?;
+                    let shm = shared_mem::SharedImage::open(&img.name).map_err(|e| {
+                        Failure::new(
+                            RunOutcome::PayloadRejected,
+                            RunStage::ValidateResponse,
+                            format!("插件响应无效：读取编辑结果失败：{e}"),
+                        )
+                    })?;
                     if shm.width() != w || shm.height() != h {
-                        return Err(format!(
-                            "编辑结果尺寸 {}×{} 与送入 {}×{} 不一致，已拒绝",
-                            shm.width(),
-                            shm.height(),
-                            w,
-                            h
+                        return Err(Failure::new(
+                            RunOutcome::PayloadRejected,
+                            RunStage::ValidateResponse,
+                            format!(
+                                "插件响应无效：编辑结果尺寸 {}×{} 与送入 {}×{} 不一致，已拒绝",
+                                shm.width(),
+                                shm.height(),
+                                w,
+                                h
+                            ),
                         ));
                     }
                     Ok((r, Some(shm.pixels().to_vec())))
                 }
                 None => Ok((r, None)),
-            });
+            }
+        })();
         let _ = tx_resp.send(result);
     });
 
@@ -1043,33 +2034,50 @@ fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobO
     // 通道，内层是 worker 的 Result。
     let payload = match rx_resp.recv() {
         Ok(p) => p,
-        Err(_) => return Err("插件响应通道已断".into()),
+        Err(_) => {
+            return Err(Failure::new(
+                RunOutcome::HostError,
+                RunStage::ReceiveResponse,
+                "插件响应通道已断",
+            ));
+        }
     };
     let (resp, edited) = match payload {
         Ok(pair) => pair,
         Err(e) => {
             kill_child(job);
-            return Err(if cancelled(job) {
-                "已取消".into()
-            } else {
-                format!("插件响应无效：{e}").into()
-            });
+            if cancelled(job) {
+                return Err(Failure::cancelled(e.stage));
+            }
+            return Err(e);
         }
     };
     let edited = match (&resp.image, edited) {
         (Some(_), Some(px)) if !px.is_empty() => px,
         (Some(_), _) => {
             kill_child(job);
-            return Err("编辑型插件回传了空图像".into());
+            return Err(Failure::new(
+                RunOutcome::PayloadRejected,
+                RunStage::ValidateResponse,
+                "编辑型插件回传了空图像",
+            ));
         }
         (None, _) => {
             kill_child(job);
             return Err(if cancelled(job) {
-                "已取消".into()
+                Failure::cancelled(RunStage::ValidateResponse)
+            } else if let Some(error) = resp.error {
+                Failure::new(
+                    RunOutcome::PluginReportedFailure,
+                    RunStage::ValidateResponse,
+                    error,
+                )
             } else {
-                resp.error
-                    .unwrap_or_else(|| "编辑型插件未回传图像".into())
-                    .into()
+                Failure::new(
+                    RunOutcome::PayloadRejected,
+                    RunStage::ValidateResponse,
+                    "编辑型插件未回传图像",
+                )
             });
         }
     };
@@ -1082,7 +2090,7 @@ fn run_editor(ext: &Extension, image: ForPlugin, job: &JobHandle) -> Result<JobO
     }
 
     if cancelled(job) {
-        return Err("已取消".into());
+        return Err(Failure::cancelled(RunStage::Commit));
     }
     if !resp.ok {
         return Err(Failure::reported(
@@ -1289,9 +2297,12 @@ mod tests {
     #[test]
     fn register_is_exclusive_and_deregisters() {
         let id = "test.register.exclusive";
-        let _job = register(id).expect("首次注册应成功");
+        let _job = register(id, RunKind::Command).expect("首次注册应成功");
         assert!(is_running(id));
-        assert!(register(id).is_err(), "同 id 二次注册必须被拒");
+        assert!(
+            register(id, RunKind::Command).is_err(),
+            "同 id 二次注册必须被拒"
+        );
         assert!(cancel(id), "取消在跑的任务应返回 true");
         assert!(!is_running(id), "取消即摘除运行标记");
         assert!(!cancel(id), "重复取消是无害 no-op");
@@ -1303,7 +2314,7 @@ mod tests {
     #[test]
     fn a_registered_pipe_is_the_only_wake_target() {
         let id = "test.accept.wake-target";
-        let job = register(id).expect("register");
+        let job = register(id, RunKind::Command).expect("register");
         assert!(!wake_accept(&job), "还没登记管道时无处可唤醒");
 
         // 按生产次序来一遍：建管道 → 登记 → 起跑 accept → 取消。
@@ -1358,9 +2369,9 @@ mod tests {
     #[test]
     fn audit_old_finish_keeps_restarted_job_registered() {
         let id = "test.audit.restart";
-        let old = register(id).expect("old task");
+        let old = register(id, RunKind::Command).expect("old task");
         assert!(cancel(id));
-        let new = register(id).expect("cancel permits immediate restart");
+        let new = register(id, RunKind::Command).expect("cancel permits immediate restart");
         finish(
             id,
             "test.package",
@@ -1373,7 +2384,7 @@ mod tests {
         let remains = lock(running())
             .get(id)
             .is_some_and(|job| Arc::ptr_eq(job, &new));
-        let exclusive = register(id).is_err();
+        let exclusive = register(id, RunKind::Command).is_err();
         let outcomes = poll();
         let can_cancel_new = cancel(id);
         assert!(remains, "old finish must not remove the replacement task");
@@ -1389,9 +2400,9 @@ mod tests {
     #[test]
     fn audit_old_deregister_keeps_restarted_job_registered() {
         let id = "test.audit.deregister";
-        let old = register(id).expect("old task");
+        let old = register(id, RunKind::Command).expect("old task");
         assert!(cancel(id));
-        let new = register(id).expect("replacement task");
+        let new = register(id, RunKind::Command).expect("replacement task");
         deregister(id, &old);
         let remains = lock(running())
             .get(id)
@@ -1410,7 +2421,7 @@ mod tests {
     #[test]
     fn finish_records_cancelled_flag_on_outcome() {
         let quiet_id = "test.outcome.quiet";
-        let quiet = register(quiet_id).expect("非取消路径：注册一个任务");
+        let quiet = register(quiet_id, RunKind::Command).expect("非取消路径：注册一个任务");
         finish(
             quiet_id,
             "test.package.outcome.quiet",
@@ -1426,7 +2437,7 @@ mod tests {
         );
 
         let stopped_id = "test.outcome.cancelled";
-        let stopped = register(stopped_id).expect("取消路径：注册一个任务");
+        let stopped = register(stopped_id, RunKind::Command).expect("取消路径：注册一个任务");
         assert!(cancel(stopped_id), "先置取消位再收尾");
         finish(
             stopped_id,
@@ -1499,12 +2510,20 @@ mod tests {
     #[test]
     fn outcomes_route_to_originating_window_only() {
         let mk = |id: &str, origin: usize| JobOutcome {
+            run_id: RunId(1),
+            kind: RunKind::Command,
+            plugin_id: "test.package".into(),
             plugin: "p".into(),
             id: id.into(),
             target: None,
             origin,
             result: Err("x".into()),
             cancelled: false,
+            outcome: RunOutcome::HostError,
+            stage: Some(RunStage::Unknown),
+            elapsed_ms: 0,
+            events: Vec::new(),
+            summary: None,
         };
         let jobs = vec![mk("a1", 11), mk("a2", 11), mk("b1", 22), mk("s0", 0)];
 
@@ -1531,8 +2550,268 @@ mod tests {
         assert!(!mine_b.iter().any(|j| j.id == "s0"));
     }
 
+    #[test]
+    fn run_ids_are_host_issued_per_call_and_carry_kind() {
+        let a_id = "test.runid.a";
+        let b_id = "test.runid.b";
+        let a = register(a_id, RunKind::Command).expect("first run");
+        let b = register(b_id, RunKind::Editor).expect("second run");
+        assert_ne!(a.run_id, b.run_id, "每次运行必须新发身份");
+        assert_eq!(a.kind, RunKind::Command);
+        assert_eq!(b.kind, RunKind::Editor);
+        assert!(cancel(a_id));
+        let again = register(a_id, RunKind::Command).expect("same run_key after cancel");
+        assert_ne!(again.run_id, a.run_id, "复用 run_key 不能复用上次的 RunId");
+        assert!(cancel(a_id));
+        assert!(cancel(b_id));
+    }
+
+    #[test]
+    fn finish_keeps_outcome_and_stage_separate_from_display_text() {
+        let ok_id = "test.outcome.ok";
+        let ok = register(ok_id, RunKind::Settings).expect("ok job");
+        finish(
+            ok_id,
+            "test.package.outcome.ok",
+            "ok".into(),
+            &ok,
+            None,
+            0,
+            Ok(JobOutput::Settings),
+        );
+
+        let reported_id = "test.outcome.reported";
+        let reported_job = register(reported_id, RunKind::Command).expect("reported job");
+        finish(
+            reported_id,
+            "test.package.outcome.reported",
+            "reported".into(),
+            &reported_job,
+            None,
+            0,
+            Err(Failure::reported("这图我不处理")),
+        );
+
+        let timeout_id = "test.outcome.timeout";
+        let timeout_job = register(timeout_id, RunKind::Command).expect("timeout job");
+        finish(
+            timeout_id,
+            "test.package.outcome.timeout",
+            "timeout".into(),
+            &timeout_job,
+            None,
+            0,
+            Err(Failure::new(
+                RunOutcome::Timeout,
+                RunStage::AwaitResponse,
+                "插件响应超时（30 秒）",
+            )),
+        );
+
+        let cancelled_id = "test.outcome.cancelled.structured";
+        let cancelled_job = register(cancelled_id, RunKind::Command).expect("cancelled job");
+        assert!(cancel(cancelled_id));
+        finish(
+            cancelled_id,
+            "test.package.outcome.cancelled.structured",
+            "cancelled".into(),
+            &cancelled_job,
+            None,
+            0,
+            Err(Failure::new(
+                RunOutcome::TransportError,
+                RunStage::ReceiveResponse,
+                "插件响应无效：pipe closed",
+            )),
+        );
+
+        let outcomes = poll();
+        let find = |id: &str| {
+            outcomes
+                .iter()
+                .find(|o| o.id == id)
+                .expect("finished job must be queued")
+        };
+        let ok_got = find(ok_id);
+        assert_eq!(ok_got.outcome, RunOutcome::Succeeded);
+        assert_eq!(ok_got.stage, None);
+        assert_eq!(ok_got.kind, RunKind::Settings);
+        assert!(!ok_got.cancelled);
+
+        let reported_got = find(reported_id);
+        assert_eq!(reported_got.outcome, RunOutcome::PluginReportedFailure);
+        assert_eq!(reported_got.stage, Some(RunStage::ValidateResponse));
+        let reported_err = reported_got.result.as_ref().expect_err("failure");
+        assert!(!reported_err.strike);
+        assert_eq!(reported_err.text, "这图我不处理");
+
+        let timeout_got = find(timeout_id);
+        assert_eq!(timeout_got.outcome, RunOutcome::Timeout);
+        assert_eq!(timeout_got.stage, Some(RunStage::AwaitResponse));
+        assert!(!timeout_got.cancelled);
+
+        let cancelled_got = find(cancelled_id);
+        assert_eq!(cancelled_got.outcome, RunOutcome::Cancelled);
+        assert_eq!(cancelled_got.stage, Some(RunStage::ReceiveResponse));
+        assert!(cancelled_got.cancelled);
+    }
+
+    #[test]
+    fn first_observed_cause_wins_over_late_cancel() {
+        let timeout_first = "test.cause.timeout-first";
+        let j = register(timeout_first, RunKind::Command).expect("timeout-first job");
+        assert_eq!(j.claim_outcome(RunOutcome::Timeout), RunOutcome::Timeout);
+        assert!(cancel(timeout_first), "超时后迟到的取消请求仍然会收拾进程");
+        finish(
+            timeout_first,
+            "test.package.cause.timeout-first",
+            "timeout-first".into(),
+            &j,
+            None,
+            0,
+            Err(Failure::new(
+                RunOutcome::Timeout,
+                RunStage::AwaitResponse,
+                "插件响应超时（30 秒）",
+            )),
+        );
+
+        let cancel_first = "test.cause.cancel-first";
+        let j2 = register(cancel_first, RunKind::Command).expect("cancel-first job");
+        assert!(cancel(cancel_first));
+        assert_eq!(
+            j2.claim_outcome(RunOutcome::Timeout),
+            RunOutcome::Cancelled,
+            "取消先到，后到的超时不能翻案"
+        );
+        finish(
+            cancel_first,
+            "test.package.cause.cancel-first",
+            "cancel-first".into(),
+            &j2,
+            None,
+            0,
+            Err(Failure::new(
+                RunOutcome::Timeout,
+                RunStage::AwaitResponse,
+                "插件响应超时（30 秒）",
+            )),
+        );
+
+        let outcomes = poll();
+        let t = outcomes
+            .iter()
+            .find(|o| o.id == timeout_first)
+            .expect("timeout-first queued");
+        assert_eq!(t.outcome, RunOutcome::Timeout);
+        assert!(!t.cancelled, "超时后迟到取消不能把结果静默吞掉");
+        let c = outcomes
+            .iter()
+            .find(|o| o.id == cancel_first)
+            .expect("cancel-first queued");
+        assert_eq!(c.outcome, RunOutcome::Cancelled);
+        assert!(c.cancelled);
+    }
+
     /// M57 的另一半：解码点必须接在**这条**线程上（`run_command` 跑在 `start_*` 起的
     /// 后台线程里）。UI 那一侧的对偶断言在 `ui::info_panel::plugin_output`。
+    fn action_fixture(id: &str, run_key: &str, actions: &str) -> Extension {
+        use crate::core::ext::Manifest;
+        let manifest = Manifest::parse(&format!(
+            r#"{{"schema":1,"id":"{id}","name":"P","version":"1.0.0","protocol":2,
+                "min_host":"0.0.1","kind":"command","entry":"x.exe",
+                "capabilities":[],"platforms":["windows-x64"]{actions}}}"#
+        ))
+        .expect("动作夹具清单");
+        Extension {
+            manifest,
+            dir: PathBuf::new(),
+            enabled: true,
+            blocked: false,
+            isolated: false,
+            command_id: None,
+            display_name: "P".into(),
+            package_name: "P".into(),
+            run_key: run_key.into(),
+        }
+    }
+
+    #[test]
+    fn action_registry_generates_a_legacy_action_for_unannotated_commands() {
+        let ext = action_fixture("act.reg.legacy", "act.reg.legacy:main", "");
+        let registry = ActionRegistry::build(&[ext]);
+        let binding = registry
+            .lookup("act.reg.legacy:main")
+            .expect("旧命令仍按 run_key 可查");
+        assert!(binding.legacy, "无 actions 声明必须落到 legacy 兼容动作");
+        assert_eq!(binding.spec.id, "act.reg.legacy:main");
+        assert!(binding.supported);
+        assert!(registry.validate("act.reg.legacy:main", &[]).is_ok());
+        assert!(registry.lookup("act.reg.legacy.unknown").is_err());
+    }
+
+    #[test]
+    fn action_registry_rejects_session_execution_but_keeps_it_listed() {
+        let ext = action_fixture(
+            "act.reg.session",
+            "act.reg.session",
+            r#","actions":[{"id":"act.reg.session.run","version":1,"mode":"session",
+                "params":[],"inputs":[],"outputs":[]}]"#,
+        );
+        let registry = ActionRegistry::build(&[ext]);
+        assert_eq!(registry.bindings().len(), 1, "session 动作仍可发现");
+        let err = registry
+            .validate("act.reg.session.run", &[])
+            .expect_err("session 只解析、不执行");
+        assert_eq!(err.code, "unsupported");
+    }
+
+    #[test]
+    fn action_registry_validates_parameters_before_any_process_start() {
+        let ext = action_fixture(
+            "act.reg.params",
+            "act.reg.params",
+            r#","actions":[{"id":"act.reg.params.run","version":1,"mode":"once",
+                "params":[{"key":"level","label":"级别","type":"int","min":0,"max":9,"required":true}],
+                "inputs":[],"outputs":[]}]"#,
+        );
+        let registry = ActionRegistry::build(&[ext]);
+        let err = registry
+            .validate("act.reg.params.run", &[])
+            .expect_err("缺必填参数必须拒");
+        assert_eq!(err.code, "invalid_request");
+        let err = registry
+            .validate("act.reg.params.run", &[("level".into(), "10".into())])
+            .expect_err("越界必须拒");
+        assert_eq!(err.code, "invalid_request");
+        let values = registry
+            .validate("act.reg.params.run", &[("level".into(), "3".into())])
+            .expect("合法值应通过")
+            .1;
+        assert_eq!(values[0].1, crate::core::action::ParamValue::Int(3));
+    }
+
+    #[test]
+    fn action_dispatch_errors_map_run_outcomes_to_stable_codes() {
+        let err = ActionDispatchError::from_failure(&Failure::new(
+            RunOutcome::Timeout,
+            RunStage::AwaitResponse,
+            "插件响应超时",
+        ));
+        assert_eq!(err.code, "timeout");
+        let err = ActionDispatchError::from_failure(&Failure::reported("这图我不处理"));
+        assert_eq!(err.code, "rejected");
+    }
+
+    #[test]
+    fn mixed_event_and_terminal_frame_is_rejected() {
+        let mixed = r#"{"event":"progress","completed":1,"total":2,
+            "protocol":2,"ok":true,"text":"done"}"#;
+        let err = classify_response_frame(mixed).expect_err("混帧不能既当事件又当终局");
+        assert_eq!(err.outcome, RunOutcome::ProtocolError);
+        assert!(err.text.contains("混帧"), "{err}");
+    }
+
     #[test]
     fn outputs_are_decoded_before_the_result_leaves_this_thread() {
         let src = include_str!("run.rs");

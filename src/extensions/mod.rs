@@ -15,11 +15,17 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::core::ext::{Capability, DynamicHotkeys, Kind, Manifest, PluginHotkey};
 use crate::core::hotkey::{Hotkeys, KeyInput};
 
+/// 本地未打包开发目录：显式配置、发现合并与来源诊断。
+pub mod dev;
+/// 生成动作的扩展侧无窗口适配：把动作结果转成已校验资源，不写盘、不建窗。
+pub mod generator;
 /// 命令型插件的后台调用编排。
 pub mod install;
 /// 插件清单：本地读取、远程镜像与后台刷新。
 pub mod remote;
 pub mod run;
+/// 会话租约与已有清单/输出/设置到视图模型的只读投影（不建窗、不起进程）。
+pub mod session;
 /// 插件私有设置区（`plugins/<id>/settings.json`）。
 pub mod settings;
 pub use run::{
@@ -51,12 +57,27 @@ pub struct Extension {
     pub run_key: String,
 }
 
-/// 扫描默认已安装目录（exe 同级 `plugins/`），停用表与隔离表取自配置。
+/// 扫描默认已安装目录 + 显式配置的未打包开发目录，停用表与隔离表取自配置。
 ///
 /// 这是 `extensions_disabled` / `extensions_isolated` 的行为读者：设置页只负责写，
 /// 真正决定“用不用/放不放行”的是这里。UI 也得走这条，不允许自己另拼一份过滤。
+/// 开发目录默认空；启用后与正式目录同一套 manifest / 启停 / 隔离 / 版本裁决，只是
+/// 在设置页标注来源，不获得额外信任或能力。
 pub fn discover_configured(config: &crate::core::config::Config) -> Vec<Extension> {
-    discover(&config.extensions_disabled, &config.extensions_isolated)
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = crate::core::paths::plugin_dir() {
+        roots.push(root);
+    }
+    roots.extend(dev::roots(config));
+    // 同一物理根目录可能以相对/绝对不同拼法配进来：按规范路径去重，避免扫两遍。
+    // 保留原路径拼写给 Extension.dir（canonicalize 在 Windows 会加 `\\?\` 前缀）。
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())));
+    discover_in_many(
+        &roots,
+        &config.extensions_disabled,
+        &config.extensions_isolated,
+    )
 }
 
 /// 扫描默认已安装目录（exe 同级 `plugins/`）。
@@ -69,58 +90,61 @@ pub fn discover(disabled: &[String], isolated: &[String]) -> Vec<Extension> {
 
 /// 扫描指定根目录。坏 manifest 只记 warn 并跳过，不让一个坏包拖住整页。
 pub fn discover_in(root: &Path, disabled: &[String], isolated: &[String]) -> Vec<Extension> {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
+    discover_in_many(&[root.to_path_buf()], disabled, isolated)
+}
+
+/// 扫描多个根目录并做一次全局去重：开发目录与正式目录撞 id/版本时只留一版。
+fn discover_in_many(roots: &[PathBuf], disabled: &[String], isolated: &[String]) -> Vec<Extension> {
     let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(root) else {
             continue;
-        }
-        // 安装 staging / 系统垃圾目录不参与发现。
-        if dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with('.'))
-        {
-            continue;
-        }
-        match Manifest::from_dir(&dir) {
-            Ok(manifest) => {
-                // 目录名 ≠ 自述 id：照常列出（发现环节不许因为一个命名习惯把插件变没），
-                // 但要说出来——设置与卸载都按 id 找目录，这一枚的偏好会读不到。
-                if dir.file_name().and_then(|s| s.to_str()) != Some(manifest.id.as_str()) {
-                    log::warn!(
-                        "插件目录名与自述 id 不一致：{} ≠ {}（宿主按 id 找 settings.json 与卸载目标，这一枚的设置可能读不到）",
-                        dir.display(),
-                        manifest.id
-                    );
-                }
-                let enabled = !disabled.iter().any(|id| id == &manifest.id);
-                // `min_host` 门禁：宿主低于要求就拦在入口（发现照常，启动/菜单拒）。
-                let blocked =
-                    remote::version_cmp(crate::core::ext::HOST_VERSION, &manifest.min_host)
-                        == std::cmp::Ordering::Less;
-                // 三振隔离：连续失败的插件照列但入口关闭，设置页可解除。
-                let is_isolated = isolated.iter().any(|id| id == &manifest.id);
-                out.extend(expand_manifest(
-                    manifest,
-                    dir,
-                    enabled,
-                    blocked,
-                    is_isolated,
-                ));
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
             }
-            Err(e) => log::warn!("跳过扩展 {}：{e}", dir.display()),
+            // 安装 staging / 系统垃圾目录不参与发现。
+            if dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with('.'))
+            {
+                continue;
+            }
+            match Manifest::from_dir(&dir) {
+                Ok(manifest) => {
+                    // 目录名 ≠ 自述 id：照常列出（发现环节不许因为一个命名习惯把插件变没），
+                    // 但要说出来——设置与卸载都按 id 找目录，这一枚的偏好会读不到。
+                    if dir.file_name().and_then(|s| s.to_str()) != Some(manifest.id.as_str()) {
+                        log::warn!(
+                            "插件目录名与自述 id 不一致：{} ≠ {}（宿主按 id 找 settings.json 与卸载目标，这一枚的设置可能读不到）",
+                            dir.display(),
+                            manifest.id
+                        );
+                    }
+                    let enabled = !disabled.iter().any(|id| id == &manifest.id);
+                    let blocked =
+                        remote::version_cmp(crate::core::ext::HOST_VERSION, &manifest.min_host)
+                            == std::cmp::Ordering::Less;
+                    let is_isolated = isolated.iter().any(|id| id == &manifest.id);
+                    out.extend(expand_manifest(
+                        manifest,
+                        dir,
+                        enabled,
+                        blocked,
+                        is_isolated,
+                    ));
+                }
+                Err(e) => log::warn!("跳过扩展 {}：{e}", dir.display()),
+            }
         }
     }
     // 先按 (run_key, 目录) 排：同键内部也就确定了，不跟着 `read_dir` 的顺序漂。
     out.sort_by(|a, b| a.run_key.cmp(&b.run_key).then_with(|| a.dir.cmp(&b.dir)));
-    // **同 run_key 只留一版**（2026-10-29 m162，插件 id 改成裸短名的配套判据）：
-    // 与解码器 `refresh_catalog` 同一句话——版本高者赢，版本相同取目录字典序第一份。
-    // 这不是"防撞名保险"：两枚同键时旧代码会并排两行、停用表一次命中两枚、热键注册两次，
-    // 那是未定义状态；列表必须有唯一答案。落选的那份**不进列表**，日志点名两份路径与版本。
+    // **同 run_key 只留一版**：版本高者赢，版本相同取目录字典序第一份。
+    // 跨正式目录与开发目录也用同一判据，避免"开发机热键注册两次"这类未定义状态。
     let mut kept: Vec<Extension> = Vec::with_capacity(out.len());
     for e in out {
         if let Some(prev) = kept.last_mut() {
@@ -144,7 +168,36 @@ pub fn discover_in(root: &Path, disabled: &[String], isolated: &[String]) -> Vec
         }
         kept.push(e);
     }
+    for ext in &kept {
+        rebind_actions_for_winner(ext);
+    }
     kept
+}
+
+/// 去重之后再把动作表绑回胜者清单：败者即使后解析，也不能留下自己的动作。
+fn rebind_actions_for_winner(ext: &Extension) {
+    let path = ext.dir.join("manifest.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            log::warn!("重绑插件 {} 动作表失败：读 {e}", path.display());
+            return;
+        }
+    };
+    let root = match crate::core::json::parse(&text) {
+        Ok(root) => root,
+        Err(e) => {
+            log::warn!("重绑插件 {} 动作表失败：JSON {e}", path.display());
+            return;
+        }
+    };
+    let commands: Vec<String> = ext.manifest.commands.iter().map(|c| c.id.clone()).collect();
+    let command_ids = (!commands.is_empty()).then_some(commands.as_slice());
+    if let Err(e) =
+        crate::core::action::parse_and_store_actions(&root, &ext.manifest.id, command_ids)
+    {
+        log::warn!("重绑插件 {} 动作表失败：{e}", ext.run_key);
+    }
 }
 
 /// 把一份清单展开成运行时条目：schema 1 一条；schema 2 每个命令一条。
@@ -160,10 +213,14 @@ fn expand_manifest(
     isolated: bool,
 ) -> Vec<Extension> {
     if manifest.commands.is_empty() {
+        let shown = crate::core::text_safe::single_line_display(
+            &manifest.name,
+            crate::core::text_safe::DISPLAY_NAME_MAX_BYTES,
+        );
         return vec![Extension {
             run_key: manifest.id.clone(),
-            display_name: manifest.name.clone(),
-            package_name: manifest.name.clone(),
+            display_name: shown.clone(),
+            package_name: shown,
             command_id: None,
             manifest,
             dir,
@@ -173,7 +230,10 @@ fn expand_manifest(
         }];
     }
     let package_id = manifest.id.clone();
-    let package_name = manifest.name.clone();
+    let package_name = crate::core::text_safe::single_line_display(
+        &manifest.name,
+        crate::core::text_safe::DISPLAY_NAME_MAX_BYTES,
+    );
     manifest
         .commands
         .iter()
@@ -195,7 +255,13 @@ fn expand_manifest(
                 run_key: format!("{package_id}:{}", cmd.id),
                 // 菜单 / 设置窗显示「包名 · 命令名」：两个不同包的同名命令（都叫
                 // 「体检」）在快捷键页 / toast 里必须分得开（2026-11-24 审计 M27）。
-                display_name: format!("{package_name} · {}", cmd.name),
+                display_name: format!(
+                    "{package_name} · {}",
+                    crate::core::text_safe::single_line_display(
+                        &cmd.name,
+                        crate::core::text_safe::DISPLAY_NAME_MAX_BYTES,
+                    )
+                ),
                 package_name: package_name.clone(),
                 command_id: Some(cmd.id.clone()),
                 manifest: m,
@@ -206,6 +272,44 @@ fn expand_manifest(
             }
         })
         .collect()
+}
+
+/// 把按命令展开的发现结果收敛成「一包一行」的已安装视图。
+///
+/// 发现层按 `run_key` 保留 schema 2 的每个命令（菜单 / 热键需要），而设置页的
+/// 「已安装插件」卡片按**包身份** `manifest.id` 计数与展示。同一 id 只留一版：
+/// 版本高者赢，版本相同取目录字典序、再取 `run_key` 字典序第一份；输入顺序不影响结果。
+pub fn dedup_packages(list: Vec<Extension>) -> Vec<Extension> {
+    let mut by_id: std::collections::BTreeMap<String, Extension> =
+        std::collections::BTreeMap::new();
+    for e in list {
+        match by_id.get_mut(&e.manifest.id) {
+            Some(cur) => {
+                let better = match remote::version_cmp(&e.manifest.version, &cur.manifest.version) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => (&e.dir, &e.run_key) < (&cur.dir, &cur.run_key),
+                };
+                if better {
+                    if e.dir != cur.dir {
+                        log::warn!(
+                            "插件「{}」有两份：只列 {}（版本 {}），不列 {}（版本 {}）",
+                            e.manifest.id,
+                            e.dir.display(),
+                            e.manifest.version,
+                            cur.dir.display(),
+                            cur.manifest.version
+                        );
+                    }
+                    *cur = e;
+                }
+            }
+            None => {
+                by_id.insert(e.manifest.id.clone(), e);
+            }
+        }
+    }
+    by_id.into_values().collect()
 }
 
 /// 某个扩展是否在启停表里。
@@ -645,6 +749,10 @@ pub struct AvailablePlugin {
     pub license: String,
     /// 各来源的 release 资产地址：键是 `"gitee"` / `"github"`。
     pub urls: std::collections::HashMap<String, String>,
+    /// 自定义索引条目的直接 ZIP 地址；选中镜像没有对应列时回退到这里。
+    pub custom_url: String,
+    /// 自定义索引条目的来源名；只展示，不参与判定。
+    pub source_label: String,
     pub installed: bool,
 }
 
@@ -655,6 +763,7 @@ impl AvailablePlugin {
             .get(src.id())
             .filter(|s| !s.is_empty())
             .map(String::as_str)
+            .or_else(|| (!self.custom_url.is_empty()).then_some(self.custom_url.as_str()))
     }
 
     pub fn downloadable_for(&self, src: crate::core::config::SourceId) -> bool {
@@ -822,6 +931,17 @@ pub fn parse_catalog(text: &str, installed_ids: &[String]) -> Result<Vec<Availab
                     }
                     m
                 },
+                custom_url: item
+                    .get("url")
+                    .and_then(crate::core::json::Value::as_str)
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .unwrap_or("")
+                    .to_string(),
+                source_label: item
+                    .get("source")
+                    .and_then(crate::core::json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 installed: installed_ids.iter().any(|x| x == id),
             })
         })();
@@ -832,6 +952,42 @@ pub fn parse_catalog(text: &str, installed_ids: &[String]) -> Result<Vec<Availab
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// 合并官方清单与自定义清单：按 `(id, version)` 去重，同 id 只留版本高的一枚，
+/// 平手保留先来的（官方/先前来源），避免同一枚在列表里出现两行、按钮指向不同包。
+///
+/// 这是纯函数，不联网、不写盘；自定义源失败时根本不会走到这里。
+pub fn merge_catalogs(
+    base: Vec<AvailablePlugin>,
+    extra: Vec<AvailablePlugin>,
+) -> Vec<AvailablePlugin> {
+    let mut by_id: std::collections::BTreeMap<String, AvailablePlugin> =
+        base.into_iter().map(|p| (p.id.clone(), p)).collect();
+    for p in extra {
+        match by_id.get_mut(&p.id) {
+            Some(cur) => {
+                if remote::version_cmp(&p.version, &cur.version) == std::cmp::Ordering::Greater {
+                    log::info!(
+                        "插件清单合并：{} 由版本 {} 升为 {}（来源 {}）",
+                        p.id,
+                        cur.version,
+                        p.version,
+                        if p.source_label.is_empty() {
+                            "自定义"
+                        } else {
+                            &p.source_label
+                        }
+                    );
+                    *cur = p;
+                }
+            }
+            None => {
+                by_id.insert(p.id.clone(), p);
+            }
+        }
+    }
+    by_id.into_values().collect()
 }
 
 /// 清单项对应的本地 ZIP（`docs/<file>`）；路径由清单解析阶段白名单校验。
@@ -909,7 +1065,21 @@ pub(super) fn install_bytes(
     replace: bool,
 ) -> Result<(), String> {
     let root = crate::core::paths::plugin_dir().ok_or("取不到 exe 目录，插件无处安装")?;
-    install_zip(bytes, &root, &entry.id, replace)
+    let result = install_zip(bytes, &root, &entry.id, replace);
+    let event = crate::core::oplog::AuditEvent::PluginInstallFinished(
+        crate::core::oplog::PluginInstallFinished {
+            op_id: crate::platform::oplog::next_op_id(),
+            plugin_id: entry.id.clone(),
+            version: entry.version.clone(),
+            upgrade: replace,
+            succeeded: result.is_ok(),
+            detail: result.as_ref().err().cloned(),
+        },
+    );
+    if let Err(e) = crate::platform::oplog::append(&event) {
+        log::warn!("[oplog] event={} verdict=degraded err={e}", event.name());
+    }
+    result
 }
 
 // ★ 2026-11-02：原先这里有个 `verify_package`，按清单的 `size` / `sha256` 校验整枚 ZIP。
@@ -1076,6 +1246,21 @@ mod tests {
         fs::write(dir.join("manifest.json"), text).expect("写 manifest");
     }
 
+    fn write_ext_with_action(root: &Path, id: &str, version: &str, action: &str) {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).expect("建扩展目录");
+        let text = format!(
+            r#"{{
+                "schema":1,"id":"{id}","name":"{id}","version":"{version}","protocol":1,
+                "min_host":"0.0.1","kind":"command","entry":"x.exe",
+                "capabilities":["image.read"],"platforms":["windows-x64"],
+                "actions":[{{"id":"{id}.{action}","version":1,"mode":"once",
+                    "params":[],"inputs":[],"outputs":[]}}]
+            }}"#
+        );
+        fs::write(dir.join("manifest.json"), text).expect("写 manifest");
+    }
+
     /// 同 id 只列一版：版本更高的赢，另一份不进列表。
     ///
     /// ★ 这条不是"防撞名保险"，而是**列表必须有确定答案**：两枚同 id 落进 `plugins/` 时，
@@ -1101,6 +1286,31 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 同 id 的两版分别带不同动作时，动作表必须跟着去重胜者走。
+    /// 败者即使后解析，也不能把胜者的声明覆盖掉。
+    #[test]
+    fn declared_actions_follow_the_deduplicated_winner() {
+        let sandbox = temp_root("ext-action-winner");
+        let official = sandbox.join("official");
+        let dev = sandbox.join("dev");
+        fs::create_dir_all(&official).expect("official root");
+        fs::create_dir_all(&dev).expect("dev root");
+        write_ext_with_action(&official, "dup.pkg", "1.2.0", "winner");
+        write_ext_with_action(&dev, "dup.pkg", "1.0.0", "loser");
+
+        let found = discover_in_many(&[official, dev], &[], &[]);
+        assert_eq!(found.len(), 1, "同 id 仍只保留一版");
+        assert_eq!(found[0].manifest.version, "1.2.0");
+
+        let ids: Vec<String> = crate::core::action::declared_actions("dup.pkg", None)
+            .into_iter()
+            .map(|spec| spec.id)
+            .collect();
+        assert_eq!(ids, vec!["dup.pkg.winner"], "动作表必须属于去重胜者");
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 
     /// 版本也相同 ⇒ 取目录名字典序第一份：同一个目录必须永远给同一个答案，
@@ -1162,6 +1372,8 @@ mod tests {
             author: String::new(),
             license: String::new(),
             urls: std::collections::HashMap::new(),
+            custom_url: String::new(),
+            source_label: String::new(),
             installed: false,
         };
         assert!(p.compatible(), "协议/宿主都满足");
@@ -1209,6 +1421,8 @@ mod tests {
             author: String::new(),
             license: String::new(),
             urls: std::collections::HashMap::new(),
+            custom_url: String::new(),
+            source_label: String::new(),
             installed: true,
         };
         enrich_from_local(std::slice::from_mut(&mut p), &installed);

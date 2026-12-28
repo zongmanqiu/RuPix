@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 
 use crate::core::config::SourceId;
+use crate::core::download::{DownloadItem, DownloadKind};
 
 use super::AvailablePlugin;
 
@@ -69,6 +70,10 @@ pub fn progress() -> Option<Progress> {
     })
 }
 
+fn install_is_upgrade(root: &std::path::Path, id: &str) -> bool {
+    root.join(id).exists()
+}
+
 pub fn start(e: &AvailablePlugin, src: SourceId) -> Result<(), String> {
     // 协议 / 宿主版本不满足：装了也跑不起来（清单允许列出，但入口必须拒）。
     if !e.compatible() {
@@ -79,52 +84,116 @@ pub fn start(e: &AvailablePlugin, src: SourceId) -> Result<(), String> {
     if url.is_none() && local.is_none() {
         return Err("这一枚在当前来源还没有发布地址".to_string());
     }
+    let replace =
+        crate::core::paths::plugin_dir().is_some_and(|root| install_is_upgrade(&root, &e.id));
+    start_job(e.clone(), url, local, replace)
+}
+
+/// 从统一订阅目录的一枚插件条目发起安装：`<id>_<version>.zip`，
+/// 校验 http/https 后复用现有 ZIP / manifest / 失败回滚与账本链路。
+pub fn start_from_download(item: &DownloadItem, endpoint: &str) -> Result<(), String> {
+    if item.kind != DownloadKind::Plugin {
+        return Err("条目不是插件".into());
+    }
+    crate::core::ext::validate_id(&item.id)?;
+    if item.version.is_empty()
+        || item.version.len() > 64
+        || item.version.contains("..")
+        || !item
+            .version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("插件版本不合法：{}", item.version));
+    }
+    crate::core::subscription::safe_url(endpoint)?;
+    let replace =
+        crate::core::paths::plugin_dir().is_some_and(|root| install_is_upgrade(&root, &item.id));
+    let local = crate::core::paths::docs_dir()
+        .map(|docs| docs.join(format!("{}_{}.zip", item.id, item.version)))
+        .filter(|p| p.is_file());
+    let entry = AvailablePlugin {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        version: item.version.clone(),
+        protocol: crate::core::ext::PROTOCOL_VERSION,
+        min_host: String::new(),
+        kind: crate::core::ext::Kind::Command,
+        description: item.purpose.clone(),
+        file: format!("{}_{}.zip", item.id, item.version),
+        size: 0,
+        capabilities: Vec::new(),
+        released: String::new(),
+        author: String::new(),
+        license: String::new(),
+        urls: std::collections::HashMap::new(),
+        custom_url: String::new(),
+        source_label: item.source.clone(),
+        installed: item.installed,
+    };
+    start_job(entry, Some(endpoint.to_string()), local, replace)
+}
+
+fn start_job(
+    entry: AvailablePlugin,
+    url: Option<String>,
+    local: Option<std::path::PathBuf>,
+    replace: bool,
+) -> Result<(), String> {
     {
         let mut g = SLOT.lock().unwrap_or_else(|x| x.into_inner());
         if let Some(r) = &g.running {
             return Err(format!("正在下载「{}」，等它完成", r.id));
         }
         g.running = Some(Running {
-            id: e.id.clone(),
+            id: entry.id.clone(),
             got: 0,
-            total: e.size,
+            total: entry.size,
         });
     }
-    let job = e.clone();
-    std::thread::spawn(move || {
-        let result = (|| {
-            let bytes = match &url {
-                Some(url) => {
-                    match crate::platform::http::get_with_progress(url, MAX_BYTES, |got| {
-                        report(&job.id, got)
-                    }) {
-                        Ok(bytes) => bytes,
-                        // 本地已有同版本包时允许离线安装；远程 404 不再把用户卡死。
-                        Err(_) => match &local {
+    let job = entry;
+    std::thread::Builder::new()
+        .name("plugin-install".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (|| {
+                    let bytes = match &url {
+                        Some(url) => {
+                            match crate::platform::http::get_with_progress(url, MAX_BYTES, |got| {
+                                report(&job.id, got)
+                            }) {
+                                Ok(bytes) => bytes,
+                                // 本地已有同版本包时允许离线安装；远程 404 不再把用户卡死。
+                                Err(_) => match &local {
+                                    Some(path) => std::fs::read(path)
+                                        .map_err(|e| format!("读本地插件包失败：{e}"))?,
+                                    None => return Err("联网下载失败".to_string()),
+                                },
+                            }
+                        }
+                        None => match &local {
                             Some(path) => {
                                 std::fs::read(path).map_err(|e| format!("读本地插件包失败：{e}"))?
                             }
-                            None => return Err("联网下载失败".to_string()),
+                            None => return Err("没有可用的下载地址".to_string()),
                         },
-                    }
-                }
-                None => match &local {
-                    Some(path) => {
-                        std::fs::read(path).map_err(|e| format!("读本地插件包失败：{e}"))?
-                    }
-                    None => return Err("没有可用的下载地址".to_string()),
-                },
-            };
-            super::install_bytes(&bytes, &job, true)
-        })();
-        let mut g = SLOT.lock().unwrap_or_else(|x| x.into_inner());
-        g.running = None;
-        g.done = Some(Outcome {
-            id: job.id,
-            name: job.name,
-            result,
-        });
-    });
+                    };
+                    super::install_bytes(&bytes, &job, replace)
+                })()
+            }))
+            .unwrap_or_else(|_| Err("安装线程异常退出（已隔离，目录未改动）".to_string()));
+            let mut g = SLOT.lock().unwrap_or_else(|x| x.into_inner());
+            g.running = None;
+            g.done = Some(Outcome {
+                id: job.id,
+                name: job.name,
+                result,
+            });
+        })
+        .map_err(|e| {
+            SLOT.lock().unwrap_or_else(|x| x.into_inner()).running = None;
+            format!("起不来下载线程：{e}")
+        })?;
     Ok(())
 }
 
@@ -136,6 +205,23 @@ pub fn poll() -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_operation_follows_destination_existence() {
+        let root = crate::core::paths::test_scratch_root().join("install-operation");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("临时插件根");
+        assert!(
+            !install_is_upgrade(&root, "fresh.plugin"),
+            "目标不存在时必须是首次安装"
+        );
+        std::fs::create_dir_all(root.join("present.plugin")).expect("已装插件目录");
+        assert!(
+            install_is_upgrade(&root, "present.plugin"),
+            "目标存在时必须是升级"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn percent_clamps_and_handles_zero_total() {

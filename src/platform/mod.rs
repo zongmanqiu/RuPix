@@ -2,6 +2,8 @@
 //!
 //! core 的纯逻辑不碰这里；`ui`/`decoders`/`runtime` 需要平台能力时从本层取。
 pub mod association;
+/// 同目录替换的 Windows 瞬态占用有界重试（原子文件落盘的公共助手）。
+pub mod atomic_replace;
 pub mod clipboard;
 pub mod color;
 pub mod crash_evidence;
@@ -16,6 +18,8 @@ pub mod http;
 /// 扩展进程 Job Object（宿主退出时内核兑底杀整组子进程）。
 pub mod job;
 pub mod logging;
+/// 操作账本（仅落盘/恢复/保留；业务事件在 core::oplog）。
+pub mod oplog;
 pub mod panic_guard;
 pub mod pin_glyph;
 /// 扩展进程命名管道（长度前缀帧）。

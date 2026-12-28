@@ -141,7 +141,7 @@ fn one_edit(ext: Extension, px: rupix_lib::core::viewer::ForPlugin) -> Result<Ed
             rgba,
         }),
         Ok(_) => Err("命令型结果混进了编辑型验收".into()),
-        Err(e) => Err(e),
+        Err(e) => Err(e.to_string()),
     }
 }
 

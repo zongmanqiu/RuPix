@@ -6,6 +6,19 @@ use super::dllmeta::*;
 use super::select::*;
 use super::*;
 
+fn audit_decoder(id: &str, event: crate::core::oplog::DecoderEvent, detail: Option<String>) {
+    let ev =
+        crate::core::oplog::AuditEvent::DecoderLifecycle(crate::core::oplog::DecoderLifecycle {
+            op_id: crate::platform::oplog::next_op_id(),
+            decoder_id: id.to_string(),
+            event,
+            detail,
+        });
+    if let Err(e) = crate::platform::oplog::append(&ev) {
+        log::warn!("[oplog] event={} verdict=degraded err={e}", ev.name());
+    }
+}
+
 /// 解码器注册表 + 加载缓存 + 会话黑名单。**只在解码线程里用它**（`iv_last_error` 是线程局部的）。
 pub struct Host {
     /// 目录里的 DLL（`路径 → 已加载解码器`）。懒加载：第一次需要时才扫。
@@ -110,6 +123,7 @@ impl Host {
             match inspect(&p) {
                 Inspect::Ok { desc, lib, sym } => {
                     log::info!("已加载解码器：{}（{}）", desc.display_name, desc.id);
+                    audit_decoder(&desc.id, crate::core::oplog::DecoderEvent::Loaded, None);
                     self.loaded.insert(
                         p,
                         Loaded {
@@ -125,25 +139,48 @@ impl Host {
                         "解码器 {} 版本不匹配：解码器 abi={got}，宿主接受区间 [{MIN_ABI_VERSION}, {IV_ABI_VERSION}]",
                         p.display()
                     );
-                    self.failed.insert(
-                        p,
-                        format!(
-                            "版本不匹配（解码器 abi={got}，宿主接受 {MIN_ABI_VERSION}..{IV_ABI_VERSION}）"
-                        ),
+                    let detail = format!(
+                        "版本不匹配（解码器 abi={got}，宿主接受 {MIN_ABI_VERSION}..{IV_ABI_VERSION}）"
                     );
+                    let id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown-decoder");
+                    audit_decoder(
+                        id,
+                        crate::core::oplog::DecoderEvent::Rejected,
+                        Some(detail.clone()),
+                    );
+                    self.failed.insert(p, detail);
                 }
                 Inspect::Skipped => {
                     log::warn!(
                         "解码器 {} 上次加载崩溃，本次跳过（在设置 → 解码器中清除标记后可重试）",
                         p.display()
                     );
-                    self.failed.insert(
-                        p,
-                        "上次加载崩溃，本次已跳过（清除标记后可重试）".to_string(),
+                    let detail = "上次加载崩溃，本次已跳过（清除标记后可重试）".to_string();
+                    let id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown-decoder");
+                    audit_decoder(
+                        id,
+                        crate::core::oplog::DecoderEvent::Rejected,
+                        Some(detail.clone()),
                     );
+                    self.failed.insert(p, detail);
                 }
                 Inspect::Error(e) => {
                     log::warn!("加载解码器 {} 失败：{e}", p.display());
+                    let id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown-decoder");
+                    audit_decoder(
+                        id,
+                        crate::core::oplog::DecoderEvent::Rejected,
+                        Some(e.clone()),
+                    );
                     self.failed.insert(p, e);
                 }
             }

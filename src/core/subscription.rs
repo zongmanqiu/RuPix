@@ -1,0 +1,465 @@
+//! 统一订阅目录纯模型（原型）：一份 JSON 描述 decoder/plugin/host 三类可下载资源。
+//!
+//! 不碰网络、文件与时钟；官方 Gitee / GitHub 是两条镜像订阅，由 [`group_mirrors`](crate::core::subscription::group_mirrors)
+//! 把同 `(type, id, version)` 的端点合并成一条逻辑资源，避免用户看到重复行或手切来源。
+
+use std::collections::BTreeMap;
+
+use crate::core::json::{self, Value};
+
+/// 当前只实现 v2 统一订阅；旧 decoders.json / plugins.json / update.json 由发布侧生成镜像订阅文件。
+pub const SUBSCRIPTION_SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ItemType {
+    Decoder,
+    Plugin,
+    Host,
+}
+
+impl ItemType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decoder => "decoder",
+            Self::Plugin => "plugin",
+            Self::Host => "host",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "decoder" | "解码器" => Some(Self::Decoder),
+            "plugin" | "插件" => Some(Self::Plugin),
+            "host" | "本体更新" | "更新" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    InstallDecoderDll,
+    InstallPluginZip,
+    ApplyHostUpdate,
+}
+
+impl Effect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InstallDecoderDll => "install_decoder_dll",
+            Self::InstallPluginZip => "install_plugin_zip",
+            Self::ApplyHostUpdate => "apply_host_update",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "install_decoder_dll" | "安装解码器" | "安装解码器DLL" => {
+                Some(Self::InstallDecoderDll)
+            }
+            "install_plugin_zip" | "安装插件" | "安装插件ZIP" => {
+                Some(Self::InstallPluginZip)
+            }
+            "apply_host_update" | "应用本体更新" | "更新本体" => {
+                Some(Self::ApplyHostUpdate)
+            }
+            _ => None,
+        }
+    }
+
+    fn matches(self, typ: ItemType) -> bool {
+        matches!(
+            (typ, self),
+            (ItemType::Decoder, Self::InstallDecoderDll)
+                | (ItemType::Plugin, Self::InstallPluginZip)
+                | (ItemType::Host, Self::ApplyHostUpdate)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionItem {
+    pub typ: ItemType,
+    pub effect: Effect,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub purpose: String,
+    pub url: String,
+    pub abi: Option<u32>,
+    pub protocol: Option<u32>,
+    /// 原始 JSON 对象的全部字段（保序，含未来扩展与用户自定义字段），供信息窗原样呈现与搜索。
+    pub fields: Vec<(String, Value)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subscription {
+    pub id: String,
+    pub label: String,
+    pub official: bool,
+    pub mirror: Option<String>,
+    pub updated: String,
+    pub items: Vec<SubscriptionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub subscription: String,
+    pub mirror: Option<String>,
+    pub url: String,
+    /// 该镜像/订阅那份 JSON 的原始字段（每个文件只带一条下载地址）。
+    pub fields: Vec<(String, Value)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupedItem {
+    pub typ: ItemType,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub purpose: String,
+    pub official: bool,
+    pub endpoints: Vec<Endpoint>,
+    /// 首个提供该条目的订阅项的原始字段。
+    pub fields: Vec<(String, Value)>,
+}
+
+/// 核心字段允许英文键或中文别名；同一语义只取第一个命中的键。
+fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Result<&'a str, String> {
+    for key in keys {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            return Ok(s);
+        }
+    }
+    Err(format!("订阅缺字段 {}", keys[0]))
+}
+
+fn u32_field(v: &Value, keys: &[&str]) -> Option<u32> {
+    keys.iter().find_map(|key| {
+        v.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    })
+}
+
+fn safe_id(s: &str) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 96
+        || s.contains("..")
+        || !s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("订阅 id 不合法：{s}"));
+    }
+    Ok(())
+}
+
+/// 校验订阅 / 安装下载地址：只许 http(s)，主机非空、不含凭据与空白/控制字符。
+/// 唯一真源：订阅解析、自定义订阅输入与安装器入口统一调它，避免各层抄出不同口径。
+pub fn safe_url(s: &str) -> Result<(), String> {
+    if !(s.starts_with("https://") || s.starts_with("http://")) {
+        return Err("下载地址只许 http/https".into());
+    }
+    let authority = s.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let host = authority.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if host.is_empty()
+        || host.contains('@')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("下载地址不许含凭据、空白或空主机".into());
+    }
+    Ok(())
+}
+
+/// 校验一条已构造的订阅项（旧清单归一直接构造结构体时复用同一套规则）。
+pub fn validate_item(item: &SubscriptionItem) -> Result<(), String> {
+    safe_id(&item.id)?;
+    safe_id(&item.version)?;
+    safe_url(&item.url)?;
+    if item.typ == ItemType::Decoder && item.abi.is_none() {
+        return Err(format!("解码器 {} 缺合法 abi", item.id));
+    }
+    if item.typ == ItemType::Plugin && item.protocol.is_none() {
+        return Err(format!("插件 {} 缺合法 protocol", item.id));
+    }
+    Ok(())
+}
+
+fn parse_item(v: &Value) -> Result<SubscriptionItem, String> {
+    let typ =
+        ItemType::parse(str_field(v, &["type", "类型"])?).ok_or("订阅条目 类型/type 不认识")?;
+    let effect = Effect::parse(str_field(v, &["effect", "作用", "效果"])?)
+        .ok_or("订阅条目 作用/effect 不认识")?;
+    if !effect.matches(typ) {
+        return Err(format!(
+            "订阅条目 type={} 与 effect={} 不匹配",
+            typ.as_str(),
+            effect.as_str()
+        ));
+    }
+    let id = str_field(v, &["id", "标识"])?.to_string();
+    safe_id(&id)?;
+    let name = str_field(v, &["name", "名称"])?.to_string();
+    let version = str_field(v, &["version", "版本"])?.to_string();
+    safe_id(&version)?;
+    let purpose = str_field(v, &["purpose", "description", "说明", "用途", "描述"])
+        .unwrap_or("")
+        .to_string();
+    let url = str_field(v, &["url", "下载地址", "地址", "下载链接"])?.to_string();
+    safe_url(&url)?;
+    let abi = u32_field(v, &["abi", "ABI", "ABI 版本", "接口版本"]);
+    let protocol = u32_field(v, &["protocol", "协议", "协议版本"]);
+    if typ == ItemType::Decoder && abi.is_none() {
+        return Err(format!("解码器 {id} 缺合法 ABI"));
+    }
+    if typ == ItemType::Plugin && protocol.is_none() {
+        return Err(format!("插件 {id} 缺合法协议版本"));
+    }
+    // 下载地址由当前选中的订阅来源决定，属机器字段，不进入信息窗展示集合。
+    const MACHINE_KEYS: [&str; 6] = ["url", "下载地址", "地址", "下载链接", "gitee", "github"];
+    let fields = match v {
+        Value::Obj(entries) => entries
+            .iter()
+            .filter(|(k, _)| !MACHINE_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(SubscriptionItem {
+        typ,
+        effect,
+        id,
+        name,
+        version,
+        purpose,
+        url,
+        abi,
+        protocol,
+        fields,
+    })
+}
+
+/// 解析 v2 统一订阅 JSON。
+pub fn parse(text: &str) -> Result<Subscription, String> {
+    let root = json::parse(text).map_err(|e| format!("订阅 JSON：{e}"))?;
+    let schema = root
+        .get("schema")
+        .or_else(|| root.get("结构版本"))
+        .and_then(Value::as_u64)
+        .ok_or("订阅缺字段 schema / 结构版本")?;
+    if schema != SUBSCRIPTION_SCHEMA as u64 {
+        return Err(format!(
+            "订阅 schema={schema}，当前仅支持 {SUBSCRIPTION_SCHEMA}"
+        ));
+    }
+    let id = str_field(&root, &["id", "标识"])?.to_string();
+    safe_id(&id)?;
+    let label = str_field(&root, &["label", "名称", "订阅名称", "解码器名"])
+        .unwrap_or(&id)
+        .to_string();
+    let official = root
+        .get("official")
+        .or_else(|| root.get("官方"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mirror = root
+        .get("mirror")
+        .or_else(|| root.get("镜像"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(m) = mirror.as_deref() {
+        safe_id(m)?;
+    }
+    let updated = str_field(&root, &["updated", "更新日期", "更新于"])
+        .unwrap_or("")
+        .to_string();
+    let arr = root
+        .get("items")
+        .or_else(|| root.get("条目"))
+        .or_else(|| root.get("列表"))
+        .and_then(Value::as_array)
+        .ok_or("订阅缺条目数组")?;
+    let mut items = Vec::with_capacity(arr.len());
+    for (i, entry) in arr.iter().enumerate() {
+        items.push(parse_item(entry).map_err(|e| format!("items[{i}]：{e}"))?);
+    }
+    Ok(Subscription {
+        id,
+        label,
+        official,
+        mirror,
+        updated,
+        items,
+    })
+}
+
+/// 把多份订阅按 `(type, id, version)` 合并；官方镜像同条目只留一条逻辑资源，端点保留全部来源。
+pub fn group_mirrors(subs: &[Subscription]) -> Vec<GroupedItem> {
+    let mut map: BTreeMap<String, GroupedItem> = BTreeMap::new();
+    for sub in subs {
+        for item in &sub.items {
+            let key = format!("{}|{}|{}", item.typ.as_str(), item.id, item.version);
+            let entry = map.entry(key).or_insert_with(|| GroupedItem {
+                typ: item.typ,
+                id: item.id.clone(),
+                name: item.name.clone(),
+                version: item.version.clone(),
+                purpose: item.purpose.clone(),
+                official: false,
+                endpoints: Vec::new(),
+                fields: item.fields.clone(),
+            });
+            entry.official |= sub.official;
+            if entry.fields.is_empty() && !item.fields.is_empty() {
+                entry.fields = item.fields.clone();
+            }
+            if !entry
+                .endpoints
+                .iter()
+                .any(|e| e.subscription == sub.id && e.url == item.url)
+            {
+                entry.endpoints.push(Endpoint {
+                    subscription: sub.id.clone(),
+                    mirror: sub.mirror.clone(),
+                    url: item.url.clone(),
+                    fields: item.fields.clone(),
+                });
+            }
+        }
+    }
+    let mut out: Vec<GroupedItem> = map.into_values().collect();
+    for g in &mut out {
+        g.endpoints.sort_by(|a, b| {
+            a.mirror
+                .cmp(&b.mirror)
+                .then_with(|| a.subscription.cmp(&b.subscription))
+        });
+    }
+    out
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 把任意 JSON 字段值转成供信息窗显示的文本：字符串原样，数组逐项、对象逐键展开。
+pub fn display_value(v: &Value) -> String {
+    match v {
+        Value::Null => "（空）".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => {
+            if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9.007_199_254_740_992e15 {
+                format!("{}", *n as i64)
+            } else {
+                n.to_string()
+            }
+        }
+        Value::Str(s) => {
+            if s.is_empty() {
+                "（空）".into()
+            } else {
+                s.clone()
+            }
+        }
+        Value::Arr(items) => items
+            .iter()
+            .map(display_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Obj(entries) => entries
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", display_value(v)))
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+/// 把任意 JSON 字段值原样序列化回 JSON 文本（缓存回写用，保留自定义字段与类型）。
+pub fn value_json(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => {
+            if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9.007_199_254_740_992e15 {
+                format!("{}", *n as i64)
+            } else {
+                n.to_string()
+            }
+        }
+        Value::Str(s) => json_string(s),
+        Value::Arr(items) => {
+            let body = items.iter().map(value_json).collect::<Vec<_>>().join(",");
+            format!("[{body}]")
+        }
+        Value::Obj(entries) => {
+            let body = entries
+                .iter()
+                .map(|(k, v)| format!("{}:{}", json_string(k), value_json(v)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+    }
+}
+
+/// 一行机器可读摘要，供命令行预览；不下载、不安装。
+pub fn summary_json(subs: &[Subscription]) -> String {
+    let groups = group_mirrors(subs);
+    let mut decoder = 0usize;
+    let mut plugin = 0usize;
+    let mut host = 0usize;
+    for g in &groups {
+        match g.typ {
+            ItemType::Decoder => decoder += 1,
+            ItemType::Plugin => plugin += 1,
+            ItemType::Host => host += 1,
+        }
+    }
+    let mut out = format!(
+        "{{\"ok\":true,\"cmd\":\"subscription-summary\",\"code\":0,\"subscriptions\":{},\"items\":{},\"grouped\":{},\"byType\":{{\"decoder\":{decoder},\"plugin\":{plugin},\"host\":{host}}},\"groups\":[",
+        subs.len(),
+        subs.iter().map(|s| s.items.len()).sum::<usize>(),
+        groups.len()
+    );
+    for (i, g) in groups.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let mirror = g
+            .endpoints
+            .iter()
+            .filter_map(|e| e.mirror.as_deref())
+            .collect::<Vec<_>>()
+            .join("+");
+        out.push_str(&format!(
+            "{{\"type\":{},\"id\":{},\"name\":{},\"version\":{},\"purpose\":{},\"official\":{},\"mirrors\":{},\"endpoints\":{}}}",
+            json_string(g.typ.as_str()),
+            json_string(&g.id),
+            json_string(&g.name),
+            json_string(&g.version),
+            json_string(&g.purpose),
+            g.official,
+            json_string(&mirror),
+            g.endpoints.len()
+        ));
+    }
+    out.push_str("]}");
+    out
+}

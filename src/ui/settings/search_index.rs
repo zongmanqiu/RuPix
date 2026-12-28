@@ -21,8 +21,17 @@ use crate::core::settings_search::{validate_static, Entry, Source};
 
 const TAB_OPTIONS: usize = 0;
 const TAB_SHORTCUTS: usize = 1;
-const TAB_DECODERS: usize = 2;
-const TAB_EXTENSIONS: usize = 3;
+const TAB_EXTENSIONS: usize = 2;
+const TAB_DOWNLOADS: usize = 3;
+const TAB_ABOUT: usize = 4;
+
+const _: () = assert!(
+    TAB_OPTIONS == 0
+        && TAB_SHORTCUTS == 1
+        && TAB_EXTENSIONS == 2
+        && TAB_DOWNLOADS == 3
+        && TAB_ABOUT == 4
+);
 
 fn s(label: &str, page: usize, card: &'static str, row: usize) -> Entry {
     Entry {
@@ -58,11 +67,10 @@ pub fn static_entries() -> Vec<Entry> {
         s("动图/文档播放速度", TAB_OPTIONS, "options.browse", 4),
         s("幻灯片间隔 (秒)", TAB_OPTIONS, "options.browse", 5),
         s("显示操作按钮", TAB_OPTIONS, "options.browse", 6),
-        // 选项 ▸ 系统（Card::OptionsSystem）
-        s("下载源", TAB_OPTIONS, "options.system", 0),
-        s("文件关联", TAB_OPTIONS, "options.system", 1),
-        s("极简模式", TAB_OPTIONS, "options.system", 2),
-        s("棋盘格背景", TAB_OPTIONS, "options.system", 3),
+        // 选项 ▸ 系统（Card::OptionsSystem）；下载源已迁至「关于 ▸ 版本更新」
+        s("文件关联", TAB_OPTIONS, "options.system", 0),
+        s("极简模式", TAB_OPTIONS, "options.system", 1),
+        s("棋盘格背景", TAB_OPTIONS, "options.system", 2),
         // 快捷键 ▸ 键盘（Card::KeysKeyboard）—— 动作名由 register_dynamic 追加
         s("空格看图（固定）", TAB_SHORTCUTS, "keys.keyboard", 0),
         // 快捷键 ▸ 鼠标（Card::KeysMouse）
@@ -70,19 +78,27 @@ pub fn static_entries() -> Vec<Entry> {
         s("Ctrl+鼠标滚轮", TAB_SHORTCUTS, "keys.mouse", 1),
         s("Alt+鼠标滚轮", TAB_SHORTCUTS, "keys.mouse", 2),
         s("Shift+鼠标滚轮", TAB_SHORTCUTS, "keys.mouse", 3),
-        // 解码器 ▸ 已安装 / 可下载（卡内还有搜索框与各条目）
-        s("已安装解码器", TAB_DECODERS, "decoders.installed", 0),
+        // 扩展 ▸ 已安装解码器 / 搜索 / 已安装插件（卡内还有各条目）
+        s("已安装解码器", TAB_EXTENSIONS, "decoders.installed", 0),
         s(
             "搜索名称或后缀（解码器）",
-            TAB_DECODERS,
+            TAB_EXTENSIONS,
             "decoders.installed",
             1,
         ),
-        s("可下载解码器", TAB_DECODERS, "decoders.download", 0),
-        s("下载源（解码器页）", TAB_DECODERS, "decoders.download", 1),
-        // 插件 ▸ 已安装 / 可下载
         s("已安装插件", TAB_EXTENSIONS, "plugins.installed", 0),
-        s("可下载插件", TAB_EXTENSIONS, "plugins.available", 0),
+        // 下载 ▸ 两张新卡。
+        s("订阅源", TAB_DOWNLOADS, "download.subscriptions", 1),
+        s("全部可下载", TAB_DOWNLOADS, "download.catalog", 2),
+        // 下载 ▸ 旧标签作为别名仍可搜，并落到新页与新卡。
+        s("可下载解码器", TAB_DOWNLOADS, "download.catalog", 0),
+        s(
+            "下载源（解码器页）",
+            TAB_DOWNLOADS,
+            "download.subscriptions",
+            0,
+        ),
+        s("可下载插件", TAB_DOWNLOADS, "download.catalog", 1),
     ]
 }
 
@@ -107,7 +123,6 @@ pub const STATIC_REQUIRED: &[&str] = &[
     "动图/文档播放速度",
     "幻灯片间隔 (秒)",
     "显示操作按钮",
-    "下载源",
     "文件关联",
     "极简模式",
     "棋盘格背景",
@@ -121,6 +136,8 @@ pub const STATIC_REQUIRED: &[&str] = &[
     "可下载解码器",
     "下载源（解码器页）",
     "已安装插件",
+    "订阅源",
+    "全部可下载",
     "可下载插件",
 ];
 
@@ -178,26 +195,41 @@ mod tests {
         assert!(missing.is_empty(), "漏登记的设置行：{missing:?}");
     }
 
+    const KNOWN_CARDS: &[&str] = &[
+        "options.appearance",
+        "options.window",
+        "options.browse",
+        "options.system",
+        "keys.keyboard",
+        "keys.mouse",
+        "keys.plugins",
+        "decoders.installed",
+        "decoders.preferred",
+        "plugins.installed",
+        "download.subscriptions",
+        "download.catalog",
+    ];
+
     #[test]
     fn every_static_row_has_a_known_page_and_card() {
-        let known_cards = [
-            "options.appearance",
-            "options.window",
-            "options.browse",
-            "options.system",
-            "keys.keyboard",
-            "keys.mouse",
-            "keys.plugins",
-            "decoders.installed",
-            "decoders.download",
-            "decoders.preferred",
-            "plugins.installed",
-            "plugins.available",
-        ];
         for e in static_entries() {
-            assert!(e.page <= TAB_EXTENSIONS, "{} 页号越界", e.label);
-            assert!(known_cards.contains(&e.card), "{} 卡 id 未知", e.label);
+            assert!(e.page <= TAB_ABOUT, "{} 页号越界", e.label);
+            assert!(KNOWN_CARDS.contains(&e.card), "{} 卡 id 未知", e.label);
             assert!(e.row.is_some(), "{} 没行锚点", e.label);
+        }
+    }
+
+    #[test]
+    fn legacy_download_aliases_land_on_downloads_page() {
+        let entries = static_entries();
+        for alias in ["可下载解码器", "下载源（解码器页）", "可下载插件"] {
+            let hits = search(&entries, alias);
+            assert_eq!(hits.len(), 1, "旧标签「{alias}」应仍可搜");
+            assert_eq!(
+                hits[0].entry.page, TAB_DOWNLOADS,
+                "旧标签「{alias}」应跳下载页"
+            );
+            assert!(KNOWN_CARDS.contains(&hits[0].entry.card));
         }
     }
 

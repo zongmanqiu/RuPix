@@ -47,7 +47,7 @@ pub fn options_page(h: &Handles, config: Rc<RefCell<Config>>) -> Element {
                 .child(section_card("看图", h.card_browse, browse_body(h)))
                 .child(section_card("界面", h.card_appearance, appearance_body(h)))
                 .child(section_card("窗口", h.card_window, window_body(h)))
-                .child(section_card("系统", h.card_system, system_body(h, config))),
+                .child(section_card("系统", h.card_system, system_body(config))),
         )
 }
 
@@ -261,30 +261,17 @@ fn browse_body(h: &Handles) -> Element {
         ))
 }
 
-/// 「系统」：从哪拿东西、系统认不认我们。
+/// 「系统」：系统认不认我们。
 ///
 /// m288 起标签从「系统与网络」收成「系统」。id 仍是 `options.system`（改 id 会让
 /// 老用户的折叠状态失效，见 `Card::id`）。
 /// ★ m266：图片预读在「看图」卡（它改的是切图怎么被看到，不是后台层次）；
 ///   文件关联是独立窗（ini 没有它的键——关联态住注册表，修宪唯一例外）。
-fn system_body(h: &Handles, config: Rc<RefCell<Config>>) -> Element {
+///   联网来源（ini `download_source`）的入口在「关于」页「版本更新」卡，本卡只留系统关联。
+fn system_body(config: Rc<RefCell<Config>>) -> Element {
     Element::col()
         .fill()
         .spacing(0)
-        // ini 键：download_source（联网来源：解码器清单 / 插件清单 / 将来的软件本体更新
-        // **共用这一个**）。2026-10-30 用户口径：一个用户机器的网络是固定的，所以只该有
-        // 一个开关——两张下载卡左侧的下拉已撤，跟着这里走。
-        .child(option_row(
-            "下载源",
-            Element::dropdown(
-                crate::core::config::SourceId::ALL
-                    .iter()
-                    .map(|s| s.label().to_string())
-                    .collect(),
-                h.download_source,
-            )
-            .width(CONTROL_GROUP_W),
-        ))
         // 文件关联（m244 建窗；m314 起勾选持久、m315 起自愈 opt-in）：独立窗。
         // 勾选落 ini（ini 键：assoc_exts），点「应用」写一次；「自动维护」是窗内
         // 另一颗开关（ini 键：assoc_heal，**默认关**），开了才有定时核对。这里只给入口。

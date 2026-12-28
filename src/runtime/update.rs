@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use windui::core::EventCtx;
 
 use crate::core::config::Config;
+use crate::core::oplog::{AuditEvent, HostAction, HostActionKind};
 use crate::core::paths;
 use crate::core::update::{self, Plan, Version};
 use crate::ui::settings::Hub;
@@ -409,7 +410,25 @@ pub fn start_download(p: &Plan) -> Result<(), String> {
     let plan = p.clone();
     let spawned = spawn("rupix-update-fetch", move || {
         log::info!("开始下载更新包 {}：{}", plan.version, plan.urls[0]);
-        match download_job(&plan) {
+        let result = download_job(&plan);
+        let event = AuditEvent::HostAction(HostAction {
+            op_id: crate::platform::oplog::next_op_id(),
+            run_id: None,
+            plugin_id: "rupix".into(),
+            action: HostActionKind::HostUpdate,
+            committed: result.is_ok(),
+            detail: Some(match &result {
+                Ok(()) => format!("host_update version={} notes={}", plan.version, plan.notes),
+                Err(e) => format!(
+                    "host_update version={} notes={} err={e}",
+                    plan.version, plan.notes
+                ),
+            }),
+        });
+        if let Err(e) = crate::platform::oplog::append(&event) {
+            log::warn!("[oplog] event={} verdict=degraded err={e}", event.name());
+        }
+        match result {
             Ok(()) => finish(token, Event::Ready),
             Err(e) => finish(token, Event::DownloadFailed(e)),
         }

@@ -1,0 +1,38 @@
+{
+  "schema": 2,
+  "id": "contract.analyze",
+  "name": "Schema 2 contract fixture",
+  "version": "1.2.0",
+  "protocol": 2,
+  "min_host": "0.4.0",
+  "platforms": ["windows-x64"],
+  "commands": [
+    {
+      "id": "levels",
+      "name": "Levels",
+      "kind": "command",
+      "entry": "levels.exe",
+      "capabilities": ["image.read", "image.sampled", "ui.panel"]
+    },
+    {
+      "id": "channels",
+      "name": "Channels",
+      "kind": "editor",
+      "entry": "channels.exe",
+      "capabilities": ["image.read", "image.write", "settings.read", "settings.write"],
+      "run_ui": true,
+      "settings": [
+        {"key": "preset", "label": "Preset", "type": "choice", "choices": ["custom", "shadow"], "default": "custom"},
+        {"key": "r", "label": "R gain", "type": "int", "default": "100", "min": -400, "max": 400},
+        {"key": "g", "label": "G gain", "type": "int", "default": "100", "min": -400, "max": 400},
+        {"key": "b", "label": "B gain", "type": "int", "default": "100", "min": -400, "max": 400},
+        {"key": "rb", "label": "R bias", "type": "int", "default": "0", "min": -255, "max": 255},
+        {"key": "gb", "label": "G bias", "type": "int", "default": "0", "min": -255, "max": 255},
+        {"key": "bb", "label": "B bias", "type": "int", "default": "0", "min": -255, "max": 255},
+        {"key": "gamma", "label": "Gamma", "type": "int", "default": "100", "min": 30, "max": 300}
+      ],
+      "preview": {"op": "channel-linear", "gain": ["r", "g", "b"], "bias": ["rb", "gb", "bb"], "gamma": "gamma"},
+      "presets": {"shadow": {"gain": [100, 100, 100], "bias": [0, 0, 0], "gamma": 180}}
+    }
+  ]
+}

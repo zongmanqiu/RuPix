@@ -40,6 +40,14 @@ pub enum HeadlessCmd {
     /// 动作序列。边界与 `UiInput` 同口径——序列里每个元素仍必须过
     /// `core::ui_probe::parse_event` 的白名单精确键校验，绝不额外放宽字段。
     UiDrive,
+    /// 只读本地自检：账本降级态与最近已提交运行记录；不建窗、不联网、不改授权。
+    SelfCheck,
+    /// 只读发现：列出已安装插件的动作与 inputSchema（B-04 的工具定义来源）。
+    ListActions,
+    /// 内置会话/provider/面板诊断器：真跑脚本化事件流、租约迁移与面板生命周期。
+    SessionProbe,
+    /// 内置测试 provider 子进程：在插件管道上发多帧进度/心跳/取消 ACK 与终态。
+    EventProvider,
 }
 
 impl HeadlessCmd {
@@ -54,6 +62,10 @@ impl HeadlessCmd {
             Self::UiState => "ui-state",
             Self::UiInput => "ui-input",
             Self::UiDrive => "ui-drive",
+            Self::SelfCheck => "self-check",
+            Self::ListActions => "list-actions",
+            Self::SessionProbe => "session-probe",
+            Self::EventProvider => "event-provider",
         }
     }
 
@@ -68,6 +80,10 @@ impl HeadlessCmd {
             "--ui-state" => Some(Self::UiState),
             "--ui-input" => Some(Self::UiInput),
             "--ui-drive" => Some(Self::UiDrive),
+            "--self-check" => Some(Self::SelfCheck),
+            "--list-actions" => Some(Self::ListActions),
+            "--session-probe" => Some(Self::SessionProbe),
+            "--event-provider" => Some(Self::EventProvider),
             _ => None,
         }
     }
@@ -78,7 +94,14 @@ impl HeadlessCmd {
     pub const fn needs_path(self) -> bool {
         !matches!(
             self,
-            Self::ListFormats | Self::UiState | Self::UiInput | Self::UiDrive
+            Self::ListFormats
+                | Self::UiState
+                | Self::UiInput
+                | Self::UiDrive
+                | Self::SelfCheck
+                | Self::ListActions
+                | Self::SessionProbe
+                | Self::EventProvider
         )
     }
 }
@@ -100,6 +123,30 @@ pub struct Headless {
     pub drive_json: Option<String>,
 }
 
+/// `--run-plugin <run_key> [图片]`：无头同步执行命令型插件（MCP/AI 的正式动作入口起点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPlugin {
+    pub plugin_id: String,
+    pub image_path: Option<PathBuf>,
+    /// 重复的 `--action-arg key=value` 原文；类型转换交给动作 schema 校验。
+    pub action_args: Vec<String>,
+}
+
+/// `--generate <exe 或已安装动作 id> --output <路径>`：真实生成器的无窗口调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generate {
+    /// 本地 exe 路径；不是文件时按已安装动作 id 查表。
+    pub entry: PathBuf,
+    pub output: PathBuf,
+    pub action_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub scheme: String,
+    pub overwrite: bool,
+    /// 把已校验结果作为分析动作输入，回一行最小统计。
+    pub analyze: bool,
+}
+
 /// 解析结果。字段彼此独立，调用方按用途各取所需。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
@@ -117,8 +164,20 @@ pub struct Args {
     pub safe_mode: bool,
     /// 无头命令面（m293）：`--list` / `--metadata` / `--thumbnail` / `--render`。
     pub headless: Option<Headless>,
+    /// `--run-plugin <run_key> [图片]`：显式调用已安装命令型插件。
+    pub run_plugin: Option<RunPlugin>,
+    /// `--generate <exe 或动作 id> --output <路径>`：显式调用生成器的无窗口入口。
+    pub generate: Option<Generate>,
+    /// `--generate` 出现过；与 `headless_flag` 同理，缺输出时不能静默起 GUI。
+    pub generate_flag: bool,
+    /// `--subscription-summary <订阅 JSON>`：可重复，只读解析并合并预览，不下载。
+    pub subscription_summary: Vec<PathBuf>,
     /// 无头动词出现过、但没拿到路径。与 `probe_flag` 同理：少了这一位会静默起 GUI。
     pub headless_flag: bool,
+    /// 内置事件 provider 子进程要连接的宿主管道名（由 `extensions::run` 生成）。
+    pub rupix_pipe: Option<String>,
+    /// 内置事件 provider 协商的协议版本。
+    pub rupix_protocol: Option<u32>,
     /// 认不出来的 `--*` 选项。解析器**不**自己打日志：warn 属于表现层，
     /// 留在这里，`main` 与测试都能看见同一份事实。
     pub unknown: Vec<String>,
@@ -127,6 +186,9 @@ pub struct Args {
 /// 是不是一条无头命令。单实例闸门、GUI 装配都由它分流。
 pub fn is_headless(args: &Args) -> bool {
     args.headless.is_some()
+        || args.run_plugin.is_some()
+        || args.generate.is_some()
+        || !args.subscription_summary.is_empty()
 }
 
 /// 单实例闸门要不要生效：**只有 GUI 才要**。
@@ -136,7 +198,7 @@ pub fn is_headless(args: &Args) -> bool {
 /// 放在 lib 里而不是 `main.rs`，是因为 `tests/` 链接不到 bin target——闸门例外必须
 /// 有单测盯着，否则哪天少一个分支就是「命令被转发给 GUI、自己没跑」。
 pub fn needs_instance_gate(args: &Args) -> bool {
-    !is_headless(args) && args.probe.is_none() && args.bench.is_none()
+    !is_headless(args) && args.probe.is_none() && args.bench.is_none() && !args.generate_flag
 }
 
 /// 一次遍历分辨「离屏探针」「safe-mode」「无头命令」「未知选项」。
@@ -168,6 +230,122 @@ pub fn parse(argv: &[String]) -> Args {
             }
         } else if a == "--safe-mode" {
             out.safe_mode = true;
+        } else if a == "--rupix-pipe" {
+            out.rupix_pipe = it.next().cloned();
+        } else if a == "--rupix-protocol" {
+            out.rupix_protocol = it.next().and_then(|s| s.parse::<u32>().ok());
+        } else if a == "--run-plugin" {
+            let plugin_id = it.next().cloned().unwrap_or_default();
+            let mut image_path = None;
+            let mut action_args = Vec::new();
+            // 图片与 `--action-arg` 谁先谁后都认：老调用只有一个位置参数，新调用
+            // 可以重复给参数；`--` 开关一律不再被误吞成图片路径。
+            while let Some(next) = it.peek().cloned() {
+                if next == "--action-arg" {
+                    it.next();
+                    match it.next() {
+                        Some(arg) => action_args.push(arg.clone()),
+                        None => action_args.push(String::new()),
+                    }
+                } else if !next.starts_with("--") && image_path.is_none() {
+                    it.next();
+                    image_path = Some(PathBuf::from(next));
+                } else {
+                    break;
+                }
+            }
+            out.run_plugin = Some(RunPlugin {
+                plugin_id,
+                image_path,
+                action_args,
+            });
+        } else if a == "--subscription-summary" {
+            match it.next() {
+                Some(path) => out.subscription_summary.push(PathBuf::from(path)),
+                None => out.unknown.push("--subscription-summary".to_string()),
+            }
+        } else if a == "--generate" {
+            out.generate_flag = true;
+            let entry = it.next().map(PathBuf::from).unwrap_or_default();
+            let mut output: Option<PathBuf> = None;
+            let mut action_id = "sdk-template-generate.checkerboard".to_string();
+            let mut width = 64u32;
+            let mut height = 64u32;
+            let mut scheme = "mono".to_string();
+            let mut overwrite = false;
+            let mut analyze = false;
+            while let Some(next) = it.peek().cloned() {
+                match next.as_str() {
+                    "--output" => {
+                        it.next();
+                        match it.peek().filter(|s| !s.starts_with("--")).cloned() {
+                            Some(value) => {
+                                it.next();
+                                output = Some(PathBuf::from(value));
+                            }
+                            None => out.unknown.push("--output".to_string()),
+                        }
+                    }
+                    "--action" => {
+                        it.next();
+                        match it.next() {
+                            Some(value) => action_id = value.clone(),
+                            None => out.unknown.push("--action".to_string()),
+                        }
+                    }
+                    "--width" => {
+                        it.next();
+                        match it.peek().and_then(|s| s.parse::<u32>().ok()) {
+                            Some(value) => {
+                                it.next();
+                                width = value;
+                            }
+                            None => out.unknown.push("--width".to_string()),
+                        }
+                    }
+                    "--height" => {
+                        it.next();
+                        match it.peek().and_then(|s| s.parse::<u32>().ok()) {
+                            Some(value) => {
+                                it.next();
+                                height = value;
+                            }
+                            None => out.unknown.push("--height".to_string()),
+                        }
+                    }
+                    "--scheme" => {
+                        it.next();
+                        match it.peek().filter(|s| !s.starts_with("--")).cloned() {
+                            Some(value) => {
+                                it.next();
+                                scheme = value.clone();
+                            }
+                            None => out.unknown.push("--scheme".to_string()),
+                        }
+                    }
+                    "--overwrite" => {
+                        it.next();
+                        overwrite = true;
+                    }
+                    "--analyze" => {
+                        it.next();
+                        analyze = true;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(output) = output {
+                out.generate = Some(Generate {
+                    entry,
+                    output,
+                    action_id,
+                    width,
+                    height,
+                    scheme,
+                    overwrite,
+                    analyze,
+                });
+            }
         } else if let Some(cmd) = HeadlessCmd::from_option(a) {
             out.headless_flag = true;
             if !cmd.needs_path() {
@@ -222,6 +400,19 @@ pub fn parse(argv: &[String]) -> Args {
             }
         } else if a.starts_with("--") {
             out.unknown.push(a.clone());
+        }
+    }
+    // `--event-provider` 自身不吞参数：管道名由 `--rupix-pipe` 在后面给，
+    // 解析完整段 argv 后再回填到 headless.path，避免和 spawn_plugin 的参数顺序耦合。
+    if let Some(pipe) = out.rupix_pipe.clone() {
+        if out
+            .headless
+            .as_ref()
+            .is_some_and(|h| h.cmd == HeadlessCmd::EventProvider)
+        {
+            if let Some(headless) = out.headless.as_mut() {
+                headless.path = PathBuf::from(pipe);
+            }
         }
     }
     out
@@ -352,6 +543,15 @@ mod tests {
         assert!(f.headless.as_ref().unwrap().path.as_os_str().is_empty());
         assert!(f.headless_flag);
 
+        let sc = parse(&argv(&["rupix.exe", "--self-check"]));
+        assert_eq!(sc.unknown, Vec::<String>::new());
+        assert_eq!(
+            sc.headless.as_ref().map(|h| h.cmd),
+            Some(HeadlessCmd::SelfCheck)
+        );
+        assert!(sc.headless.as_ref().unwrap().path.as_os_str().is_empty());
+        assert!(sc.headless_flag);
+
         // --ui-state 与 list-formats 同族：不吃路径；它是走管道的只读状态动词。
         let u = parse(&argv(&["rupix.exe", "--ui-state"]));
         assert_eq!(u.unknown, Vec::<String>::new());
@@ -424,6 +624,28 @@ mod tests {
         assert!(f.headless.is_some(), "无路径动词不许被判成缺路径");
     }
 
+    #[test]
+    fn run_plugin_parses_optional_image_and_bypasses_gui_gate() {
+        let a = parse(&argv(&["rupix.exe", "--run-plugin", "analyze:levels"]));
+        let rp = a.run_plugin.as_ref().expect("must parse run_plugin");
+        assert_eq!(rp.plugin_id, "analyze:levels");
+        assert!(rp.image_path.is_none());
+        assert!(is_headless(&a));
+        assert!(!needs_instance_gate(&a));
+        let with_img = parse(&argv(&[
+            "rupix.exe",
+            "--run-plugin",
+            "analyze:levels",
+            "D:\\样例 图.png",
+        ]));
+        let rp = with_img.run_plugin.as_ref().expect("must parse with image");
+        assert_eq!(
+            rp.image_path.as_deref(),
+            Some(std::path::Path::new("D:\\样例 图.png"))
+        );
+        assert!(with_img.unknown.is_empty());
+    }
+
     /// 闸门例外：五个动词一律绕开，GUI 一律进，老探针 / 基准照旧绕开。
     /// ★ 负向臂：把 `is_headless` 这一项从判据里拿掉（即旧公式），五个动词就会
     /// 被判成"要进闸门"——那正是「命令被转发给 GUI、自己没跑」的老故障。
@@ -437,6 +659,8 @@ mod tests {
             HeadlessCmd::ListFormats,
             HeadlessCmd::UiState,
             HeadlessCmd::UiInput,
+            HeadlessCmd::UiDrive,
+            HeadlessCmd::SelfCheck,
         ] {
             let a = Args {
                 headless: Some(Headless {
@@ -467,6 +691,65 @@ mod tests {
             ..Default::default()
         };
         assert!(!needs_instance_gate(&bench), "老基准通道不许被改坏");
+    }
+
+    #[test]
+    fn list_actions_is_a_read_only_pathless_verb() {
+        let a = parse(&argv(&["rupix.exe", "--list-actions"]));
+        assert_eq!(a.unknown, Vec::<String>::new());
+        assert_eq!(
+            a.headless.as_ref().map(|h| h.cmd),
+            Some(HeadlessCmd::ListActions)
+        );
+        assert!(!HeadlessCmd::ListActions.needs_path());
+        assert_eq!(HeadlessCmd::ListActions.name(), "list-actions");
+        assert!(is_headless(&a));
+    }
+
+    #[test]
+    fn run_plugin_accepts_repeated_action_args_without_losing_the_image() {
+        let a = parse(&argv(&[
+            "rupix.exe",
+            "--run-plugin",
+            "analyze.levels",
+            "--action-arg",
+            "level=3",
+            "D:\\样例.png",
+            "--action-arg",
+            "note=x=y",
+        ]));
+        let rp = a.run_plugin.as_ref().expect("run_plugin");
+        assert_eq!(rp.plugin_id, "analyze.levels");
+        assert_eq!(
+            rp.image_path.as_deref(),
+            Some(std::path::Path::new("D:\\样例.png"))
+        );
+        assert_eq!(rp.action_args, vec!["level=3", "note=x=y"]);
+        assert!(a.unknown.is_empty());
+
+        let legacy = parse(&argv(&["rupix.exe", "--run-plugin", "analyze:levels"]));
+        let rp = legacy.run_plugin.as_ref().expect("legacy run_plugin");
+        assert!(rp.action_args.is_empty());
+        assert!(rp.image_path.is_none());
+    }
+
+    #[test]
+    fn generate_output_rejects_an_option_like_value() {
+        let a = parse(&argv(&[
+            "rupix.exe",
+            "--generate",
+            "gen.exe",
+            "--output",
+            "--overwrite",
+            "out.png",
+        ]));
+        assert!(a.generate.is_none(), "--output 不能吃掉另一个选项当路径");
+        assert!(a.generate_flag);
+        assert!(
+            a.unknown.iter().any(|x| x == "--output"),
+            "缺值的 --output 必须留给调用方报参数错：{:?}",
+            a.unknown
+        );
     }
 
     /// 新增五个动词后，老的 `--probe-decode` / `--bench-thumb` 解析逐值不变。

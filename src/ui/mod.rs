@@ -78,6 +78,8 @@ pub mod tray;
 pub mod tree;
 pub mod update_state;
 pub mod update_window;
+/// 统一 ViewModel 的宿主原生渲染器（不把主题 / 焦点 / 缩放交给插件）。
+pub mod view_model;
 pub mod window;
 
 // ── 层内中枢（2026-10-26，对标 CurSeen 的同款做法）────────────────────
