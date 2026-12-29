@@ -69,6 +69,7 @@ pub fn static_entries() -> Vec<Entry> {
         s("显示操作按钮", TAB_OPTIONS, "options.browse", 6),
         // 选项 ▸ 系统（Card::OptionsSystem）；下载源已迁至「关于 ▸ 版本更新」
         s("文件关联", TAB_OPTIONS, "options.system", 0),
+        s("恢复默认设置", TAB_OPTIONS, "options.system", 1),
         s("极简模式", TAB_OPTIONS, "options.system", 1),
         s("棋盘格背景", TAB_OPTIONS, "options.system", 2),
         // 快捷键 ▸ 键盘（Card::KeysKeyboard）—— 动作名由 register_dynamic 追加
@@ -87,6 +88,7 @@ pub fn static_entries() -> Vec<Entry> {
             1,
         ),
         s("已安装插件", TAB_EXTENSIONS, "plugins.installed", 0),
+        s("运行记录 · 自检", TAB_EXTENSIONS, "plugins.audit", 0),
         // 下载 ▸ 两张新卡。
         s("订阅源", TAB_DOWNLOADS, "download.subscriptions", 1),
         s("全部可下载", TAB_DOWNLOADS, "download.catalog", 2),
@@ -124,6 +126,7 @@ pub const STATIC_REQUIRED: &[&str] = &[
     "幻灯片间隔 (秒)",
     "显示操作按钮",
     "文件关联",
+    "恢复默认设置",
     "极简模式",
     "棋盘格背景",
     "空格看图（固定）",
@@ -206,6 +209,7 @@ mod tests {
         "decoders.installed",
         "decoders.preferred",
         "plugins.installed",
+        "plugins.audit",
         "download.subscriptions",
         "download.catalog",
     ];

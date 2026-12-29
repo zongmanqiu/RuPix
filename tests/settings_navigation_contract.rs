@@ -10,7 +10,8 @@ use rupix_lib::core::download::{
     SubscriptionSource,
 };
 use rupix_lib::ui::settings::{
-    download_page, download_signals, extensions_page, filter_download_items, test_handles, Card,
+    about_page, download_page, download_signals, extensions_page, filter_download_items,
+    options_page, shortcuts::shortcuts_ui, shortcuts_page, test_handles, Card,
 };
 use windui::core::Tree;
 use windui::event::{MouseButton, PointerEvent, PointerKind};
@@ -41,6 +42,7 @@ fn card_registry_registers_two_download_cards_and_keeps_installed_ids() {
             "decoders.installed",
             "decoders.preferred",
             "plugins.installed",
+            "plugins.audit",
             "download.subscriptions",
             "download.catalog",
         ]
@@ -78,8 +80,17 @@ fn extensions_page_shows_four_sections_without_download_card() {
     for (i, (&zone, title)) in zones.iter().zip(titles.iter()).enumerate() {
         let node = tree.get(zone).expect("区");
         assert!(node.bounds.h > 0, "第 {i} 区高度塌成 0");
-        assert!(node.children.len() >= 2, "第 {i} 区应有标题 + 正文");
+        assert_eq!(
+            node.children.len(),
+            2,
+            "第 {i} 区应是「标题条 + 正文」两张卡"
+        );
         let header = node.children[0];
+        assert_eq!(
+            tree.get(header).expect("标题条").children.len(),
+            3,
+            "第 {i} 区标题条应与其余卡同款：标题 + 弹性间隔 + 折叠箭头"
+        );
         let label = tree.get(header).expect("标题条").children[0];
         let width = tree.get(label).expect("标题文本").bounds.w;
         assert_eq!(
@@ -98,6 +109,123 @@ fn extensions_page_shows_four_sections_without_download_card() {
             "第 {i} 区正文高度塌成 0：内容看不见"
         );
     }
+
+    // 「运行记录 · 自检」的「刷新」按钮在正文里，不在标题条里。
+    let audit = tree.get(zones[3]).expect("运行记录卡");
+    let audit_header = audit.children[0];
+    let audit_body = audit.children[1];
+    assert!(
+        !widths_in(&tree, audit_header).contains(&btn_label_width("刷新")),
+        "「刷新」按钮不得留在标题条里"
+    );
+    assert!(
+        widths_in(&tree, audit_body).contains(&btn_label_width("刷新")),
+        "「刷新」按钮应在运行记录卡正文内"
+    );
+
+    // 折叠是活开关：和其余卡一样，收起后只剩标题条高，整页内容高度随之下降。
+    let header_h = tree.get(audit_header).expect("运行记录标题条").bounds.h;
+    let expanded_h = audit.bounds.h;
+    let expanded_content_h = tree.get(root).expect("页面").content_h;
+    h.card(Card::PluginsAudit).set(false);
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    assert_eq!(
+        tree.get(zones[3]).expect("运行记录卡").bounds.h,
+        header_h,
+        "收起「运行记录 · 自检」后卡片应只剩标题条那么高"
+    );
+    assert!(
+        tree.get(root).expect("页面").content_h < expanded_content_h,
+        "收起运行记录卡后整页内容高度应下降"
+    );
+    h.card(Card::PluginsAudit).set(true);
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    assert_eq!(
+        tree.get(zones[3]).expect("运行记录卡").bounds.h,
+        expanded_h,
+        "再展开「运行记录 · 自检」应回到原高"
+    );
+}
+
+#[test]
+fn factory_reset_moves_from_shortcuts_to_options_system_with_two_step_confirm() {
+    let cfg = Rc::new(RefCell::new(Config::default()));
+    let h = test_handles();
+
+    // 快捷键页不再有「恢复默认」按钮。
+    let (capturing, texts) = shortcuts_ui();
+    let mut tree = Tree::new();
+    let root = shortcuts_page(&h, cfg.clone(), capturing, texts)
+        .fill()
+        .build(&mut tree);
+    tree.root = Some(root);
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    let mut canvas = TextCanvas::default();
+    tree.paint(&mut canvas);
+    assert!(
+        !canvas.0.iter().any(|(t, _)| t == "恢复默认"),
+        "快捷键页的「恢复默认」按钮应已删除"
+    );
+
+    // 整份恢复默认落在「选项 ▸ 系统」卡，先点只出确认条，取消即收起。
+    // 收起前三张卡，让系统卡落进 480 高视口内（否则页末按钮在滚动区外，点不到）。
+    h.card_browse.set(false);
+    h.card_appearance.set(false);
+    h.card_window.set(false);
+    let mut tree = Tree::new();
+    let root = options_page(&h, cfg).fill().build(&mut tree);
+    tree.root = Some(root);
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    let mut canvas = TextCanvas::default();
+    tree.paint(&mut canvas);
+    assert!(
+        canvas.0.iter().any(|(t, _)| t == "恢复默认设置"),
+        "选项 ▸ 系统应有「恢复默认设置」行"
+    );
+    assert!(
+        !canvas.0.iter().any(|(t, _)| t == "确认恢复"),
+        "未点「恢复默认…」前不该出现确认条"
+    );
+
+    click_button_text(&mut tree, "恢复默认…");
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    let mut canvas = TextCanvas::default();
+    tree.paint(&mut canvas);
+    assert!(
+        canvas.0.iter().any(|(t, _)| t == "确认恢复"),
+        "点击后应出现二步确认条"
+    );
+
+    click_button_text(&mut tree, "取消");
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    let mut canvas = TextCanvas::default();
+    tree.paint(&mut canvas);
+    assert!(
+        !canvas.0.iter().any(|(t, _)| t == "确认恢复"),
+        "取消后确认条应收起"
+    );
+}
+
+#[test]
+fn about_source_dropdown_fits_its_short_labels() {
+    let h = test_handles();
+    let mut tree = Tree::new();
+    let root = about_page(&h).fill().build(&mut tree);
+    tree.root = Some(root);
+    tree.layout_root(Size::new(640, 480), &mut NullTextEngine);
+    let mut rects = Vec::new();
+    bounds_in(&tree, root, &mut rects);
+    // 「Gitee / GitHub」只有短标签，下拉按内容自然宽（≈90px），不该占 CONTROL_GROUP_W(200)。
+    assert!(
+        !rects.iter().any(|r| r.w == 200 && r.h == 30),
+        "关于页更新源下拉不该再用 200px 控件列宽"
+    );
+    assert!(
+        rects
+            .iter()
+            .any(|r| (60..=120).contains(&r.w) && r.h >= 28 && r.h <= 42),
+        "关于页更新源下拉应按短标签自然宽呈现"
+    );
 }
 
 const NAV_DECODERS_JSON: &str = r#"[

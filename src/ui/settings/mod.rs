@@ -46,7 +46,7 @@ pub mod shortcuts;
 // 各页与行版式的名字在这里**再发布一次**：子模块之间不许互相引用（那会织出一张网），
 // 它们一律只 `use super::*` 拿父模块的可见名字。`ExtRow` 走 `pub use` 是因为 `Handles`
 // 的 `pub` 字段用它当类型——不给公开可达路径，clippy 的 private_interfaces 会判红。
-pub(crate) use about::*;
+pub use about::*;
 // ★ 这里的 `decoders::` 是**本模块的子模块**（设置页的「解码器」页），不是 `crate::decoders`
 //   （解码器宿主层）。两者 2026-10-26 起同名——宿主层从 `decoders` 改叫 `decoders` 之后，
 //   裸写 `decoders::` 会先撞上本模块的同名子模块。凡要指**宿主层**一律写全 `crate::decoders::`。
@@ -55,20 +55,20 @@ pub(crate) use decoders_tab::*;
 pub use download_page::{
     add_custom_subscription, dispatch_download, download_info_key, download_page, download_signals,
     filter_download_items, host_confirm, import_local_json, installed_decoder_id,
-    load_local_subscriptions, remove_subscription, row_download_command, start_refresh_custom,
-    DownloadCommand, DownloadSignals,
+    load_local_subscriptions, remove_subscription, row_download_command,
+    start_add_online_subscription, start_refresh_custom, DownloadCommand, DownloadSignals,
 };
 pub use extensions_page::extensions_page;
 pub(crate) use extensions_tab::*;
 pub use exts::ExtRow;
 pub(crate) use exts::*;
-pub(crate) use options::*;
+pub use options::*;
 pub(crate) use rows::{
     action_slot, btn, btn_action, btn_danger, check_row, choice_row, divider, info_row, nav_rail,
     option_row, option_row_inset, search_box, section_card, slider_row, version_cell, ActionTone,
     OnSwitch,
 };
-pub(crate) use shortcuts::*;
+pub use shortcuts::*;
 
 // 设计令牌：**全 `ui/` 层共用**的那一份（[`crate::ui::tokens`]，对齐 CurSeen `ui/tokens.rs`）。
 //
@@ -144,6 +144,7 @@ pub fn test_handles() -> Handles {
         card_system: sig(true),
         card_ext_installed: sig(true),
         card_ext_available: sig(true),
+        card_ext_audit: sig(true),
         ui_theme: signal(0),
         download_source: signal(0),
         update: UpdateState::new(),
@@ -194,13 +195,14 @@ pub enum Card {
     DecodersInstalled,
     DecodersPreferred,
     PluginsInstalled,
+    PluginsAudit,
     DownloadSubscriptions,
     DownloadCatalog,
 }
 
 impl Card {
     /// 全部卡片（页序）。加卡只在这里加一行——`ui_cards` 的白名单就是它。
-    pub const ALL: [Card; 12] = [
+    pub const ALL: [Card; 13] = [
         Card::OptionsAppearance,
         Card::OptionsWindow,
         Card::OptionsBrowse,
@@ -211,6 +213,7 @@ impl Card {
         Card::DecodersInstalled,
         Card::DecodersPreferred,
         Card::PluginsInstalled,
+        Card::PluginsAudit,
         Card::DownloadSubscriptions,
         Card::DownloadCatalog,
     ];
@@ -229,6 +232,7 @@ impl Card {
             Card::DecodersInstalled => "decoders.installed",
             Card::DecodersPreferred => "decoders.preferred",
             Card::PluginsInstalled => "plugins.installed",
+            Card::PluginsAudit => "plugins.audit",
             Card::DownloadSubscriptions => "download.subscriptions",
             Card::DownloadCatalog => "download.catalog",
         }
@@ -389,6 +393,8 @@ pub struct Handles {
     /// 页面一重建就弹回展开——那本身就是个缺陷，不只是"没落盘"）。
     pub card_ext_installed: Signal<bool>,
     pub card_ext_available: Signal<bool>,
+    /// 「扩展」页「运行记录 · 自检」卡展开态（与其余卡同走 `ui_cards` 落盘）。
+    pub card_ext_audit: Signal<bool>,
 }
 
 /// 解析「固定尺寸 (宽, 高)」组合输入（`,`／`，`／`x`／`×` 皆可作分隔，宽松容错）。
@@ -418,6 +424,7 @@ impl Handles {
             Card::DecodersInstalled => self.card_installed,
             Card::DecodersPreferred => self.card_preferred,
             Card::PluginsInstalled => self.card_ext_installed,
+            Card::PluginsAudit => self.card_ext_audit,
             Card::DownloadSubscriptions => self.card_download,
             Card::DownloadCatalog => self.card_ext_available,
         }
@@ -597,7 +604,8 @@ impl Handles {
                 self.remote_recompute();
             }
         }
-        // ini 键：ui_cards（设置页各张卡的**收起**列表，分号分隔；空 = 全部展开）。
+        // ini 键：ui_cards（设置页各张卡的**收起**列表，分号分隔；空 = 全部展开，
+        // 出厂默认 = 全部收起，见 `core::config::DEFAULT_UI_CARDS_COLLAPSED`）。
         //
         // 存"收起的"而不是"展开的"：卡片会随版本增删，存展开集就得替每一枚新卡决定
         // 一个默认值；存收起集意味着**新卡天然是展开的**，老用户的 ini 里没有它就不收。
@@ -688,7 +696,7 @@ impl Handles {
             self.opacity.set(opacity_to_slider(c.opacity));
         }
         // 卡片展开态（ini 键 ui_cards）：盘上存的是**收起**的 id，命中就收起；
-        // ini 里没提到的卡 = 展开。只在值不同时写信号——否则每帧 `push` 都会标脏。
+        // 出厂默认全收起，用户点开的卡从列表里摘掉。只在值不同时写信号——否则每帧 `push` 都会标脏。
         for card in Card::ALL {
             let collapsed = c.ui_cards_collapsed.iter().any(|x| x == card.id());
             put_b(&self.card(card), !collapsed);
@@ -1024,6 +1032,7 @@ pub(crate) fn settings_window(config: &Rc<RefCell<Config>>, hub: &Hub) -> Window
             card_system: sig(expanded(Card::OptionsSystem)),
             card_ext_installed: sig(expanded(Card::PluginsInstalled)),
             card_ext_available: sig(expanded(Card::DownloadCatalog)),
+            card_ext_audit: sig(expanded(Card::PluginsAudit)),
             ui_theme: signal(c.ui_theme.ui_index()),
             download_source: signal(c.download_source.ui_index()),
             update: UpdateState::new(),
@@ -1372,17 +1381,40 @@ pub(crate) mod tests {
 
     pub(crate) use super::test_handles;
 
+    /// 出厂默认：设置页所有卡片收起，列表与 [`Card::ALL`] 一一对应（漏抄一边就红）。
+    #[test]
+    fn default_collapsed_cards_cover_every_registered_card() {
+        let want: Vec<String> = Card::ALL.iter().map(|c| c.id().to_string()).collect();
+        assert_eq!(
+            Config::default().ui_cards_collapsed,
+            want,
+            "出厂 ui_cards 必须与 Card::ALL 一一对应"
+        );
+        let h = test_handles();
+        h.push(&Config::default());
+        assert!(
+            Card::ALL.into_iter().all(|c| !h.card(c).get()),
+            "出厂配置推给句柄后所有卡都应收起"
+        );
+    }
+
     /// 设置页卡片的展开态落盘（m243）：界面 → 配置按 [`Card::id`] 收集，配置 → 界面按
     /// 同一张表回填。两向合起来才是用户要的"关窗再开还是刚才那样"。
     #[test]
     fn card_states_round_trip_through_config() {
+        // 从"全展开"起步（用户把出厂全收起的卡逐张点开后的状态）。
         let h = test_handles();
         let mut c = Config::default();
-        // 出厂状态：全展开 ⇒ 盘上那串是空的（一个 id 都不写）。
+        c.ui_cards_collapsed.clear();
+        h.push(&c);
         h.sync(&mut c);
-        assert!(c.ui_cards_collapsed.is_empty(), "默认不该有收起的卡");
-        // 收起三张，**故意选不同页**：枚举与字段要是按位置瞎对，这几行会串页。
+        assert!(
+            c.ui_cards_collapsed.is_empty(),
+            "全展开时盘上不该有收起的卡"
+        );
+        // 收起四张，**故意选不同页**：枚举与字段要是按位置瞎对，这几行会串页。
         h.card(Card::OptionsWindow).set(false);
+        h.card(Card::PluginsAudit).set(false);
         h.card(Card::DownloadSubscriptions).set(false);
         h.card(Card::DownloadCatalog).set(false);
         h.sync(&mut c);
@@ -1390,6 +1422,7 @@ pub(crate) mod tests {
             c.ui_cards_collapsed,
             vec![
                 "options.window".to_string(),
+                "plugins.audit".to_string(),
                 "download.subscriptions".to_string(),
                 "download.catalog".to_string()
             ],
@@ -1397,13 +1430,14 @@ pub(crate) mod tests {
         );
         // 再跑一帧不许重复标脏——`sync` 是每帧轮询，标脏就是每帧重绘 + 每帧落盘。
         assert!(!h.sync(&mut c), "状态没变时 sync 不许标脏");
-        // 配置 → 界面：换一套信号模拟"关窗再开"，`push` 得把那三张重新收起来。
+        // 配置 → 界面：换一套信号模拟"关窗再开"，`push` 得把那四张重新收起来。
         let h2 = test_handles();
         h2.push(&c);
         assert!(
             !h2.card(Card::OptionsWindow).get(),
             "重开设置页时 options.window 应仍是收起"
         );
+        assert!(!h2.card(Card::PluginsAudit).get());
         assert!(!h2.card(Card::DownloadSubscriptions).get());
         assert!(!h2.card(Card::DownloadCatalog).get());
         assert!(h2.card(Card::KeysMouse).get(), "没被收起的卡必须展开");
@@ -1617,7 +1651,9 @@ pub(crate) mod tests {
         // m392：看图卡 +1（新增「插件结果自动打开」勾选，与 scan open.url 同口径的开关），整页 22→23 行。
         // m393（C9）：看图卡再 +1（新增「大图预览先出」开关），整页 23→24 行。
         // 2026-12-22：「下载源」从选项 ▸ 系统移到「关于 ▸ 版本更新」下拉，系统卡 2→1，整页 24→23。
-        let want = [8, 6, 8, 1];
+        // 2026-12-28：整份「恢复默认设置」从快捷键页迁进系统卡，系统卡 1→2（+1 条收起时不占高的
+        // 两步确认条 = 3 个子节点），整页 23→24 项。
+        let want = [8, 6, 8, 3];
         let mut rows = 0;
         for (i, (card, n)) in cards.iter().zip(want).enumerate() {
             let node = tree.get(*card).expect("卡");
@@ -1631,7 +1667,11 @@ pub(crate) mod tests {
             assert_eq!(got, n, "卡 {i} 行数不对（分组串位了？）");
             rows += got;
         }
-        assert_eq!(rows, 23, "23 项一项都不能在分组里丢");
+        assert_eq!(
+            rows - 1,
+            24,
+            "24 项一项都不能在分组里丢（系统卡末子是确认条，不是设置行）"
+        );
 
         // m328：卡序变成 看图 / 界面 / 窗口 / 系统，窗口卡是第 3 张。
         let expanded_card_h = tree.get(cards[2]).expect("窗口卡").bounds.h;

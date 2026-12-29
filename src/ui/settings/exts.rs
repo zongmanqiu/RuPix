@@ -351,6 +351,7 @@ pub mod tests {
             card_system: sig(true),
             card_ext_installed: sig(true),
             card_ext_available: sig(true),
+            card_ext_audit: sig(true),
 
             ui_theme: signal(0),
             download_source: signal(0),

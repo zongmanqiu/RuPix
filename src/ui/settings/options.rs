@@ -268,7 +268,12 @@ fn browse_body(h: &Handles) -> Element {
 /// ★ m266：图片预读在「看图」卡（它改的是切图怎么被看到，不是后台层次）；
 ///   文件关联是独立窗（ini 没有它的键——关联态住注册表，修宪唯一例外）。
 ///   联网来源（ini `download_source`）的入口在「关于」页「版本更新」卡，本卡只留系统关联。
+///
+/// 2026-12-28：整份「恢复默认设置」从快捷键页迁到本卡（原来只复位快捷键与鼠标，
+/// 现在按用户口径恢复**所有配置**）。两步确认后删 `<exe>/rupix.ini` 并重启；
+/// `recent.txt` / `reading.txt` / 主题 / 插件设置是用户数据，不动。
 fn system_body(config: Rc<RefCell<Config>>) -> Element {
+    let confirm = signal(false);
     Element::col()
         .fill()
         .spacing(0)
@@ -281,4 +286,51 @@ fn system_body(config: Rc<RefCell<Config>>) -> Element {
                 super::super::association::show(ctx, config.clone());
             }),
         ))
+        .child(option_row(
+            "恢复默认设置",
+            btn("恢复默认…").on_click(move |ctx: &mut EventCtx| {
+                confirm.set(true);
+                ctx.mark_dirty();
+            }),
+        ))
+        // 二步显式确认（与「下载 ▸ 替换宿主本体」同款）：删配置 + 重启不可逆，
+        // 不弹额外窗口，确认条就地出现在这一行下面，取消即收起。
+        .child(
+            Element::row()
+                .fill()
+                .height(ROW_H)
+                .cross(Align::Center)
+                .spacing(8)
+                .padding_xy(16, 0)
+                .visible_when(move || confirm.get())
+                .child(
+                    Element::label("删除 rupix.ini 并重启，恢复出厂设置？")
+                        .font_size(SIZE_BODY)
+                        .fg(to_color(TEXT_SECONDARY))
+                        .weight(1.0)
+                        .max_lines(1)
+                        .truncate(Truncate::End),
+                )
+                .child(btn_action("确认恢复", ActionTone::Warning).on_click({
+                    move |ctx: &mut EventCtx| {
+                        confirm.set(false);
+                        if let Err(e) = crate::core::config::reset_config_file() {
+                            log::warn!("恢复出厂设置失败：{e}");
+                            return;
+                        }
+                        if let Err(e) = crate::platform::process::schedule_restart() {
+                            log::warn!("安排重启失败：{e}");
+                            return;
+                        }
+                        windui::platform::post_quit();
+                        ctx.mark_dirty();
+                    }
+                }))
+                .child(btn("取消").on_click({
+                    move |ctx: &mut EventCtx| {
+                        confirm.set(false);
+                        ctx.mark_dirty();
+                    }
+                })),
+        )
 }

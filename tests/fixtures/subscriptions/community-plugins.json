@@ -1,0 +1,22 @@
+{
+  "schema": 2,
+  "id": "community-plugins",
+  "label": "社区插件测试源",
+  "official": false,
+  "mirror": "community",
+  "updated": "2026-12-29",
+  "items": [
+    {
+      "type": "plugin",
+      "effect": "install_plugin_zip",
+      "id": "lab-histogram",
+      "name": "实验室直方图",
+      "version": "2.3.1",
+      "protocol": 2,
+      "purpose": "统计像素分布并输出 CSV",
+      "author": "社区实验室",
+      "category": "分析",
+      "url": "https://community.example/lab-histogram_2.3.1.zip"
+    }
+  ]
+}

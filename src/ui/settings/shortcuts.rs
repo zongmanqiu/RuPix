@@ -65,7 +65,7 @@ fn readonly_hotkey_box(text: &str) -> Element {
 }
 
 /// 把「配置 + 捕获态」推到快捷键页各行的显示文本信号（值没变不 set，避免无谓
-/// 重绘）。静态树只建一次，所有改状态的地方——点框、失焦、捕获写回、恢复默认
+/// 重绘）。静态树只建一次，所有改状态的地方——点框、失焦、捕获写回
 /// ——都必须调它，否则框里的字停在旧值。
 pub fn sync_hotkey_texts(config: &Config, capturing: Option<usize>, texts: &[Signal<String>]) {
     for (i, a) in Action::ALL.iter().enumerate() {
@@ -236,7 +236,7 @@ pub fn sync_plugin_hotkey_texts(config: &Config, capturing: Option<&str>) {
 ///
 /// `capturing`：当前正在捕获的动作下标；`texts`：每行框里的显示文本信号——
 /// windui 的 `content` 是 FnOnce、静态树只建一次（app/mod.rs `content` 文档），
-/// 改键/捕获/恢复默认只有写信号 + `label_signal` 才到得了 UI，状态变化处
+/// 改键/捕获只有写信号 + `label_signal` 才到得了 UI，状态变化处
 /// 统一调 [`sync_hotkey_texts`] 把「配置 + 捕获态」推平到各行文本。
 // ini 键：hotkeys（快捷键绑定，设置页「快捷键」可改、可重映射、唯一性由 Hotkeys::set_binding 保证）
 pub fn shortcuts_page(
@@ -304,61 +304,6 @@ pub fn shortcuts_page(
         choice_row("Shift+鼠标滚轮", wheel_labels(), h.shift_wheel),
     ];
 
-    // 恢复默认（**整页**）：一键把本页全部复位——键盘快捷键那一批 + 鼠标五档下拉
-    // （双击 + 四行滚轮）一起回到出厂值。范围与「页面顶部」这个位置相称。
-    // 出厂值单一来源取 `Config::default()`，将来默认值调整这里自动跟随，不写死数字。
-    // 必须用 Element::button：label 上叠 clickable() 违反 windui 契约（clickable 仅限
-    // 容器），release 下会把 Label 静默替换成空壳、debug 下断言 panic。
-    let h = *h;
-    let cfg_def = config.clone();
-    let cap_def = capturing;
-    let texts_def = texts.clone();
-    let reset = btn("恢复默认").on_click(move |_ctx| {
-        let def = Config::default();
-        {
-            let mut c = cfg_def.borrow_mut();
-            c.hotkeys.reset_defaults();
-            c.dbl_click = def.dbl_click;
-            c.wheel = def.wheel;
-            c.ctrl_wheel = def.ctrl_wheel;
-            c.alt_wheel = def.alt_wheel;
-            c.shift_wheel = def.shift_wheel;
-        }
-        crate::core::config::mark_dirty();
-        // 恢复默认键之后，插件里占着同一把键的设置必须清掉：运行期「内置优先」会把
-        // 插件键静默丢弃，界面却还显示着它（M54）。
-        let snapshot = cfg_def.borrow().clone();
-        for item in crate::extensions::plugin_hotkey_items(&snapshot) {
-            if let Some(hk) = Hotkey::from_spec(&item.raw) {
-                if snapshot.hotkeys.uses(&hk) {
-                    let _ = crate::extensions::set_plugin_hotkey(
-                        &snapshot,
-                        &item.run_key,
-                        &item.key,
-                        "",
-                    );
-                }
-            }
-        }
-        sync_plugin_hotkey_texts(&cfg_def.borrow(), None);
-        // 下拉框选中项由信号驱动：写信号即刷 UI；config 也同步改掉，sync 时二者相等、
-        // 不会重复标脏。
-        h.dcb.set(def.dbl_click.index() as usize);
-        h.wheel.set(def.wheel.index() as usize);
-        h.ctrl_wheel.set(def.ctrl_wheel.index() as usize);
-        h.alt_wheel.set(def.alt_wheel.index() as usize);
-        h.shift_wheel.set(def.shift_wheel.index() as usize);
-        sync_hotkey_texts(&cfg_def.borrow(), cap_def.get(), &texts_def);
-    });
-
-    // 「恢复默认」行：与页面其余内容行同高（ROW_H）、垂直居中、**左对齐**——左缘
-    // 与卡片标题文字同一条竖线（行自己的 16 + 卡片标题条的 16），不垫标签列占位。
-    let reset_row = Element::row()
-        .height(ROW_H)
-        .cross(Align::Center)
-        .padding_xy(16, 0)
-        .child(reset);
-
     // 「插件快捷键」：行名 `插件名 > 设置项名`（2026-10-31 用户口径，参考 CurSeen 的
     // 分模块快捷键入口）。值只存在各插件自己的 settings.json —— 两处显示的都是它。
     let plugin_items = crate::extensions::plugin_hotkey_items(&config.borrow());
@@ -418,14 +363,7 @@ pub fn shortcuts_page(
                     "插件快捷键",
                     h.card_plugins,
                     Element::col().fill().spacing(0).children(plugin_rows),
-                ))
-                // 「恢复默认」**压在页末**（2026-10-26 用户口径：不要放在顶部）。
-                // 它复位的范围仍是**整页**（键盘绑定 + 鼠标五档一起回出厂值），
-                // 摆在两张卡之后——页首整块留给卡片本身，不让人还没看到内容就先撞上
-                // 一颗会清掉全部改动的按钮；而"整页复位"摆在一页的末尾，范围与位置
-                // 同样是相称的（它下面是这一页的尽头，不会看着像只管最后一张卡）。
-                // 卡↔卡、末卡↔本行的间隔都走 `spacing(GAP)`：全页同一节奏。
-                .child(reset_row),
+                )),
         )
 }
 
@@ -530,6 +468,7 @@ mod tests {
             card_system: sig(true),
             card_ext_installed: sig(true),
             card_ext_available: sig(true),
+            card_ext_audit: sig(true),
 
             ui_theme: signal(0),
             download_source: signal(0),
@@ -556,16 +495,10 @@ mod tests {
         let kids = tree.get(col_id).expect("内容列").children.clone();
         assert_eq!(
             kids.len(),
-            4,
-            "快捷键页应为「键盘卡 + 鼠标卡 + 插件卡 + 恢复默认行」四段（恢复默认在页末）"
+            3,
+            "快捷键页应恰好是「键盘卡 + 鼠标卡 + 插件卡」三张卡（恢复默认已迁至选项 ▸ 系统）"
         );
-        // 「恢复默认」必须是**最后一段**：它在页末，不在页首（2026-10-26 用户口径）。
-        // 顺带对齐：它那一行与卡片同一条左缘（两者各自的 padding 都是 16）。
-        assert_eq!(
-            tree.abs_bounds(kids[3]).x,
-            tree.abs_bounds(kids[0]).x,
-            "「恢复默认」行应与卡片同一条左缘"
-        );
+        // 整份恢复默认搬到「选项 ▸ 系统」后，本页不再有页末按钮行。
 
         // ① 三张卡的标题条都在、都有高度。
         for i in [0usize, 1, 2] {
@@ -579,16 +512,11 @@ mod tests {
             );
         }
 
-        // ② 竖向节奏统一：卡↔卡、末卡↔恢复默认行、卡头↔正文首行，全部同一格 GAP。
+        // ② 竖向节奏统一：卡↔卡、卡头↔正文首行，全部同一格 GAP。
         let gap_card_card = tree.abs_bounds(kids[1]).y - tree.abs_bounds(kids[0]).bottom();
         assert_eq!(gap_card_card, GAP, "卡↔卡应为 GAP：实测 {gap_card_card}");
         let gap_card_card2 = tree.abs_bounds(kids[2]).y - tree.abs_bounds(kids[1]).bottom();
         assert_eq!(gap_card_card2, GAP, "卡↔卡应为 GAP：实测 {gap_card_card2}");
-        let gap_card_reset = tree.abs_bounds(kids[3]).y - tree.abs_bounds(kids[2]).bottom();
-        assert_eq!(
-            gap_card_reset, GAP,
-            "末张卡↔「恢复默认」行应为 GAP：实测 {gap_card_reset}"
-        );
         // 量的是**正文首行**的顶缘，不是正文节点的顶缘：GAP 垫在正文节点自己的 padding 上，
         // 量节点恒得 0（decoders 那条用例第一版就栽在这里）。
         let header_bottom = tree

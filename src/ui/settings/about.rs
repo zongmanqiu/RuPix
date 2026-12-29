@@ -154,11 +154,12 @@ pub fn about_page(h: &Handles) -> Element {
         .visible_when(move || up.downloading.get() && up.progress.get() < 0.0);
     // ini 键：download_source（关于页「更新源」，0 = Gitee / 1 = GitHub）。
     // 复用 `h.download_source`，由 `Handles::sync` 写回同一份 `Config::download_source`。
+    // 不钉 CONTROL_GROUP_W(200)：Gitee / GitHub 只有几个字母，按内容自然宽（≈90px），
+    // 控件与弹出的选项列表都跟着收窄，不占掉「检查更新」右侧一大片空白。
     let source_select = Element::dropdown(
         vec!["Gitee".to_string(), "GitHub".to_string()],
         h.download_source,
-    )
-    .width(CONTROL_GROUP_W);
+    );
 
     let update_card = Element::col()
         .spacing(8)

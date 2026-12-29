@@ -274,6 +274,9 @@ fn mark_installed(list: &mut [AvailablePlugin], installed: &[Extension]) {
 }
 
 /// 只读运行记录·自检正文：账本状态、原因与最近摘要。
+///
+/// 「刷新」放在正文首行右侧（与「已安装插件」卡里的按钮同一条节奏），
+/// 标题条只留折叠箭头——折叠时按钮随正文一起收起。
 pub fn diagnostics_body(ui: PluginUi) -> Element {
     Element::col()
         .fill()
@@ -283,6 +286,7 @@ pub fn diagnostics_body(ui: PluginUi) -> Element {
                 .fill()
                 .height(ROW_H)
                 .cross(Align::Center)
+                .spacing(8)
                 .padding_xy(16, 0)
                 .child(
                     Element::label_signal(ui.audit_status.map(|s| {
@@ -297,7 +301,13 @@ pub fn diagnostics_body(ui: PluginUi) -> Element {
                     .weight(1.0)
                     .max_lines(1)
                     .truncate(Truncate::End),
-                ),
+                )
+                .child(btn("刷新").on_click({
+                    move |ctx: &mut EventCtx| {
+                        ui.reload_audit();
+                        ctx.mark_dirty();
+                    }
+                })),
         )
         .child(
             Element::row()

@@ -141,10 +141,14 @@ fn legacy_ini_loads_without_loss() {
         update_index_github: SourceId::Github.update_index_url().to_string(),
         hotkeys: Hotkeys::default(),
         allow_multiple: false,
-        // 旧 fixture 不含 ui_cards 键 → 回空表（= 设置页各卡全部展开）。
-        // 与 `drag_image` 那条相反方向的判据：这张表里"缺键"表示**没有收起的卡**，
-        // 所以老配置升级后不该突然看到一页折叠起来的卡片。
-        ui_cards_collapsed: Vec::new(),
+        // 旧 fixture 不含 ui_cards 键 → 回 [`Config::default`] 的出厂值（全收起）。
+        // 2026-12-28 用户拍板改出厂默认：`DEFAULT_UI_CARDS_COLLAPSED` 含全部 13 张卡，
+        // 首启生成的 ini 显式写这串 id，之后用户点开的卡由 `Handles::sync` 摘掉并落盘。
+        // 真正老版本生成的 `ui_cards=`（空串）仍按"全部展开"读回，不会被强制折叠。
+        ui_cards_collapsed: rupix_lib::core::config::DEFAULT_UI_CARDS_COLLAPSED
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         // 旧 fixture 不含信息面板四键（2026-11-14 新增）⇒ 回默认：面板关、宽 300、无卡。
         // 面板是“按需加卡”的，缺键绝不能读出开着的面板或半空的高度。
         info_panel: false,

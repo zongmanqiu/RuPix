@@ -245,9 +245,80 @@ fn spawn_drain<R: std::io::Read + Send + 'static>(reader: R, tag: String, is_err
         });
 }
 
+/// 重启辅助脚本名（`<exe>/temp/` 下，纯 ASCII、跑完自删）。
+const RESTART_BAT: &str = "rupix_restart.bat";
+
+/// 生成重启辅助脚本（纯函数，逐行可查）。
+///
+/// 等本 PID 退出后 `start` 同目录 `rupix.exe`；路径全从 `%~dp0..` 推导，
+/// 脚本文本里不出现绝对路径（中文 / 空格目录都安全，也不泄露本机盘符）。
+pub fn restart_script(pid: u32) -> String {
+    let raw = format!(
+        "@echo off\n\
+         setlocal\n\
+         set \"APP=%~dp0..\"\n\
+         set \"EXE=%APP%\\rupix.exe\"\n\
+         set \"N=0\"\n\
+         :wait\n\
+         tasklist /fi \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\n\
+         if errorlevel 1 goto start\n\
+         set /a N+=1\n\
+         if %N% GEQ 30 goto done\n\
+         ping -n 2 127.0.0.1 >nul 2>nul\n\
+         goto wait\n\
+         :start\n\
+         start \"\" /d \"%APP%\" \"%EXE%\"\n\
+         :done\n\
+         del /q \"%~f0\" >nul 2>nul\n\
+         exit /b 0\n"
+    );
+    raw.replace('\n', "\r\n")
+}
+
+/// 安排宿主重启：写并启动辅助脚本，调用方随后立刻投 `windui::platform::post_quit()`。
+///
+/// 与 `runtime::update` 的更新脚本同款时序（等进程自己消失 → 重新拉起 exe），
+/// 差别只在脚本更短、不覆盖任何文件。脚本落在 `<exe>/temp/`（诊断物目录），
+/// 跑完自删；`CREATE_NO_WINDOW` 保证不闪黑框。
+pub fn schedule_restart() -> Result<(), String> {
+    let dir = crate::core::paths::diagnostics_dir()
+        .ok_or_else(|| "取不到便携根目录，无法重启".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    let bat = dir.join(RESTART_BAT);
+    std::fs::write(&bat, restart_script(std::process::id()).as_bytes())
+        .map_err(|e| format!("写重启脚本失败：{e}"))?;
+    Command::new("cmd")
+        .arg("/C")
+        .arg(&bat)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map_err(|e| format!("启动重启脚本失败：{e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_script_waits_for_pid_and_uses_relative_paths() {
+        let s = restart_script(4242);
+        assert!(s.is_ascii(), "脚本必须纯 ASCII");
+        assert!(s.contains("PID eq 4242"), "应等待本进程退出");
+        assert!(
+            s.contains(r#"set "APP=%~dp0..""#),
+            "应用目录须由脚本自身位置推导"
+        );
+        assert!(
+            s.contains(r#"start "" /d "%APP%" "%EXE%""#),
+            "退出后才拉起 exe"
+        );
+        assert!(!s.contains(":\\"), "不得写死本机盘符");
+    }
 
     fn cmd_exe() -> std::path::PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());

@@ -33,35 +33,10 @@ pub fn extensions_page(config: &Rc<RefCell<Config>>, h: &Handles) -> Element {
                     h.card_ext_installed,
                     extensions_tab::installed_body(config, ui),
                 ))
-                .child(
-                    Element::col()
-                        .width_match()
-                        .child(
-                            Element::row()
-                                .child(
-                                    Element::label("运行记录 · 自检")
-                                        .font_size(SIZE_BODY)
-                                        .fg(to_color(TEXT)),
-                                )
-                                .child(Element::flex_spacer())
-                                .child(btn("刷新").on_click({
-                                    move |ctx: &mut EventCtx| {
-                                        ui.reload_audit();
-                                        ctx.mark_dirty();
-                                    }
-                                }))
-                                .cross(Align::Center)
-                                .height(CARD_HEADER_H)
-                                .padding_xy(16, 0)
-                                .bg(to_color(CARD_HEADER_BG))
-                                .corner(CARD_CORNER),
-                        )
-                        .child(diagnostics_body(ui).padding_edges(Insets {
-                            left: 0,
-                            top: GAP,
-                            right: 0,
-                            bottom: 0,
-                        })),
-                ),
+                .child(section_card(
+                    "运行记录 · 自检",
+                    h.card_ext_audit,
+                    diagnostics_body(ui),
+                )),
         )
 }

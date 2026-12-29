@@ -21,7 +21,7 @@
 //! | `borderless`      | 无边框形态：隐藏自绘 chrome 与底色、背景透明          | `0`  |
 //! | `window_w`        | 固定尺寸档窗口宽（100..=8192）               | `800`|
 //! | `window_h`        | 固定尺寸档窗口高（100..=8192）               | `600`|
-//! | `opacity`         | 窗口整体不透明度（百分制，10% 档）          | `90` |
+//! | `opacity`         | 窗口整体不透明度（百分制，10% 档）          | `100`|
 //! | `prefetch`        | 图片预读总开关（邻图 + 缩略图条可见一屏，即时生效） | `1`  |
 //! | `prefetch_depth`  | **只写 ini**：每个方向预读几张（1..=4，默认 3）；界面不出现 | `3` |
 //! | `close_to_tray`   | 关闭改为收进系统托盘（即时生效）            | `0`  |
@@ -667,8 +667,8 @@ pub const OPACITY_MIN: u8 = 10;
 pub const OPACITY_MAX: u8 = 100;
 /// 档位间隔：所有入口（右键菜单、设置滑条）都按 10% 一档对齐。
 pub const OPACITY_STEP: u8 = 10;
-/// 出厂默认 **90%**（用户拍板 2026-10-17：原来默认 80%，用户实际基本用满档，提一档到 90）。
-pub const OPACITY_DEFAULT: u8 = 90;
+/// 出厂默认 **100%**（用户拍板 2026-12-29：原来 90%，改满档完全不透明，走普通合成路径）。
+pub const OPACITY_DEFAULT: u8 = 100;
 
 /// 把任意百分制值**量化到 10% 档**并夹进区间。
 ///
@@ -1028,14 +1028,18 @@ pub struct Config {
     pub ui_probe: bool,
     /// 设置页各张卡的**收起**列表（卡 id，`;` 分隔存盘，ini 键 `ui_cards`）。
     ///
-    /// 空 = 全部展开（出厂默认）。存"收起的"而不是"展开的"：卡片会随版本增删，存展开集就得
-    /// 替每一枚新卡决定一个默认值；存收起集意味着**新卡天然是展开的**，老 ini 里没有它就不收
-    /// （`m168` 方案 §口径对照表：用户 10-31 原本要「默认全收回」，落地时改成「默认全展开 +
-    /// 存收起侧」，理由是升级不会把老用户的一页卡突然折叠）。
+    /// 空 = 全部展开（ini 里显式写 `ui_cards=` 或用户手清空时的口径）。存"收起的"而不是
+    /// "展开的"：卡片会随版本增删，存展开集就得替每一枚新卡决定一个默认值；存收起集意味着
+    /// 用户点开的卡被摘出列表，没提到的按当前默认处理（`m168` 方案 §口径对照表）。
+    ///
+    /// ★ 2026-12-28 用户拍板：**出厂默认改为全部收起**（见 [`DEFAULT_UI_CARDS_COLLAPSED`]），
+    /// 即首次启动 / 恢复默认时这份列表填满当前所有卡 id；一旦用户点开某张卡，`Handles::sync`
+    /// 就把它从列表里摘掉并落盘，下次开设置页仍是用户自己的展开组合。既有 ini 里显式写出的
+    /// `ui_cards=` 照读，老用户已展开的卡不会被强制折叠；只有连键都没有的极老配置才按出厂全收起。
     ///
     /// ★ 本字段此前叫 `ui_cards_expanded`、doc 也写成"展开列表 / 空 = 全部收起 / 新卡天然收起"，
     /// 与实现**三处全反**（UI 侧 `settings::mod::sync` 一直存的是 `collapsed`）——m283 改名并订正。
-    /// 判据：`ui::settings::Card` 的 `expanded()` 是 `!collapsed.contains(id)`，空列表 ⇒ 十二张卡全开。
+    /// 判据：`ui::settings::Card` 的 `expanded()` 是 `!collapsed.contains(id)`，空列表 ⇒ 全部卡片展开。
     ///
     /// id 表在界面层（`ui::settings::Card`）——`core` 不认识界面，只保管这串字符串；
     /// 认不出的 id 在回填时被静默忽略，下一次 `Handles::sync` 按现有卡重新收集时自动消失。
@@ -1076,6 +1080,27 @@ fn parse_prefetch_depth(v: &str) -> u32 {
         .filter(|&n| (1..=PREFETCH_DEPTH_MAX).contains(&n))
         .unwrap_or(PREFETCH_DEPTH_DEFAULT)
 }
+
+/// 出厂时设置页**收起**的卡片 id 表（`ui_cards` 默认值，按 `Card::ALL` 页序）。
+///
+/// `core` 不引 `ui` 层，所以这份表与 `ui::settings::Card::ALL` 各存一份，由
+/// `default_ini_parses_to_defaults` 与 `ui::settings::tests::default_collapsed_cards_cover_every_registered_card`
+/// 两端一起钉住：加卡漏抄一边就会红。
+pub const DEFAULT_UI_CARDS_COLLAPSED: &[&str] = &[
+    "options.appearance",
+    "options.window",
+    "options.browse",
+    "options.system",
+    "keys.keyboard",
+    "keys.mouse",
+    "keys.plugins",
+    "decoders.installed",
+    "decoders.preferred",
+    "plugins.installed",
+    "plugins.audit",
+    "download.subscriptions",
+    "download.catalog",
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -1137,7 +1162,10 @@ impl Default for Config {
             decode_prefetch_workers: 4,
             decode_thumb_workers: 1,
             ui_probe: false,
-            ui_cards_collapsed: Vec::new(),
+            ui_cards_collapsed: DEFAULT_UI_CARDS_COLLAPSED
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             info_panel: false,
             info_panel_width: INFO_PANEL_W_DEFAULT,
             info_panel_ratio: INFO_PANEL_RATIO_DEFAULT,
@@ -1835,6 +1863,36 @@ pub fn flush_save(c: &Config) -> bool {
     crate::core::paths::config_path().is_some_and(|p| flush_at(c, &p))
 }
 
+/// 取消尚未落盘的防抖写入（**不写盘**）。
+///
+/// 仅用于「删 ini 恢复出厂」这类明确要丢弃内存旧配置的场景：否则退出时的
+/// [`flush_save`] 会用内存里的旧 `Config` 把刚删掉的 ini 又写回来。
+pub fn cancel_save() {
+    *SAVE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 删掉指定位置的配置文件并取消待落盘写入（`NotFound` 视为已恢复）。
+///
+/// 拆出带路径的一版，让单测能拿临时文件验，不必碰真 `rupix.ini`。
+pub fn reset_config_file_at(p: &Path) -> std::io::Result<()> {
+    cancel_save();
+    match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 恢复出厂配置：取消待落盘写入并删除 `<exe>/rupix.ini`。
+///
+/// 调用方随后应重启进程，让主题、窗口几何、全局热键等启动期状态一并回到出厂值；
+/// `recent.txt` / `reading.txt` / 主题文件 / 插件设置都不动（用户数据，不是配置）。
+pub fn reset_config_file() -> Result<(), String> {
+    let p = crate::core::paths::config_path()
+        .ok_or_else(|| "取不到便携根目录，无法删除配置文件".to_string())?;
+    reset_config_file_at(&p).map_err(|e| format!("删除 {} 失败：{e}", p.display()))
+}
+
 /// 防抖到期判据（**时钟作参数**，总纲试金石 D′：同一输入永远同一输出）。
 ///
 /// 三行代码，却决定"拖一次滑条写几回盘"和"退出到底落没落盘"。写成读
@@ -1892,6 +1950,7 @@ fn default_ini() -> String {
     let plugin_github = SourceId::Github.plugin_index_url();
     let update_gitee = SourceId::Gitee.update_index_url();
     let update_github = SourceId::Github.update_index_url();
+    let ui_cards = DEFAULT_UI_CARDS_COLLAPSED.join(";");
     format!(
         "\
 # RuPix 偏好设置（与 rupix.exe 同目录，便携——删掉本文件即恢复出厂默认）
@@ -1965,7 +2024,7 @@ window_w=800
 window_h=600
 
 # 窗口整体不透明度（百分制，10% 一档，最低 10）
-opacity=90
+opacity=100
 
 # 勾选的默认打开方式：点「应用」时按这张表写一次（分号分隔，留空 = 没勾）。
 # 取消勾选只是退订，不会撤销已有的关联——改回别的程序请在系统设置里做。
@@ -2057,9 +2116,9 @@ decode_thumb_workers=1
 ui_probe=0
 
 # 设置页各张卡的**收起**状态（卡 id 分号分隔；留空 = 全部展开）。
-# 只有点过卡片标题把它收起，这里才会出现内容，例如 options.appearance;keys.plugins。
-# 收起的卡下次开设置页仍是收起的；卡 id 改过就等于让老状态失效（认不出的忽略）。
-ui_cards=
+# 出厂默认全部收起（下方这一串就是全部卡 id）；展开哪张卡，这里就少哪一个 id，
+# 下次开设置页仍按这份记忆呈现。手动清空 = 全部展开；卡 id 改过就等于让老状态失效。
+ui_cards={ui_cards}
 
 # 裸数据参数窗的上次使用值（宽x高:布局，如 1920x1080:8；留空 = 还没用过）
 raw_last=
@@ -2398,11 +2457,11 @@ mod tests {
         assert!(slider_to_opacity(0.0) >= OPACITY_MIN);
     }
 
-    /// 出厂默认必须是 80%（用户拍板 2026-10-09：步进 10% 后取整档）。
+    /// 出厂默认必须是 100%：完全不透明是用户拍板的默认值（原来 90%，2026-12-29 起改满档）。
     #[test]
-    fn default_is_eighty_percent() {
+    fn default_is_fully_opaque() {
         assert_eq!(Config::default().opacity, OPACITY_DEFAULT);
-        assert_eq!(OPACITY_DEFAULT, 90);
+        assert_eq!(OPACITY_DEFAULT, 100);
     }
 
     /// 所有档位都是 10% 的整数倍：右键菜单与设置滑条看到的是同一套档。
@@ -3378,6 +3437,28 @@ plugin_source=github
         assert!(!flush_at(&c, &p), "兜底只此一次");
 
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// 恢复出厂：删 ini 的同时必须清掉待落盘脏位，否则退出兜底会把旧配置写回来。
+    #[test]
+    fn reset_config_file_at_drops_pending_save_and_removes_ini() {
+        let p = temp_ini("factory-reset");
+        let c = Config {
+            stay_on_top: true,
+            ..Config::default()
+        };
+        c.save_to(&p);
+        assert!(p.exists(), "起点：配置文件在盘上");
+
+        mark_dirty();
+        reset_config_file_at(&p).expect("删配置文件");
+        assert!(!p.exists(), "配置文件必须被删掉");
+        assert!(
+            !flush_at(&Config::default(), &p),
+            "退出兜底不许把内存里的旧配置写回来"
+        );
+        // 文件本就不存在时是幂等的（老用户可能手删过 ini）。
+        reset_config_file_at(&p).expect("重复恢复不该报错");
     }
 
     /// 旧键 `plugin_index_custom` 一次性并入 `subscription_custom` 并写回新键；
