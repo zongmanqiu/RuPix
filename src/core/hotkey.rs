@@ -940,11 +940,6 @@ impl Hotkeys {
     pub fn clear_binding(&mut self, a: Action) {
         self.bindings[a.index()].clear();
     }
-
-    /// 重设出厂默认（快捷键出厂值单一真源；整份「恢复默认设置」现走删 ini + 重启）。
-    pub fn reset_defaults(&mut self) {
-        *self = Hotkeys::default();
-    }
 }
 
 #[cfg(test)]

@@ -73,6 +73,10 @@ pub fn declared_vector_exts() -> HashSet<String> {
 ///
 /// 内置矢量（svg/svgz，登记表 `is_vector` 位）∪ 解码器声明的矢量后缀
 /// （`CAP_VECTOR` / `vector_exts`）。宿主不再手写第二份矢量后缀表。
+///
+/// **当前宿主无调用方**（m421 G2 调用图）：现役调度走 `core::viewer::transform` 的
+/// `is_vector` → [`is_region_renderable`]（判据更严，要求有区域通道）；本入口是
+/// 公开冗余保留，勿当现役判据。
 pub fn is_vector_ext(ext: &str) -> bool {
     let e = ext.to_ascii_lowercase();
     BUILTIN_DECODERS

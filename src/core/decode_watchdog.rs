@@ -75,6 +75,8 @@ pub struct Pending {
     pub begin: Option<Instant>,
     /// 已经报过几轮（决定下一次什么时候再报）。
     pub reported: u32,
+    /// 上一次升报时的 `age_ms`（N1：保证高频巡检下按固定间隔升报，不在头几帧连报）。
+    pub last_report_age_ms: u64,
 }
 
 /// 到点要报的那一笔。
@@ -99,8 +101,10 @@ static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 pub fn note_sent(seq: u64, kind: ReqKind, path: &std::path::Path, owner: u64) {
     let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() >= MAX_PENDING {
-        // 丢最老的一笔：它多半已经报过了，留着只会让 pending 计数虚高。
-        g.remove(0);
+        // 保留最老的那笔（根因，模块头承诺「只报最老」）与最新一笔，挤出中间那笔
+        // 多半已经报过的请求（N2：旧实现 remove(0) 会把根因挤掉，与设计自相矛盾）。
+        let drop_at = 1.min(g.len() - 1);
+        g.remove(drop_at);
     }
     g.push(Pending {
         seq,
@@ -110,6 +114,7 @@ pub fn note_sent(seq: u64, kind: ReqKind, path: &std::path::Path, owner: u64) {
         at: Instant::now(),
         begin: None,
         reported: 0,
+        last_report_age_ms: 0,
     });
 }
 
@@ -152,7 +157,9 @@ pub fn pending_count() -> usize {
 /// 判定：**纯函数**——给定在途表、阈值与当前时刻，返回"到点该报的那一笔"。
 ///
 /// 判定规则（模块头口径）：
-/// - 条件：`age >= 阈值 × (已报次数 + 1)`（首报 = 阈值，之后每 +1 个阈值再报一次）；
+/// - 条件：`age >= 阈值` 且 `age - 上次升报时的 age >= 阈值`（首报 = 阈值，之后每 +10 s 再报一次）；
+///   ★ 不能用 `阈值 × (reported+1)` 单独判：巡检每 16 ms 一次，若第一次巡检时已卡 30 s，
+///   会在头几帧把 10/20/30 s 三次一口气报完，随后静默到 40 s，与设计意图相反（N1）。
 /// - 多笔到点 → 只取**最老**的一笔（挂死时后面堆的请求不是根因）；
 /// - 判定后把该笔的 `reported` 加一（下一次要再等一个阈值）。
 ///
@@ -164,11 +171,11 @@ pub fn watchdog_due(
 ) -> Option<WatchdogReport> {
     let total = pending.len();
     // 找最老的"到点该报"的那一笔。
+    let threshold_ms = threshold.as_millis() as u64;
     let mut idx: Option<usize> = None;
     for (i, p) in pending.iter().enumerate() {
-        let age = now.saturating_duration_since(p.at);
-        let due = threshold * (p.reported + 1);
-        if age < due {
+        let age_ms = now.saturating_duration_since(p.at).as_millis() as u64;
+        if age_ms < threshold_ms || age_ms < p.last_report_age_ms.saturating_add(threshold_ms) {
             continue;
         }
         // 到点了：候选里取更老的（at 更早）。
@@ -188,6 +195,7 @@ pub fn watchdog_due(
         .begin
         .map(|b| now.saturating_duration_since(b).as_millis() as u64);
     p.reported += 1;
+    p.last_report_age_ms = age_ms;
     Some(WatchdogReport {
         seq: p.seq,
         kind: p.kind,
@@ -244,6 +252,7 @@ mod tests {
             // 已被取走 → 全部记在解码耗时上；排队那一段另有 `run_ms=None` 的用例。
             begin: Some(now - Duration::from_millis(age_ms)),
             reported,
+            last_report_age_ms: 0,
         }
     }
 
@@ -303,6 +312,7 @@ mod tests {
             at: now - Duration::from_millis(12_000),
             begin: None,
             reported: 0,
+            last_report_age_ms: 0,
         }];
         let r = watchdog_due(&mut v, threshold, now).expect("应报");
         assert_eq!(r.age_ms, 12_000);
@@ -352,5 +362,56 @@ mod tests {
             assert!(g.iter().any(|p| p.seq == 9103), "88 号窗的那笔必须还在");
         }
         note_done(9103);
+    }
+
+    /// N1：16 ms 高频巡检下，一笔已卡 30 s 的请求只在首巡报一次，之后按 10 s 均匀升报。
+    #[test]
+    fn escalation_spaced_evenly_under_high_frequency_checks() {
+        let threshold = Duration::from_millis(10_000);
+        let now = Instant::now();
+        let mut v = vec![pend_at(now, 9201, 30_000, 0)];
+        let r = watchdog_due(&mut v, threshold, now).expect("首巡应报一次");
+        assert_eq!(r.age_ms, 30_000);
+        assert_eq!(v[0].reported, 1);
+        // 连查 10 帧（160 ms）不得再报。
+        for i in 1..=10 {
+            let t = now + Duration::from_millis(16 * i);
+            assert!(
+                watchdog_due(&mut v, threshold, t).is_none(),
+                "高频巡检不得连报"
+            );
+        }
+        // 再过 10 s 到 40 s 才升报第二次。
+        let t40 = now + Duration::from_millis(10_001);
+        assert!(
+            watchdog_due(&mut v, threshold, t40).is_some(),
+            "满 10 s Interval 应再报"
+        );
+    }
+
+    /// N2：登记表满时挤出中间那笔，最老（根因）必须留下。
+    #[test]
+    fn full_table_keeps_oldest_root_cause() {
+        let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        for seq in 1..=MAX_PENDING as u64 {
+            g.push(Pending {
+                seq,
+                kind: ReqKind::Main,
+                path: PathBuf::from(format!("C:\\{seq}.png")),
+                owner: 0,
+                at: Instant::now() - Duration::from_millis((MAX_PENDING as u64 - seq) * 100),
+                begin: None,
+                reported: 0,
+                last_report_age_ms: 0,
+            });
+        }
+        let oldest = g[0].seq;
+        drop(g);
+        note_sent(9999, ReqKind::Main, std::path::Path::new("new.png"), 0);
+        let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(g[0].seq, oldest, "最老的根因不能被挤出登记表");
+        assert!(g.iter().any(|p| p.seq == 9999), "新请求要入表");
+        g.clear();
     }
 }

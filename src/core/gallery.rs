@@ -519,63 +519,14 @@ pub(crate) fn epoch_nanos(t: Option<std::time::SystemTime>) -> Option<u64> {
 /// 代价是**与资源管理器不完全同序**（实测 `a b` / `a-b` / `a_b` 的先后与它不同），
 /// 但这只影响"清单次序与文件夹窗口像不像"，不影响 `img2 < img10` 这条真正要命的自然后序。
 ///
-/// ### 实现
+/// 双指针原地比，不建键（旧实现每项 format! 零填充数字，3000 项多花一半时间）。
 ///
-/// 双指针**原地比**，不建键（旧实现每项都 `format!` 一串零填充数字，3000 项要多花
-/// 一半时间）：数字段只比（去前导零后的位数，再逐位）；其余按 `to_ascii_lowercase`
-/// 后的字节比——UTF-8 字节序与码点序一致，中文也照排。
+/// ★ m421 L1 统一：自然序唯一真源在 [`crate::core::archive::cmp_natural`]，
+/// 文件浏览列表（`file_list`）、压缩包页序（`archive`）与主图库/翻页（`gallery`）
+/// 共用同一判据，消除「同一批图片在面板与翻页时次序不同」。并列由全名码点兜底，
+/// 不留并列（否则 `read_dir` 枚举次序会决定画面顺序）。
 fn cmp_names(a: &str, b: &str) -> Cmp {
-    cmp_natural(a, b).then_with(|| a.cmp(b))
-}
-
-/// 自然序本体。并列（`a01` 与 `a1`、只差大小写）交给 [`cmp_names`] 的码点兜底：
-/// **不许留并列**，否则同名的两项会按 `read_dir` 的枚举次序排，"倒序"看起来像随机。
-fn cmp_natural(a: &str, b: &str) -> Cmp {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let (mut i, mut j) = (0usize, 0usize);
-    loop {
-        // 一方读完：**先读完的排前**（`img.png` 在 `img1.png` 之前），两边同时读完 = 相等。
-        //
-        // ★ 不能用"比两个串的总长"代替：走过数字段之后两个下标可能已经错开
-        // （`a1.png` 与 `a01.png` 逐字节长度差 1，但规范化后是同一串），拿总长比会
-        // 判出差一截的先后——实测就是这样把 `a1` 判到了 `a01` 前面。
-        if i >= ab.len() || j >= bb.len() {
-            return (j >= bb.len()).cmp(&(i >= ab.len()));
-        }
-        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
-            let (mut ie, mut je) = (i, j);
-            while ie < ab.len() && ab[ie].is_ascii_digit() {
-                ie += 1;
-            }
-            while je < bb.len() && bb[je].is_ascii_digit() {
-                je += 1;
-            }
-            // 去前导零再比：位数不同时位数多的大；位数相同才逐字节比。
-            // 这样 `007` 与 `7` 相等（交给码点兜底定序），`10` 一定大于 `9`。
-            let (mut p, mut q) = (i, j);
-            while p < ie && ab[p] == b'0' {
-                p += 1;
-            }
-            while q < je && bb[q] == b'0' {
-                q += 1;
-            }
-            let ord = (ie - p)
-                .cmp(&(je - q))
-                .then_with(|| ab[p..ie].cmp(&bb[q..je]));
-            if ord != Cmp::Equal {
-                return ord;
-            }
-            i = ie;
-            j = je;
-            continue;
-        }
-        let (ca, cb) = (ab[i].to_ascii_lowercase(), bb[j].to_ascii_lowercase());
-        if ca != cb {
-            return ca.cmp(&cb);
-        }
-        i += 1;
-        j += 1;
-    }
+    crate::core::archive::cmp_natural_names(a, b)
 }
 
 /// 按口径排序并交出路径。Schwartzian 变体：名字与元数据先备好，比较器只读不建。
@@ -908,21 +859,21 @@ mod tests {
 
     /// 名字序 = **自然序**（数字段按数值），这是我们自己的口径，不依赖系统 locale。
     ///
-    /// 期望值是照 [`cmp_natural`] 的规则算的，不是"我觉得应该"：数字段按（去前导零后的
-    /// 位数，再逐位）排，所以 `img1` < `IMG2`（`2` > `1`）< `img10`（两位数）；
-    /// 非数字段按小写字节比，所以 `img.` 打头；`IMG2` 与 `img02` 数值相同 ⇒ 并列，
+    /// 期望值是照 [`crate::core::archive::cmp_natural`] 的规则算的，不是"我觉得应该"：
+    /// 数字段按（去前导零后的位数，再逐位）排；非数字段按逐字节比（与文件面板/压缩包
+    /// 页序同口径），故大写 `IMG2` 在 `img.` 之前；`IMG2` 与 `img02` 数值相同 ⇒ 并列，
     /// 由码点兜底（大写在前）。
     #[test]
     fn name_order_is_natural_and_deterministic() {
         assert_eq!(
             sorted_names(&["img10.png", "IMG2.png", "img02.png", "img1.png", "img.jpg"]),
-            vec!["img.jpg", "img1.png", "IMG2.png", "img02.png", "img10.png"]
+            vec!["IMG2.png", "img.jpg", "img1.png", "img02.png", "img10.png"]
         );
         // 只差大小写：自然序判成并列 ⇒ 由码点兜底定序（大写在前）。**必须是确定的那一种**：
         // 留并列就等于让 `read_dir` 的枚举次序决定画面顺序，同一批文件换个盘符就反过来。
         assert_eq!(
             sorted_names(&["b.jpg", "B.jpg", "a.JPG", "a.jpg"]),
-            vec!["a.JPG", "a.jpg", "B.jpg", "b.jpg"]
+            vec!["B.jpg", "a.JPG", "a.jpg", "b.jpg"]
         );
         // 前导零不同、数值相同：并列 ⇒ 码点兜底（`a01` 在 `a1` 前，因为 '0' < '1'）。
         assert_eq!(

@@ -466,6 +466,9 @@ impl EventLedger {
         }
     }
 
+    /// **当前无调用方**（m421 G2 调用图）：整段 [`RunEventLog`] 摘要入账的预留入口——
+    /// 现行运行记录走 [`EventLedger::push`] 逐条入账；保留供"整段日志回填"接线，
+    /// 接上之前别把它当现役通道。
     pub fn push_from_log(&mut self, log: &RunEventLog) -> bool {
         let Some(summary) = EventSummary::from_log(log) else {
             return false;

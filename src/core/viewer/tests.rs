@@ -2744,9 +2744,52 @@ fn target_vector_zoom_requests_a_bigger_whole_render() {
         "放大 4 倍必须请解码器按 400×400 把文档重画一遍，否则就是本地插值糊面"
     );
     assert_eq!(
-        v.vector_zoom_req.as_ref().map(|(p, t)| (p.as_path(), *t)),
-        Some((pa.as_path(), (400, 400))),
+        v.vector_zoom_req
+            .as_ref()
+            .map(|(p, f, t)| (p.as_path(), *f, *t)),
+        Some((pa.as_path(), 0, (400, 400))),
         "目标档要记账（防解码器不理 target 时每轮重发）"
+    );
+}
+
+/// O1：多页矢量文档同 path 换页后，新页放大不得被旧页的 target 闸拦下。
+#[test]
+fn target_vector_zoom_gate_is_keyed_by_page() {
+    let _guard = crate::core::formats::test_override::set(&["pdf"], &[]);
+    let (_dir, [pa, _pb, _pc]) = target_gallery_dir();
+    let (tx, _rx) = std::sync::mpsc::channel::<Done>();
+    let mut v = Viewer::new(
+        Rc::new(Decoder::spawn_with(tx)),
+        Rc::new(RefCell::new(Config::default())),
+    );
+    v.open(&pa);
+    v.on_viewport(0.0, 0.0, 100.0, 100.0, 1.0);
+    assert!(v.install(pa.clone(), decoded_sized(100, 100)));
+    // A 页放大 4x：记闸 (pa, page 0, (400,400))。
+    v.zoom_at_center(4.0);
+    v.need_at = Some(Instant::now() - Duration::from_millis(200));
+    let seq_a = v.want_seq;
+    assert!(!v.tick());
+    assert_ne!(v.want_seq, seq_a);
+    // 缩回 1x（不清闸），翻到同 path 的 B 页（page 1，低清 100×100）。
+    v.zoom_at_center(1.0);
+    {
+        let l = v.loaded.as_mut().expect("loaded");
+        l.anim.index = 1;
+        l.anim.count = 2;
+        l.decoded = (100, 100);
+    }
+    // B 页放大 2x：目标 200 ≤ 旧页 400；若闸只按 path 记账就会被误拦。
+    v.zoom_at_center(2.0);
+    v.need_at = Some(Instant::now() - Duration::from_millis(200));
+    let seq_b = v.want_seq;
+    assert!(!v.tick());
+    assert_ne!(v.want_seq, seq_b, "换页后新页的放大请求必须发出");
+    assert_eq!(
+        v.vector_zoom_req
+            .as_ref()
+            .map(|(p, f, t)| (p.as_path(), *f, *t)),
+        Some((pa.as_path(), 1, (200, 200)))
     );
 }
 

@@ -180,6 +180,9 @@ pub fn panel_declaration_for(
 }
 
 /// 已解码输出块 → 统一视图模型序列；无头与信息面板共用这一份映射。
+///
+/// **当前无调用方**（m421 G2 调用图）：上一句的"共用"是预留口径——两处都还没接线；
+/// 接线时从这里走，别再各抄一份映射。
 pub fn view_models_from_ready_blocks(blocks: Vec<ReadyBlock>) -> Vec<ViewModel> {
     blocks
         .into_iter()
@@ -188,6 +191,8 @@ pub fn view_models_from_ready_blocks(blocks: Vec<ReadyBlock>) -> Vec<ViewModel> 
 }
 
 /// settings + presets + run_ui → 一张统一表单视图模型。
+///
+/// **当前无调用方**（m421 G2 调用图）：预留的表单视图入口，现役渲染未经过它。
 pub fn run_ui_view_model(
     title: &str,
     specs: &[SettingSpec],

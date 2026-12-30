@@ -1215,31 +1215,76 @@ fn get_capabilities(root: &Value) -> Result<Vec<Capability>, String> {
     Ok(out)
 }
 
+/// Windows 保留设备基名（`con` / `NUL` / `COM1` / `LPT9`，含 `con.txt` 这类带扩展名形状）。
+/// 不区分大小写；这类名字在 Win32 路径里会映射到设备而不是普通目录。
+pub(crate) fn is_windows_reserved_name(s: &str) -> bool {
+    let base = s.split('.').next().unwrap_or(s).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// 能不能安全拼进 Windows 文件名/目录名（插件 id、解码器 id、版本段共用一份判据）。
+/// 禁尾点 / `..` / 大写（Windows 大小写不敏感，不同字符串会撞同一目录）/ 保留设备名。
+pub(crate) fn is_safe_windows_stem(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && !is_windows_reserved_name(s)
+}
+
 pub(crate) fn validate_id(id: &str) -> Result<(), String> {
-    let bytes = id.as_bytes();
-    if !(3..=64).contains(&bytes.len()) {
+    if !(3..=64).contains(&id.len()) {
         return Err("id 长度必须是 3..=64".into());
     }
-    if !bytes[0].is_ascii_alphanumeric() {
+    if !id.as_bytes()[0].is_ascii_alphanumeric() {
         return Err("id 必须以字母或数字开头".into());
     }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err("id 只允许 ASCII 字母/数字/点/下划线/短横线".into());
+    }
+    if !is_safe_windows_stem(id) {
+        return Err("id 不得含大写、`..`、尾点或 Windows 设备保留名".into());
     }
     Ok(())
 }
 
-fn validate_version(s: &str, field: &str) -> Result<(), String> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(format!("`{field}` 必须是数字点分版本"));
-    }
-    if s.starts_with('.') || s.ends_with('.') || s.contains("..") {
-        return Err(format!("`{field}` 版本点分不合法"));
-    }
-    Ok(())
+pub(crate) fn validate_version(s: &str, field: &str) -> Result<(), String> {
+    // 与订阅解析共用一把尺：`version_cmp` 原生支持 `1.1.0-beta` 这类预发行后缀，
+    // 清单/安装入口不该比解析层更严；safe_version 同时保证词干可安全拼进
+    // `{id}_{version}` 文件名（禁 `..`、路径分隔符、尾点与空白、长度 ≤64）。
+    crate::core::subscription::safe_version(s).map_err(|_| format!("`{field}` 版本号不合法"))
 }
 
 fn validate_entry(entry: &str, kind: Kind) -> Result<(), String> {
@@ -1262,6 +1307,39 @@ fn validate_entry(entry: &str, kind: Kind) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_ruler_matches_subscription_for_prerelease() {
+        // N-01: 订阅解析放行预发行后缀，清单/安装入口不得比解析层更严。
+        for v in ["1.1.0", "1.1.0-beta", "1.1.0_beta", "v2.0.0"] {
+            assert!(validate_version(v, "version").is_ok(), "应放行 {v}");
+        }
+        for v in ["", "1..0", "1.0.0.", "../x", "1/0", "has space"] {
+            assert!(validate_version(v, "version").is_err(), "应拒绝 {v}");
+        }
+        let too_long = "1".repeat(65);
+        assert!(validate_version(&too_long, "version").is_err());
+        // 防回归：两把尺对同一输入的结论必须一致，谁再单独收紧就会红。
+        for v in ["1.1.0", "1.1.0-beta", "", "1..0", "1/0"] {
+            assert_eq!(
+                validate_version(v, "version").is_ok(),
+                crate::core::subscription::safe_version(v).is_ok(),
+                "两把尺对 {v} 结论必须一致"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_id_rejects_windows_normalization_collisions() {
+        for ok in ["com.example.ocr", "abc", "a_b-c.1"] {
+            assert!(validate_id(ok).is_ok(), "应放行 {ok}");
+        }
+        for bad in [
+            "con", "NUL", "COM1.foo", "ab.c.", "a..b", "Foo.Bar", "lpt9", "aux.dll",
+        ] {
+            assert!(validate_id(bad).is_err(), "应拒绝 {bad}");
+        }
+    }
 
     fn minimal() -> &'static str {
         r#"{

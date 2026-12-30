@@ -116,9 +116,14 @@ fn split_url(url: &str) -> Result<Url, String> {
     } else {
         return Err(format!("只支持 http/https：{url}"));
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    // authority 结束于第一个 '/'、'?' 或 '#'；fragment 按 HTTP 规范不发给服务器。
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    let path = match suffix.as_bytes().first() {
+        Some(b'?') => format!("/{}", suffix.split('#').next().unwrap_or("")),
+        Some(b'/') => suffix.split('#').next().unwrap_or("").to_string(),
+        _ => "/".to_string(),
     };
     if authority.is_empty() {
         return Err(format!("地址里没有主机名：{url}"));
@@ -329,6 +334,29 @@ mod tests {
         // 没写路径：补 "/"，否则 WinHttpOpenRequest 拿到空对象名会 400。
         let u = split_url("https://example.com").expect("裸主机");
         assert_eq!(u.path, "/");
+    }
+
+    #[test]
+    fn splits_root_query_and_drops_fragment() {
+        // 根级 query 不得吃进主机名，fragment 不得发给服务器（v1 P2-8）。
+        let cases = [
+            ("https://h?t=1", "h", "/?t=1", 443),
+            ("https://h/?t=1", "h", "/?t=1", 443),
+            ("https://h/p?t=1#frag", "h", "/p?t=1", 443),
+            ("https://h#frag", "h", "/", 443),
+            ("https://h:8443?t=1", "h", "/?t=1", 8443),
+            // 根 query + fragment 同现：fragment 不得随 query 发给服务器（V-1）。
+            ("https://h?t=1#frag", "h", "/?t=1", 443),
+            ("http://h:8080?t=1#frag", "h", "/?t=1", 8080),
+        ];
+        for (url, host, path, port) in cases {
+            let u = split_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(
+                (u.host.as_str(), u.path.as_str(), u.port),
+                (host, path, port),
+                "{url}"
+            );
+        }
     }
 
     #[test]

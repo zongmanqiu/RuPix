@@ -72,12 +72,12 @@ fn parse_index(raw: &str, count: u32) -> Option<u32> {
 /// 弹出个框再告诉用户"没有可跳的"是两次打扰。
 pub(crate) fn open(ctx: &mut EventCtx, viewer: &Rc<RefCell<Viewer>>) {
     let Some(anim) = viewer.borrow().anim_info() else {
-        ctx.toast_err("这张没有多帧/多页可跳");
+        ctx.toast_ok("这张没有多帧/多页可跳");
         return;
     };
     if anim.count == 0 {
         // GIF 惰性数帧：撞到 EOF 才回填总数，这时按号跳无从夹取。
-        ctx.toast_err("这个文件的帧数还没数出来，先播一会儿再跳");
+        ctx.toast_ok("这个文件的帧数还没数出来，先播一会儿再跳");
         return;
     }
     let scope = super::singleton::window_scope(viewer);
@@ -98,11 +98,11 @@ pub(crate) fn open_companion(
     pane: &Rc<RefCell<super::companion::CompanionPane>>,
 ) {
     let Some(anim) = pane.borrow().anim_info() else {
-        ctx.toast_err("辅图没有多帧/多页可跳");
+        ctx.toast_ok("辅图没有多帧/多页可跳");
         return;
     };
     if anim.count == 0 {
-        ctx.toast_err("这个文件的帧数还没数出来，先播一会儿再跳");
+        ctx.toast_ok("这个文件的帧数还没数出来，先播一会儿再跳");
         return;
     }
     let scope = super::singleton::window_scope(viewer);

@@ -12,6 +12,7 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
     let mut acc: u32 = 0;
     let mut bits = 0u32;
     let mut pad = 0usize;
+    let mut data_chars = 0usize;
     for c in text.chars() {
         if c.is_ascii_whitespace() {
             continue;
@@ -20,6 +21,7 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
             pad += 1;
             continue;
         }
+        data_chars += 1;
         if pad > 0 {
             return Err("base64：`=` 之后还有内容".into());
         }
@@ -37,6 +39,10 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
             bits -= 8;
             out.push(((acc >> bits) & 0xFF) as u8);
         }
+    }
+    // 有效字符 + 填充必须是 4 的倍数（m421 I1）：不猜缺填充的截断载荷。
+    if !(data_chars + pad).is_multiple_of(4) {
+        return Err("base64：长度不是 4 的倍数（缺填充）".into());
     }
     if pad > 2 {
         return Err("base64：填充过长".into());
@@ -66,6 +72,14 @@ mod tests {
         assert!(decode("ab=c").is_err(), "`=` 之后还有内容");
         assert!(decode("a").is_err(), "六个位都不够凑一个字节");
         assert!(decode("====").is_err(), "填充过长");
+        for truncated in ["AA", "AAA", "AA=", "AAAAA"] {
+            assert!(
+                decode(truncated).is_err(),
+                "缺填充的截断载荷不得猜解：{truncated}"
+            );
+        }
+        assert_eq!(decode("AA==").expect("1 字节"), vec![0]);
+        assert_eq!(decode("AAA=").expect("2 字节"), vec![0, 0]);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use windui::core::EventCtx;
 use windui::prelude::*;
 use windui::signal::{signal, Signal};
 
+use super::tokens;
 use super::update_state::UpdateState;
 use crate::core::config::{
     clamp_window_size, opacity_to_slider, slider_to_opacity, AnimSpeed, Config, CtrlWheel,
@@ -221,20 +222,21 @@ impl Card {
     /// 稳定标识（写进 `ui_cards`，分号分隔）。**改名等于让老用户的折叠状态失效**
     /// （读回时认不出就按展开处理），所以只在卡片换页时才动它。
     pub fn id(self) -> &'static str {
+        use crate::core::config as cfg;
         match self {
-            Card::OptionsAppearance => "options.appearance",
-            Card::OptionsWindow => "options.window",
-            Card::OptionsBrowse => "options.browse",
-            Card::OptionsSystem => "options.system",
-            Card::KeysKeyboard => "keys.keyboard",
-            Card::KeysMouse => "keys.mouse",
-            Card::KeysPlugins => "keys.plugins",
-            Card::DecodersInstalled => "decoders.installed",
-            Card::DecodersPreferred => "decoders.preferred",
-            Card::PluginsInstalled => "plugins.installed",
-            Card::PluginsAudit => "plugins.audit",
-            Card::DownloadSubscriptions => "download.subscriptions",
-            Card::DownloadCatalog => "download.catalog",
+            Card::OptionsAppearance => cfg::UI_CARD_OPTIONS_APPEARANCE,
+            Card::OptionsWindow => cfg::UI_CARD_OPTIONS_WINDOW,
+            Card::OptionsBrowse => cfg::UI_CARD_OPTIONS_BROWSE,
+            Card::OptionsSystem => cfg::UI_CARD_OPTIONS_SYSTEM,
+            Card::KeysKeyboard => cfg::UI_CARD_KEYS_KEYBOARD,
+            Card::KeysMouse => cfg::UI_CARD_KEYS_MOUSE,
+            Card::KeysPlugins => cfg::UI_CARD_KEYS_PLUGINS,
+            Card::DecodersInstalled => cfg::UI_CARD_DECODERS_INSTALLED,
+            Card::DecodersPreferred => cfg::UI_CARD_DECODERS_PREFERRED,
+            Card::PluginsInstalled => cfg::UI_CARD_PLUGINS_INSTALLED,
+            Card::PluginsAudit => cfg::UI_CARD_PLUGINS_AUDIT,
+            Card::DownloadSubscriptions => cfg::UI_CARD_DOWNLOAD_SUBSCRIPTIONS,
+            Card::DownloadCatalog => cfg::UI_CARD_DOWNLOAD_CATALOG,
         }
     }
 }

@@ -33,6 +33,8 @@ fn fallback_endpoint(url: &str) -> DownloadEndpoint {
         mirror: None,
         subscription: String::new(),
         url: url.to_string(),
+        name: String::new(),
+        purpose: String::new(),
         fields: Vec::new(),
     }
 }
@@ -237,10 +239,16 @@ pub fn filter_download_items(
             let endpoint = endpoint_for_source(item, source_id)?;
             let mut out = item.clone();
             out.endpoints = vec![endpoint];
-            // 信息窗与搜索只看当前选中来源那份订阅 JSON 的字段；来源无字段时也必须清空，
-            // 不能回退到 `group_mirrors` 保留的其它来源字段。
-            if let Some(fields) = out.endpoints.first().map(|e| &e.fields) {
-                out.fields = fields.clone();
+            // 信息窗与搜索只看当前选中来源那份订阅 JSON 的字段/名称/说明；来源无字段时也必须清空，
+            // 不能回退到 `group_mirrors` 保留的其它来源字段（m421 H1）。
+            if let Some(ep) = out.endpoints.first() {
+                out.fields = ep.fields.clone();
+                if !ep.name.is_empty() {
+                    out.name = ep.name.clone();
+                }
+                if !ep.purpose.is_empty() {
+                    out.purpose = ep.purpose.clone();
+                }
             }
             if !q.is_empty() {
                 let ep = &out.endpoints[0];
@@ -364,6 +372,16 @@ pub fn remove_subscription(cfg: &mut Config, id: &str) -> Result<(), String> {
     cfg.subscription_custom.retain(|x| x != &src.url);
     cfg.subscription_disabled.retain(|x| x != id);
     crate::core::config::mark_dirty();
+    // 同步删掉缓存正文（m421 F1）：只删这一条对应的缓存，不碰其它订阅与官方夹具。
+    if let Some(docs) = crate::core::paths::docs_dir() {
+        let dir = subscriptions_dir(&docs);
+        let cache = if let Some(rest) = src.url.strip_prefix("local:") {
+            dir.join(format!("local-{rest}.json"))
+        } else {
+            dir.join(format!("custom-{}.json", fnv_hash(&src.url)))
+        };
+        let _ = std::fs::remove_file(&cache);
+    }
     Ok(())
 }
 
@@ -1014,6 +1032,22 @@ fn subscriptions_body(config: &Rc<RefCell<Config>>, dl: DownloadSignals) -> Elem
                             }
                         }
                     }
+                    SubscriptionInputKind::LocalId => {
+                        let r = {
+                            let mut c = config.borrow_mut();
+                            add_custom_subscription(&mut c, trimmed)
+                        };
+                        match r {
+                            Ok(()) => {
+                                dl.sub_url.set(String::new());
+                                dl.set_notice("已加入本地订阅".to_string());
+                            }
+                            Err(e) => {
+                                log::warn!("添加本地订阅标识失败：{e}");
+                                push_notice("添加失败".to_string(), true);
+                            }
+                        }
+                    }
                     SubscriptionInputKind::LocalPath => {
                         let docs = crate::core::paths::docs_dir();
                         let r = {
@@ -1049,14 +1083,21 @@ fn subscriptions_body(config: &Rc<RefCell<Config>>, dl: DownloadSignals) -> Elem
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubscriptionInputKind {
     Url,
+    /// 已导入本地订阅的 `local:<hex>` 标识（代码支持，输入框也应可达）。
+    LocalId,
     LocalPath,
 }
 
-/// 同一个「订阅」入口自动分流：http(s) 走联网抓取，其余按本地 JSON 文件路径读取。
+/// 同一个「订阅」入口自动分流：http(s) 走联网抓取，`local:<hex>` 走标识登记，其余按本地 JSON 路径读取。
 fn subscription_input_kind(input: &str) -> SubscriptionInputKind {
     let input = input.trim();
     if input.starts_with("http://") || input.starts_with("https://") {
         SubscriptionInputKind::Url
+    } else if input
+        .strip_prefix("local:")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        SubscriptionInputKind::LocalId
     } else {
         SubscriptionInputKind::LocalPath
     }
@@ -1602,6 +1643,10 @@ mod tests {
         assert_eq!(
             subscription_input_kind("./docs/subscription.json"),
             SubscriptionInputKind::LocalPath
+        );
+        assert_eq!(
+            subscription_input_kind("local:3f638aee2ffb3a4a"),
+            SubscriptionInputKind::LocalId
         );
     }
 

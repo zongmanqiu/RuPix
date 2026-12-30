@@ -27,6 +27,9 @@ pub struct DownloadEndpoint {
     pub mirror: Option<String>,
     pub subscription: String,
     pub url: String,
+    /// 该来源这一条的名称与说明（切换来源时展示同源信息，m421 H1）。
+    pub name: String,
+    pub purpose: String,
     /// 该来源那份订阅 JSON 的原始字段（单一下载地址）。
     pub fields: Vec<(String, Value)>,
 }
@@ -431,6 +434,8 @@ pub fn from_subscriptions(subs: &[Subscription], installed: &InstalledSet) -> Ve
                         mirror: e.mirror.clone(),
                         subscription: e.subscription.clone(),
                         url: e.url.clone(),
+                        name: e.name.clone(),
+                        purpose: e.purpose.clone(),
                         fields: e.fields.clone(),
                     })
                     .collect(),

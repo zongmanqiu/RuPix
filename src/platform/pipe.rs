@@ -121,7 +121,8 @@ pub fn wake_accept(name: &str) -> bool {
     Connection::connect(name, 0).is_ok()
 }
 
-/// 客户端/已连接的管道。`Drop` 时 `DisconnectNamedPipe` + `CloseHandle`。
+/// 客户端/已连接的管道。`Drop` 只 `CloseHandle`（宿主不复用命名管道实例，
+/// 每次新建 `PipeServer`，由内核在最后一个句柄关闭时清理实例）。
 pub struct Connection {
     handle: isize,
     /// 服务端 accept 时抓到的对端 pid（客户端 `connect` 侧为 0，无意义）。

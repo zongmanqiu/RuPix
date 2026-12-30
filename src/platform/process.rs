@@ -253,6 +253,11 @@ const RESTART_BAT: &str = "rupix_restart.bat";
 /// 等本 PID 退出后 `start` 同目录 `rupix.exe`；路径全从 `%~dp0..` 推导，
 /// 脚本文本里不出现绝对路径（中文 / 空格目录都安全，也不泄露本机盘符）。
 pub fn restart_script(pid: u32) -> String {
+    restart_script_with_timeout(pid, 30)
+}
+
+/// 同上，显式指定 PID 等待轮询上限（便于测试超时分支）。
+pub fn restart_script_with_timeout(pid: u32, max_iters: u32) -> String {
     let raw = format!(
         "@echo off\n\
          setlocal\n\
@@ -263,7 +268,7 @@ pub fn restart_script(pid: u32) -> String {
          tasklist /fi \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\n\
          if errorlevel 1 goto start\n\
          set /a N+=1\n\
-         if %N% GEQ 30 goto done\n\
+         if %N% GEQ {max_iters} goto start\n\
          ping -n 2 127.0.0.1 >nul 2>nul\n\
          goto wait\n\
          :start\n\
@@ -277,9 +282,11 @@ pub fn restart_script(pid: u32) -> String {
 
 /// 安排宿主重启：写并启动辅助脚本，调用方随后立刻投 `windui::platform::post_quit()`。
 ///
-/// 与 `runtime::update` 的更新脚本同款时序（等进程自己消失 → 重新拉起 exe），
-/// 差别只在脚本更短、不覆盖任何文件。脚本落在 `<exe>/temp/`（诊断物目录），
-/// 跑完自删；`CREATE_NO_WINDOW` 保证不闪黑框。
+/// 与历史更新脚本同款时序（等进程自己消失 → 重新拉起 exe；自动更新与更新脚本已退役，
+/// 此处只保留等待 PID 退出 → 重新拉起 exe 的机理描述），差别只在脚本更短、
+/// 不覆盖任何文件。等待轮询上限 30 次（约 30–60 s），超时仍执行 `:start` 拉起新 exe，
+/// 避免旧进程慢退出时用户点「恢复默认」后桌面直接没有 RuPix。脚本落在 `<exe>/temp/`
+/// （诊断物目录），跑完自删；`CREATE_NO_WINDOW` 保证不闪黑框。
 pub fn schedule_restart() -> Result<(), String> {
     let dir = crate::core::paths::diagnostics_dir()
         .ok_or_else(|| "取不到便携根目录，无法重启".to_string())?;
@@ -316,6 +323,10 @@ mod tests {
         assert!(
             s.contains(r#"start "" /d "%APP%" "%EXE%""#),
             "退出后才拉起 exe"
+        );
+        assert!(
+            s.contains("if %N% GEQ 30 goto start"),
+            "等待超时也必须走到 :start 拉起新 exe，不能跳 :done 直接自删"
         );
         assert!(!s.contains(":\\"), "不得写死本机盘符");
     }

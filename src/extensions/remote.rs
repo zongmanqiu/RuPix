@@ -202,6 +202,7 @@ pub fn save_local(text: &str) -> Result<(), String> {
     save_to(&path, text)
 }
 
+/// 单次原子覆盖替换（含瞬时占用重试），与 `decoders::remote::save_to` 同口径。
 fn save_to(target: &Path, text: &str) -> Result<(), String> {
     let dir = target
         .parent()
@@ -214,24 +215,9 @@ fn save_to(target: &Path, text: &str) -> Result<(), String> {
     let part = dir.join(format!("{name}.part"));
     std::fs::write(&part, text.as_bytes())
         .map_err(|e| format!("写不进 {}（{e}）——目录是不是只读？", part.display()))?;
-    let old = dir.join(format!("{name}.old"));
-    let _ = std::fs::remove_file(&old);
-    let had_old = target.exists();
-    if had_old {
-        if let Err(e) = std::fs::rename(target, &old) {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("旧本地清单挪不开：{e}"));
-        }
-    }
-    if let Err(e) = std::fs::rename(&part, target) {
+    if let Err(e) = crate::platform::atomic_replace::rename_with_retry(&part, target) {
         let _ = std::fs::remove_file(&part);
-        if had_old {
-            let _ = std::fs::rename(&old, target);
-        }
         return Err(format!("本地清单落盘失败：{e}"));
-    }
-    if had_old {
-        let _ = std::fs::remove_file(&old);
     }
     Ok(())
 }
@@ -305,9 +291,8 @@ fn start_refresh_bundle(
     custom_urls: Vec<String>,
 ) -> Result<(), BeginError> {
     // ini 里的地址是自由文本：非 http(s) 直接拒在第 0 步（理由同 `decoders::remote`）。
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(BeginError::Refused("更新地址不是 http(s) 链接".to_string()));
-    }
+    crate::core::subscription::safe_url(&url)
+        .map_err(|e| BeginError::Refused(format!("更新地址不合法：{e}")))?;
     {
         let mut g = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if g.running {
@@ -315,24 +300,33 @@ fn start_refresh_bundle(
         }
         g.running = true;
     }
-    std::thread::spawn(move || {
-        let result = match fetch(&url) {
-            Ok((list, text)) => match save_local(&text) {
-                Ok(()) => {
-                    let merged = refresh_custom(custom_urls);
-                    Ok(merge_catalogs(list, merged))
-                }
-                Err(e) => {
-                    log::warn!("插件清单未能写入本地文件，本次刷新按失败处理：{e}");
-                    Err(e)
-                }
-            },
-            Err(e) => Err(e),
-        };
-        let mut g = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-        g.running = false;
-        g.done = Some(RefreshOutcome { src, result });
-    });
+    let spawned = std::thread::Builder::new()
+        .name("plugin-refresh".into())
+        .spawn(move || {
+            // 与另外三个同族刷新入口一致：panic 不得把 running 永久留在 true。
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match fetch(&url) {
+                    Ok((list, text)) => match save_local(&text) {
+                        Ok(()) => {
+                            let merged = refresh_custom(custom_urls);
+                            Ok(merge_catalogs(list, merged))
+                        }
+                        Err(e) => {
+                            log::warn!("插件清单未能写入本地文件，本次刷新按失败处理：{e}");
+                            Err(e)
+                        }
+                    },
+                    Err(e) => Err(e),
+                }))
+                .unwrap_or_else(|_| Err("刷新线程异常退出（已隔离）".to_string()));
+            let mut g = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+            g.running = false;
+            g.done = Some(RefreshOutcome { src, result });
+        });
+    if let Err(e) = spawned {
+        REFRESH.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+        return Err(BeginError::Refused(format!("起不来刷新线程：{e}")));
+    }
     Ok(())
 }
 
@@ -341,9 +335,9 @@ fn refresh_custom(urls: Vec<String>) -> Vec<AvailablePlugin> {
     let previous = CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut results = Vec::with_capacity(urls.len());
     for url in &urls {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            log::warn!("跳过非法自定义插件清单地址：{url}");
-            results.push(Err("更新地址不是 http(s) 链接".to_string()));
+        if let Err(e) = crate::core::subscription::safe_url(url) {
+            log::warn!("跳过非法自定义插件清单地址：{url}（{e}）");
+            results.push(Err(format!("更新地址不合法：{e}")));
             continue;
         }
         results.push(fetch(url).map(|(list, _)| list));

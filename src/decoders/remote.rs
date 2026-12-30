@@ -212,16 +212,10 @@ pub fn split_formats(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// `id` 能不能直接拼进文件名：只认字母、数字、点、连字符、下划线。
-///
-/// 这两段最终会拼成 `decoders/<id>_<ver>.dll` 落盘，所以这里不是"好看"的问题——
-/// 放任一个 `/` 或 `..` 进来，下载就成了往任意路径写文件。
+/// `id` 能不能直接拼进文件名：判据与插件 id 共用 `core::ext::is_safe_windows_stem`
+/// （禁尾点、`..`、大写与 Windows 设备保留名；防路径穿越和同目录归一碰撞）。
 fn is_safe_stem(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-        && !s.starts_with('.')
+    crate::core::ext::is_safe_windows_stem(s)
 }
 
 /// 版本段还必须能被 `parse_dll_version` 认出来：数字开头且**不含 `_`**
@@ -380,7 +374,10 @@ pub fn save_local(text: &str) -> Result<(), String> {
     save_to(&path, text)
 }
 
-/// [`save_local`] 的可测形态：换名与回滚全在这里，路径由调用方给。
+/// [`save_local`] 的可测形态：单次原子覆盖替换（含瞬时占用重试），路径由调用方给。
+/// 不再搞 `target -> .old -> part -> target` 两步换名：Windows 的 `std::fs::rename`
+/// 走 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，可直接覆盖已存在文件，两步换名反而
+/// 在两次 rename 之间留下 `NotFound` 空窗并吞掉回滚失败。
 fn save_to(target: &Path, text: &str) -> Result<(), String> {
     let dir = target
         .parent()
@@ -393,26 +390,9 @@ fn save_to(target: &Path, text: &str) -> Result<(), String> {
     let part = dir.join(format!("{name}.part"));
     std::fs::write(&part, text.as_bytes())
         .map_err(|e| format!("写不进 {}（{e}）——目录是不是只读？", part.display()))?;
-    let old = dir.join(format!("{name}.old"));
-    // 上一次中断可能留下 `.old`：Windows 的 rename 目标已存在就失败，先清掉它。
-    // 此刻我们手里有一份刚解析通过的新正文，清掉残缺的旧副本不会丢"能用的数据"。
-    let _ = std::fs::remove_file(&old);
-    let had_old = target.exists();
-    if had_old {
-        if let Err(e) = std::fs::rename(target, &old) {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("旧本地清单挪不开：{e}"));
-        }
-    }
-    if let Err(e) = std::fs::rename(&part, target) {
+    if let Err(e) = crate::platform::atomic_replace::rename_with_retry(&part, target) {
         let _ = std::fs::remove_file(&part);
-        if had_old {
-            let _ = std::fs::rename(&old, target);
-        }
         return Err(format!("本地清单落盘失败：{e}"));
-    }
-    if had_old {
-        let _ = std::fs::remove_file(&old);
     }
     Ok(())
 }
@@ -498,9 +478,8 @@ impl std::fmt::Display for BeginError {
 pub fn start_refresh(src: SourceId, url: String) -> Result<(), BeginError> {
     // 地址是 ini 里的自由文本（用户可改）：非 http(s) 的直接拒在第 0 步，
     // 否则 WinHTTP 会把它当相对路径，错误会拐到网络层去。
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(BeginError::Refused("更新地址不是 http(s) 链接".to_string()));
-    }
+    crate::core::subscription::safe_url(&url)
+        .map_err(|e| BeginError::Refused(format!("更新地址不合法：{e}")))?;
     {
         let mut g = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if g.running {
@@ -907,9 +886,8 @@ mod tests {
     }
 
     /// 本地清单的读写与覆盖：首次创建、读回、二次覆盖、不留 `.part` / `.old`。
-    ///
-    /// 这条钉的是 Windows 那个「`rename` 不能覆盖已存在目标」的换名链：谁图省事把它改回
-    /// `rename(part, target)`，第二次刷新就会失败，而单靠"首次写"的用例测不到。
+    /// 覆盖写必须单次原子替换：并发读在刷新提交期间永不撞 `NotFound`，
+    /// 也不留 `.old` 中转件（谁改回两步换名，这个循环读测试就会红）。
     #[test]
     fn local_catalogue_round_trips_and_replaces_cleanly() {
         let dir = crate::core::paths::test_scratch_root()
@@ -920,10 +898,20 @@ mod tests {
         save_to(&path, SAMPLE).expect("首次写");
         assert_eq!(load_from(&path).expect("读回").entries.len(), 2);
 
-        // 上一次中断留下的 `.old` 不该让下一次覆盖卡死。
-        std::fs::write(dir.join(format!("{INDEX_FILE}.old")), b"stale").expect("造一个残留 .old");
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..200 {
+                match std::fs::read_to_string(&reader_path) {
+                    Ok(text) => assert!(text.starts_with('['), "读到半写内容"),
+                    Err(e) => panic!("并发读撞到空窗或失败：{e}"),
+                }
+            }
+        });
         let one = r#"[{"id":"x","name":"X","version":"1.0.0","abi":5,"size":9,"formats":"qoi"}]"#;
-        save_to(&path, one).expect("覆盖");
+        for _ in 0..20 {
+            save_to(&path, one).expect("覆盖");
+        }
+        reader.join().expect("并发读线程");
         let cat = load_from(&path).expect("读回新");
         assert_eq!(cat.entries.len(), 1);
         assert_eq!(cat.entries[0].id, "x");

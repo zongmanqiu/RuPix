@@ -473,7 +473,7 @@ pub fn open_decoder_info(
                             .child(btn("清除标记并重试").on_click(retry))
                             .visible_when(move || skipped),
                     )
-                    .child(Element::leaf().height(10))
+                    .child(Element::leaf().height(tokens::GAP_MED))
                     // 卸载按钮：走主题 `danger` 语义（红底 + 圆角，与"窗口/工具栏
                     // 里的危险操作按钮"同源），不硬编 bg/fg 破坏主题。右对齐。
                     // 按钮下方不再挂任何说明行——删完就走，可逆的事不必先讲一通。

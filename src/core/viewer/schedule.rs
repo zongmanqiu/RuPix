@@ -89,11 +89,10 @@ impl Viewer {
             .and_then(|l| self.zoom_rerender_target(l, (want_w, want_h)));
         if let Some(target) = rerender {
             self.need_at = None;
-            // 目标档记账（防"解码器不理 target"时每轮重发）：落地不清，换图才清。
-            self.vector_zoom_req = Some((path.clone(), target));
-            // 分页文档（PDF/EMF…）放大重渲必须落在**当前页**：旧实现写死 0，
-            // 第 N 页一放大就跳回第 1 页（2026-11-24 审计 M37）。
+            // 目标档记账（防"解码器不理 target"时每轮重发）：落地不清，换图/换页才失效。
+            // 键含当前 frame（页号），多页文档翻页不会继承旧页的 target 闸。
             let frame = self.loaded.as_ref().map_or(0, |l| l.anim.index);
+            self.vector_zoom_req = Some((path.clone(), frame, target));
             self.want_seq = self.send_decode(path, target.0, target.1, frame, ReqKind::Main, false);
             return false;
         }
@@ -238,8 +237,8 @@ impl Viewer {
         if enough {
             return None;
         }
-        if let Some((p, last)) = self.vector_zoom_req.as_ref() {
-            if *p == l.path && last.0.max(last.1) >= want.0.max(want.1) {
+        if let Some((p, f, last)) = self.vector_zoom_req.as_ref() {
+            if *p == l.path && *f == l.anim.index && last.0.max(last.1) >= want.0.max(want.1) {
                 return None;
             }
         }

@@ -8,9 +8,10 @@
 //!
 //! # 进度
 //!
-//! 下载线程每读到一个 HTTP 块就把**已收字节数**写进 `Running`（`report`），界面
-//! 250 ms 取一次 `progress`，把被点的那颗按钮画成 `42%`。总字节数用清单里的
-//! `size`，不依赖 Content-Length——重定向后的最终响应也必须对得上这一个数。
+//! 下载线程每读到一个 HTTP 块就把**已收字节数 / 响应 Content-Length**写进 `Running`
+//! （`report`），界面 250 ms 取一次 `progress`，把被点的那颗按钮画成 `42%`。
+//! `size` / `Content-Length` 只作**显示分母**，不参与身份判定——2026-11-02 起
+//! 识别一枚解码器只认文件名与自述 id + version（见下方「落盘的三个保险」）。
 //!
 //! # 装完之后谁负责刷新
 //!
@@ -24,9 +25,7 @@
 //!
 //! 1. **先写 `.part` 再改名**：中途失败/断电时目录里不会躺着一个"看起来能用"的半截 DLL
 //!    （`list_decoders` 会把每个 DLL 都 LoadLibrary 一遍，半截文件只会得到一个加载失败）。
-//! 2. **字节数对不上就不装**：清单里写了 `size`，实收不同即放弃——这是最省事、
-//!    也最容易讲给用户听的一条完整性判据。
-//! 3. **先读自述，再换目录**：能 `LoadLibrary`、`iv_decoder_info().id` 与清单一致、abi 落在
+//! 2. **先读自述，再换目录**：能 `LoadLibrary`、`iv_decoder_info().id` 与清单一致、abi 落在
 //!    兼容区间，才算这一枚能用；**任何一条不过，目录一次都没被动过**——删掉暂存那份就完事，
 //!    旧档原位不动，也不会冒出 `<file>.old`。
 //!    ★ 这个顺序是 2026-10-29 换过来的：旧写法"先换进目录、验不过再回滚"，而回滚第一步是
@@ -64,7 +63,7 @@ pub struct Outcome {
 pub struct Progress {
     pub id: String,
     pub got: u64,
-    /// 预期总字节数 = 清单里的 `size`（下载前就知道，不读 Content-Length）。
+    /// 预期总字节数 = 响应 `Content-Length`（缺失时退回清单 `size`）；仅显示用，不参与身份判定。
     pub total: u64,
 }
 
@@ -86,11 +85,14 @@ struct Running {
 }
 
 /// 下载线程写进度：只更新同 id 的那一个（`start` 已保证同时只有一个）。
-fn report(id: &str, got: u64) {
+fn report(id: &str, got: u64, total: u64) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = &mut g.running {
         if r.id == id {
-            r.got = got.min(r.total);
+            if total > 0 {
+                r.total = total;
+            }
+            r.got = if r.total > 0 { got.min(r.total) } else { got };
         }
     }
 }
@@ -364,20 +366,23 @@ struct InstallJob {
 /// 远程取不到时若有同版本本地包，按离线可用口径回退它（与插件安装同款）。
 fn install_url(job: &InstallJob) -> Result<PathBuf, String> {
     let dir = catalog::ensure_dir().map_err(|err| format!("建解码器目录失败：{err}"))?;
-    let (bytes, local_zip) =
-        match crate::platform::http::get_with_progress(&job.url, MAX_DLL_BYTES, |got| {
-            report(&job.id, got);
-        }) {
-            Ok(bytes) => (bytes, false),
-            Err(err) => match &job.local {
-                Some(path) => (
-                    std::fs::read(path).map_err(|e| format!("读本地解码器包失败：{e}"))?,
-                    path.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("zip")),
-                ),
-                None => return Err(err),
-            },
-        };
+    let (bytes, local_zip) = match crate::platform::http::get_with_progress_total(
+        &job.url,
+        MAX_DLL_BYTES,
+        |got, total| {
+            report(&job.id, got, total);
+        },
+    ) {
+        Ok(bytes) => (bytes, false),
+        Err(err) => match &job.local {
+            Some(path) => (
+                std::fs::read(path).map_err(|e| format!("读本地解码器包失败：{e}"))?,
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip")),
+            ),
+            None => return Err(err),
+        },
+    };
     let zip = local_zip || is_zip_url(&job.url);
     let package = if zip {
         unpack_zip(&bytes, &job.id, &job.version, &job.file)?

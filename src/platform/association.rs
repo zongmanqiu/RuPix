@@ -19,11 +19,10 @@
 //! - UserChoice 不存在 / 无哈希：legacy 直写 + ProgId 直接改（一次生效）；
 //! - UserChoice 带哈希且**已是 RuPix**：行为已正确，一字不动（2026-11-07 实测
 //!   90 个「被占」里 49 个是这种）；
-//! - UserChoice 带哈希且指向**别人**：按 §四 时序算哈希直写——删旧 UserChoice 子键
-//!   → 新建 → 取新键 LastWriteTime → 算 Hash → 写 ProgId + Hash；同时 legacy 候选
-//!   照挂（ProgId command + `.ext` 默认值 + `OpenWithProgids`）。**若哈希写入任何
-//!   一步失败**（删键被拒、取 SID 失败等），退回候选模式：UserChoice 不碰，
-//!   用户右键 → 打开方式 → RuPix → 始终，一次手动完成。
+//! - UserChoice 带哈希且指向**别人**：按 §四 时序先在同级临时键算好哈希并读回自检，
+//!   再删旧 UserChoice → 临时键改名就位（改名失败按原 ProgId 重算哈希回滚）；同时 legacy
+//!   候选照挂（ProgId command + `.ext` 默认值 + `OpenWithProgids`）。**若哈希写入任何
+//!   一步失败**（删键被拒、取 SID 失败等），退回候选模式且用户原默认关联保持有效。
 //!
 //! legacy 三件套只是兜底候选，不参与 UserChoice 判定——Hash 校验的是
 //! UserChoice ProgId + 写入时刻，与 `.ext` 默认值、OpenWithProgids 无关。
@@ -67,8 +66,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPEN_CREATE_OPTIONS, REG_SZ,
+    RegQueryInfoKeyW, RegQueryValueExW, RegRenameKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPEN_CREATE_OPTIONS, REG_SZ,
 };
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
@@ -373,39 +372,52 @@ fn write_one(
     Ok(Written::Default)
 }
 
-/// UserChoice 哈希直写（§四 时序，2026-11-10 动态取证确证）：
-/// **① 删旧 UserChoice 子键 → ② 新建 → ③ 取新键 LastWriteTime → ④ 算 Hash →
-/// ⑤ 写 ProgId + Hash**。
+/// UserChoice 哈希直写（§四 时序，2026-11-10 动态取证确证；2026-12-29 补真回滚）：
+/// **① 在同级临时键新建 → ② 取临时键 LastWriteTime → ③ 算 Hash →
+/// ④ 写 ProgId + Hash 并读回自检 → ⑤ 删旧 UserChoice → ⑥ 临时键改名就位**。
 ///
 /// 新键的 filetime 每次新写都是新鲜的，哈希与之自洽——旧键的 filetime 已被它自己的
 /// 旧值锁死，复用必被 Explorer 判不符 → 重置。命名值（ProgId/Hash）的写入不改键的
-/// LastWriteTime，所以 ③ 到 ⑤ 之间的文件时间戳零漂移。
+/// LastWriteTime，所以 ② 到 ④ 之间的文件时间戳零漂移。
 ///
-/// 任何一步失败返回 Err：调用方退候选模式（UserChoice 保持原样），不留半写状态。
+/// ★ 所有可失败的计算/写入都在**原键仍完整存在**时于临时键完成；只有最后两步碰原键。
+/// 第 ⑥ 步改名失败（旧键已删）时执行一次真恢复：按恢复后键的新 LastWriteTime 为原
+/// ProgId 重算 Hash 并写回，保证用户原来的默认程序仍生效；若连恢复都失败，返回显式
+/// 错误（绝不谎称「UserChoice 保持原样」）。
 fn write_userchoice_selfhashed(
     uc: &str,
     ext: &str,
     pid: &str,
     sid: &str,
 ) -> Result<(), &'static str> {
-    // ① 删旧子键——旧 Hash 与旧 ProgId 一起带走。
-    let err = unsafe {
-        RegDeleteKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR::from_raw(wide(uc).as_ptr()),
-            0,
-            None,
-        )
+    // 删除前先记下用户原来的默认 ProgId（调用方已确认 Hash 存在）。
+    let old_pid = get_string(uc, "ProgId").ok_or("读旧 UserChoice ProgId 失败")?;
+    let (parent, _) = uc.rsplit_once('\\').ok_or("UserChoice 路径无效")?;
+    let tmp_leaf = "UserChoice.rupixtmp";
+    let tmp_uc = format!("{parent}\\{tmp_leaf}");
+
+    // 清理上一次中断留下的临时键（不存在不算失败）。
+    let cleanup_tmp = || {
+        let err = unsafe {
+            RegDeleteKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR::from_raw(wide(&tmp_uc).as_ptr()),
+                0,
+                None,
+            )
+        };
+        err == ERROR_SUCCESS || err.0 == 2 /* ERROR_FILE_NOT_FOUND */
     };
-    if err != ERROR_SUCCESS {
-        return Err("删旧 UserChoice 失败（权限或被占用）");
+    if !cleanup_tmp() {
+        return Err("清旧临时 UserChoice 失败");
     }
-    // ② 新建（KEY_READ 供 ③ 查信息）。
+
+    // ①②④：临时键新建 → 取 LastWriteTime → 算 Hash → 写两个值并读回自检。
     let mut hk = HKEY::default();
     let err = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR::from_raw(wide(uc).as_ptr()),
+            PCWSTR::from_raw(wide(&tmp_uc).as_ptr()),
             None,
             PCWSTR::null(),
             REG_OPEN_CREATE_OPTIONS(0),
@@ -416,9 +428,8 @@ fn write_userchoice_selfhashed(
         )
     };
     if err != ERROR_SUCCESS {
-        return Err("新建 UserChoice 失败");
+        return Err("新建临时 UserChoice 失败");
     }
-    // ③ 取新键 LastWriteTime——哈希的盐。只有新建这一刻才新鲜。
     let mut ft = FILETIME::default();
     let err = unsafe {
         RegQueryInfoKeyW(
@@ -436,27 +447,104 @@ fn write_userchoice_selfhashed(
             Some(&mut ft),
         )
     };
-    let info_ok = err == ERROR_SUCCESS;
     unsafe {
         let _ = RegCloseKey(hk);
     }
-    if !info_ok {
-        return Err("取 UserChoice LastWriteTime 失败");
+    if err != ERROR_SUCCESS {
+        let _ = cleanup_tmp();
+        return Err("取临时 UserChoice LastWriteTime 失败");
     }
     let filetime = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     let hash = userchoice_hash::hash_for(ext, pid, filetime, sid);
-    // ④⑤ 写 ProgId + Hash。只设两个命值、绝不碰默认值——默认值写入会改键的
-    // LastWriteTime，把 ③ 的盐废掉。
-    set_string(uc, Some("ProgId"), pid).map_err(|_| "UserChoice ProgId 写入失败")?;
-    set_string(uc, Some("Hash"), &hash).map_err(|_| "UserChoice Hash 写入失败")?;
-    // 读回自检：两个值必须与刚写的一致（UCPD 拦截 / 权限不足时写会「成功」返回但
-    // 不落地）。不符则报错退候选——绝不假装成功，让上层照实分类。
-    if get_string(uc, "ProgId").as_deref() != Some(pid)
-        || get_string(uc, "Hash").as_deref() != Some(hash.as_str())
+    // 只设两个命值、绝不碰默认值——默认值写入会改键的 LastWriteTime，把 ② 的盐废掉。
+    if set_string(&tmp_uc, Some("ProgId"), pid).is_err()
+        || set_string(&tmp_uc, Some("Hash"), &hash).is_err()
+        || get_string(&tmp_uc, "ProgId").as_deref() != Some(pid)
+        || get_string(&tmp_uc, "Hash").as_deref() != Some(hash.as_str())
     {
-        return Err("UserChoice 写入后读回不符");
+        let _ = cleanup_tmp();
+        return Err("UserChoice 临时键写入/读回不符");
     }
-    Ok(())
+
+    // ⑤ 删旧子键；失败则原键与用户默认毫发无损。
+    let err = unsafe {
+        RegDeleteKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(wide(uc).as_ptr()),
+            0,
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        let _ = cleanup_tmp();
+        return Err("删旧 UserChoice 失败（权限或被占用）");
+    }
+
+    // ⑥ 临时键改名就位。失败则原键已删，必须真恢复原 ProgId 的自洽哈希。
+    let err = unsafe {
+        RegRenameKey(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(wide(&tmp_uc).as_ptr()),
+            PCWSTR::from_raw(wide("UserChoice").as_ptr()),
+        )
+    };
+    if err == ERROR_SUCCESS {
+        return Ok(());
+    }
+    let _ = cleanup_tmp();
+    let Some(restored_ft) = key_lastwrite(uc).or_else(|| {
+        let mut hk = HKEY::default();
+        let create = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR::from_raw(wide(uc).as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPEN_CREATE_OPTIONS(0),
+                KEY_READ | KEY_SET_VALUE,
+                None,
+                &mut hk,
+                None,
+            )
+        };
+        if create != ERROR_SUCCESS {
+            return None;
+        }
+        let mut ft = FILETIME::default();
+        let q = unsafe {
+            RegQueryInfoKeyW(
+                hk,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut ft),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        (q == ERROR_SUCCESS)
+            .then_some(((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64))
+    }) else {
+        return Err("UserChoice 写入失败且无法恢复原默认关联");
+    };
+    let old_hash = userchoice_hash::hash_for(ext, &old_pid, restored_ft, sid);
+    let restored = set_string(uc, Some("ProgId"), &old_pid).is_ok()
+        && set_string(uc, Some("Hash"), &old_hash).is_ok()
+        && get_string(uc, "ProgId").as_deref() == Some(old_pid.as_str())
+        && get_string(uc, "Hash").as_deref() == Some(old_hash.as_str());
+    if restored {
+        Err("UserChoice 写入失败，已恢复原默认关联")
+    } else {
+        Err("UserChoice 写入失败且无法恢复原默认关联")
+    }
 }
 
 /// legacy 三件套：ProgId 的 open command 与友好名、`.ext` 默认值、「打开方式」候选。
@@ -982,7 +1070,8 @@ fn set_dword(path: &str, value: Option<&str>, data: u32) -> Result<(), u32> {
     }
 }
 
-/// 删一整棵子树（**只给测试清理用**：生产路径永远只写不删）。
+/// 删一整棵子树（**只给测试清理用**：生产路径的 `RegDeleteKeyExW` 仅用于 UserChoice
+/// 自替换与失败后的临时键清理，不整树删除用户数据）。
 #[cfg(test)]
 mod cleaner {
     use windows::core::PCWSTR;

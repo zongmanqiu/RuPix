@@ -15,7 +15,7 @@
 use windui::core::EventCtx;
 use windui::prelude::*;
 
-use super::tokens::{to_color, BG, SIZE_BODY};
+use super::tokens::{to_color, BG, GAP_TIGHT, SIZE_BODY};
 
 /// 窗宽（逻辑像素）。与 CurSeen 的文本窗同宽：一行放得下约 35 个汉字。
 pub const W: i32 = 520;
@@ -92,7 +92,7 @@ pub fn show(ctx: &mut EventCtx, key: &str, title: &str, text: &str) {
                     // 开窗第一眼看到的是最后几行。
                     .select_range(0, 0)
                     .font_size(SIZE_BODY)
-                    .padding_xy(PAD_X, 6)
+                    .padding_xy(PAD_X, GAP_TIGHT)
                     .fill()
             }),
     );

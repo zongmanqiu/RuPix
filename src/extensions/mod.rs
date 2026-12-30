@@ -934,7 +934,7 @@ pub fn parse_catalog(text: &str, installed_ids: &[String]) -> Result<Vec<Availab
                 custom_url: item
                     .get("url")
                     .and_then(crate::core::json::Value::as_str)
-                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .filter(|s| crate::core::subscription::safe_url(s).is_ok())
                     .unwrap_or("")
                     .to_string(),
                 source_label: item
@@ -1003,6 +1003,13 @@ pub fn local_package_path(entry: &AvailablePlugin) -> Option<PathBuf> {
     {
         return None;
     }
+    // 规范名 = `<id>_<version>.zip`（kimi v1 P2-2）：离线回退按名字对账条目身份，
+    // 名字与 id/version 对不上的本地包不认——安装期 `install_zip` 还会按包内
+    // manifest 复核 id/version，这里是把"清单说 A、文件名是 B"挡在安装动作外的
+    // 第二道闸。解析侧仍容忍旧格式（单项坏只跳过、不废整份），闸放在使用点。
+    if entry.file != format!("{}_{}.zip", entry.id, entry.version) {
+        return None;
+    }
     Some(crate::core::paths::docs_dir()?.join(&entry.file))
 }
 
@@ -1055,7 +1062,7 @@ pub fn install_local(entry: &AvailablePlugin) -> Result<(), String> {
     let zip_path = docs.join(&entry.file);
     let bytes = std::fs::read(&zip_path)
         .map_err(|e| format!("读插件包 {} 失败：{e}", zip_path.display()))?;
-    install_zip(&bytes, &root, &entry.id, false)
+    install_zip(&bytes, &root, &entry.id, &entry.version, false)
 }
 
 /// 安装已经取到内存里的包（远程下载线程用）。
@@ -1065,7 +1072,7 @@ pub(super) fn install_bytes(
     replace: bool,
 ) -> Result<(), String> {
     let root = crate::core::paths::plugin_dir().ok_or("取不到 exe 目录，插件无处安装")?;
-    let result = install_zip(bytes, &root, &entry.id, replace);
+    let result = install_zip(bytes, &root, &entry.id, &entry.version, replace);
     let event = crate::core::oplog::AuditEvent::PluginInstallFinished(
         crate::core::oplog::PluginInstallFinished {
             op_id: crate::platform::oplog::next_op_id(),
@@ -1088,7 +1095,13 @@ pub(super) fn install_bytes(
 // 包身份由 ZIP 结构本身兜住：必须有 `manifest.json`（读出来核 `id` / `protocol`），
 // 目录名与 `id` 对不上就整包拒绝（见 `install_zip`）。
 
-fn install_zip(bytes: &[u8], root: &Path, id: &str, replace: bool) -> Result<(), String> {
+fn install_zip(
+    bytes: &[u8],
+    root: &Path,
+    id: &str,
+    expected_version: &str,
+    replace: bool,
+) -> Result<(), String> {
     const MAX_FILES: usize = 10_000;
     const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 
@@ -1138,6 +1151,13 @@ fn install_zip(bytes: &[u8], root: &Path, id: &str, replace: bool) -> Result<(),
         let manifest = Manifest::from_dir(&staging)?;
         if manifest.id != id {
             return Err(format!("包内 id {} ≠ 清单 id {id}", manifest.id));
+        }
+        // 包身份 = id + version：镜像放错版本或本地回退拿到旧包时，在动 dest 之前整包拒绝。
+        if !expected_version.is_empty() && manifest.version != expected_version {
+            return Err(format!(
+                "包内版本 {} ≠ 清单版本 {expected_version}",
+                manifest.version
+            ));
         }
         if !staging.join(&manifest.entry).is_file() {
             return Err(format!("包内缺少入口 {}", manifest.entry));
@@ -1433,6 +1453,45 @@ mod tests {
         assert_eq!(p.min_host, "0.3.0");
     }
 
+    /// 离线包解析（安装回退 / 本地存在性 / min_host 补齐）只认真名 `<id>_<version>.zip`
+    /// （kimi v1 P2-2）：解析侧照旧容忍旧格式条目（单项坏只跳过、不废整份），
+    /// 但名字与条目 id/version 对不上的本地包一律不认，把"清单说 A、文件名是 B"
+    /// 挡在安装动作之外；安装期 install_zip 还会按包内 manifest 复核 id/version。
+    #[test]
+    fn local_package_path_requires_canonical_name() {
+        let entry = |file: &str| AvailablePlugin {
+            id: "com.example.ocr".into(),
+            name: "OCR".into(),
+            version: "1.0.0".into(),
+            protocol: 1,
+            min_host: String::new(),
+            kind: Kind::Command,
+            description: String::new(),
+            file: file.into(),
+            size: 1,
+            capabilities: Vec::new(),
+            released: String::new(),
+            author: String::new(),
+            license: String::new(),
+            urls: std::collections::HashMap::new(),
+            custom_url: String::new(),
+            source_label: String::new(),
+            installed: false,
+        };
+        assert!(
+            local_package_path(&entry("com.example.ocr_1.0.0.zip")).is_some(),
+            "规范名应给出本地包路径"
+        );
+        assert!(
+            local_package_path(&entry("ocr-1.0.0.zip")).is_none(),
+            "与身份对不上的文件名不认"
+        );
+        assert!(
+            local_package_path(&entry("com.example.ocr_9.9.9.zip")).is_none(),
+            "版本对不上的文件名不认"
+        );
+    }
+
     /// 「占用空间（解压后）」：目录递归求和；目录不存在返回 None。
     #[test]
     fn dir_size_sums_files_recursively() {
@@ -1621,11 +1680,17 @@ mod tests {
         let mut results = Vec::new();
         for id in ["../sentinel", "..\\sentinel", absolute.as_str(), "ab", ""] {
             for replace in [false, true] {
-                results.push(install_zip(b"not a zip", &root, id, replace));
+                results.push(install_zip(b"not a zip", &root, id, "1.0.0", replace));
             }
         }
         let missing = sandbox.join("not-created");
-        results.push(install_zip(b"not a zip", &missing, "../sentinel", true));
+        results.push(install_zip(
+            b"not a zip",
+            &missing,
+            "../sentinel",
+            "1.0.0",
+            true,
+        ));
         let untouched = fs::read(sentinel.join("keep"));
         let created = missing.exists();
         fs::remove_dir_all(&sandbox).expect("cleanup own sandbox");
@@ -1718,10 +1783,24 @@ mod tests {
     fn install_zip_extracts_and_rejects_duplicate() {
         let pkg = ocr_package();
         let plugins = temp_root("plugins");
-        install_zip(&pkg, &plugins, "com.example.ocr", false).expect("install");
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", false).expect("install");
         assert!(plugins.join("com.example.ocr/manifest.json").is_file());
-        assert!(install_zip(&pkg, &plugins, "com.example.ocr", false).is_err());
-        install_zip(&pkg, &plugins, "com.example.ocr", true).expect("update");
+        assert!(install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", false).is_err());
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", true).expect("update");
+        let _ = fs::remove_dir_all(&plugins);
+    }
+
+    #[test]
+    fn install_zip_rejects_version_mismatch_before_touching_dest() {
+        let pkg = ocr_package();
+        let plugins = temp_root("plugins_version");
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", false).expect("install 1.0.0");
+        let err = install_zip(&pkg, &plugins, "com.example.ocr", "2.0.0", true)
+            .expect_err("包内 1.0.0 不能冒充 2.0.0");
+        assert!(err.contains("版本"), "{err}");
+        let manifest = fs::read_to_string(plugins.join("com.example.ocr/manifest.json"))
+            .expect("旧目录必须原封不动");
+        assert!(manifest.contains("\"version\":\"1.0.0\""));
         let _ = fs::remove_dir_all(&plugins);
     }
 
@@ -1730,12 +1809,12 @@ mod tests {
     fn upgrade_keeps_plugin_settings() {
         let pkg = ocr_package();
         let plugins = temp_root("plugins_upgrade");
-        install_zip(&pkg, &plugins, "com.example.ocr", false).expect("install");
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", false).expect("install");
         // 用户用了一阵，攒下偏好。
         let settings = plugins.join("com.example.ocr/settings.json");
         fs::write(&settings, b"{\"lang\":\"chi_sim\"}").expect("写设置");
         // 升级。
-        install_zip(&pkg, &plugins, "com.example.ocr", true).expect("update");
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", true).expect("update");
         let kept = fs::read_to_string(&settings).expect("升级后设置区还在");
         assert!(kept.contains("chi_sim"), "升级把用户的偏好冲掉了：{kept}");
         // 备份 / staging 目录必须清干净：留着会被当成第二枚已安装插件扫出来。
@@ -1759,7 +1838,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let pkg = ocr_package();
         let plugins = temp_root("plugins_locked");
-        install_zip(&pkg, &plugins, "com.example.ocr", false).expect("install");
+        install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", false).expect("install");
         let dir = plugins.join("com.example.ocr");
         let settings = dir.join("settings.json");
         fs::write(&settings, b"{\"lang\":\"chi_sim\"}").expect("写设置");
@@ -1769,7 +1848,7 @@ mod tests {
             .share_mode(0)
             .open(&settings)
             .expect("独占句柄");
-        let err = install_zip(&pkg, &plugins, "com.example.ocr", true)
+        let err = install_zip(&pkg, &plugins, "com.example.ocr", "1.0.0", true)
             .expect_err("旧设置读不动时必须放弃升级");
         drop(held);
         assert!(err.contains("设置区"), "要说清是哪一步读不动：{err}");

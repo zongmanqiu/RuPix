@@ -35,7 +35,7 @@ pub fn about_page(h: &Handles) -> Element {
                 .height(LOGO_SIZE)
                 .fit(Fit::Contain),
         )
-        .child(Element::leaf().width(12))
+        .child(Element::leaf().width(tokens::GAP_WIDE))
         .child(
             Element::col()
                 .spacing(2)

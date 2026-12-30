@@ -193,12 +193,12 @@ pub fn use_cross() {
     }
 }
 
-/// 左右拖动光标（`IDC_SIZEWE`）——面板边界抓手的悬停/拖动反馈（m381）。
+/// 左右拖动光标（`IDC_SIZEWE`）——面板边界抓手的悬停/拖动反馈。
 ///
-/// 与右侧信息面板的 `SplitHandle` 完全一致：框架那个控件 `cursor()` 返回
-/// `CursorShape::SizeWE`，在 `WM_SETCURSOR` 里就设成这枚箭头。左栏是自己处理
-/// 事件的，得手动设——否则用户悬停在左栏边界上看到的是普通箭头，右栏却是
-/// 左右箭头，两处手感对不上。
+/// ★ 当前左栏/右栏边界都由布局里的 `PanelSplitHandle::left` / `PanelSplitHandle::new`
+/// 统一实现，其 `Widget::cursor()` 返回 `CursorShape::SizeWE`，由框架 `WM_SETCURSOR`
+/// 设置（m382 起两栏已对称，无需宿主手动调用本函数）。本函数保留为平台层直接设
+/// `IDC_SIZEWE` 的底层工具，供不走框架 `cursor()` 通道的自定义抓手备用。
 pub fn use_size_we() {
     // IDC_SIZEWE 是系统预定义资源（MAKEINTRESOURCE(32644)）；windows crate 没导出这个
     // 名字，按 `PCWSTR` 直接指过去（低 16 位当资源 id，与框架内部同一种做法）。

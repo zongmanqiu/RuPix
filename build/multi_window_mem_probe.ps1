@@ -28,6 +28,20 @@ param(
     # photos at once; opened one-at-a-time the decodes are serial and the peak never stacks.
     [int]$Burst = 0
 )
+# 2026-12-29 (F-09): only stop RuPix processes THIS probe started;
+# pre-existing user windows / parallel private instances must never be killed.
+$script:PreRupixPids = @(Get-Process -Name rupix -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+function Get-OwnRupixPids {
+    @(Get-Process -Name rupix -ErrorAction SilentlyContinue |
+        Where-Object { $script:PreRupixPids -notcontains [uint32]$_.Id } |
+        ForEach-Object { [uint32]$_.Id })
+}
+function Stop-OwnRupix {
+    foreach ($ownId in (Get-OwnRupixPids)) {
+        Stop-Process -Id $ownId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 
 Add-Type @"
@@ -79,9 +93,9 @@ if (-not (Test-Path $Src)) { Write-Output ('NO_FIXTURE ' + $Src); exit 1 }
 
 $pre = Get-RupixPids
 if ($pre.Count -gt 0) {
-    Get-Process -Name rupix -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-OwnRupix
     Start-Sleep -Milliseconds 600
-    Write-Output ('CLEARED_STALE pids=' + ($pre -join ','))
+    Write-Output ('PRE_EXISTING_UNTOUCHED pids=' + ($pre -join ','))
 }
 
 # Fixture: N hard links to one file (the same photo, N names). Disk cost stays 1x, and
@@ -196,10 +210,10 @@ $t1 = Get-Date
 $gone = $false
 while (((Get-Date) - $t1).TotalMilliseconds -lt 15000) {
     Start-Sleep -Milliseconds 200
-    if ((Get-RupixPids).Count -eq 0) { $gone = $true; break }
+    if ((Get-OwnRupixPids).Count -eq 0) { $gone = $true; break }
 }
 if (-not $gone) {
-    Get-Process -Name rupix -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-OwnRupix
     Write-Output 'TEARDOWN force_killed=1'
 } else {
     Write-Output ("TEARDOWN clean=1 exit_ms={0:N0}" -f ((Get-Date) - $t1).TotalMilliseconds)

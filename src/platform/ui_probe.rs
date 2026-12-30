@@ -76,6 +76,9 @@ impl UiProbe {
 
     /// 回写响应。客户端那条连接还在等这一帧；发送失败只说明对端已断开，
     /// 后台线程会在下一次 write 时拿到错误并收尾。
+    ///
+    /// **当前无调用方**（m421 G2 调用图）：现役回帧走 [`ProbeRequest::reply`]（消费
+    /// `self`、一次请求只回一次）；本包装保留给不转移所有权的调用方。
     pub fn respond(req: ProbeRequest, body: Vec<u8>) {
         let _ = req.reply.send(body);
     }

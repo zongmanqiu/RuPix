@@ -1217,6 +1217,8 @@ fn reliability_host_update_needs_explicit_confirm_and_writes_host_update_ledger(
         mirror: Some("gitee".into()),
         subscription: "official-gitee".into(),
         url: host_ep.into(),
+        name: String::new(),
+        purpose: String::new(),
         fields: Vec::new(),
     }];
     dl.set_subscriptions(&[], &rupix_lib::core::download::InstalledSet::default());
@@ -1294,7 +1296,7 @@ fn reliability_failed_online_subscription_never_pollutes_existing_list() {
       "schema": 2, "id": "community", "label": "社区订阅", "official": false,
       "updated": "2026-12-22",
       "items": [
-        {"type":"decoder","effect":"install_decoder_dll","id":"d","name":"D","version":"1.0.0","abi":5,"purpose":"P","url":"https://community.example/d.zip"}
+        {"type":"decoder","effect":"install_decoder_dll","id":"dec","name":"D","version":"1.0.0","abi":5,"purpose":"P","url":"https://community.example/d.zip"}
       ]
     }"#;
     let sub = parse_subscription(valid).expect("合法 v2 订阅");

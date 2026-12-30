@@ -489,7 +489,9 @@ pub struct Viewer {
     /// ① 解码器不理 `target`（画出来仍小于目标）时，16 ms 一轮的 tick 不会无限重发；
     /// ② 同一次缩放里抖出来的重复请求：目标没比上次大出一档（25%）就再等。
     /// 换图（`reset_view`）即清。
-    pub(super) vector_zoom_req: Option<(PathBuf, (u32, u32))>,
+    /// 矢量目标档防重发账：`(path, frame/page, target)`。键必须含页号——多页 PDF/TIFF
+    /// 同 path 换页不走 `reset_view`，只按 path 记账会让新页放大被旧页的目标拦下（O1）。
+    pub(super) vector_zoom_req: Option<(PathBuf, u32, (u32, u32))>,
 
     /// 装图代号：每次 [`Self::install`] 自增。派生线程的回包带着它，换了图之后
     /// 晚到的旧档一律丢弃——旧图像素盖在新图上就是"闪回上一张"。

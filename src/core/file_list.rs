@@ -164,40 +164,11 @@ fn meta_time(meta: Meta, by: SortBy) -> Option<u64> {
     }
 }
 
-/// 自然序比较：逐字符比，数字段按数值（"img2" < "img10"）。
-/// 与 `core::gallery` 的双指针自然序同口径，但这里对 label 做，输入已经归一化。
+/// 自然序比较：与 `core::archive::cmp_natural_names` 共用唯一真源（m421 L1），
+/// 数字段按无溢出数值序、非数字段按字节序，等价名按全名码点定序（不留并列，
+/// 枚举次序不再决定画面顺序），保证文件面板与图库/翻页次序一致且确定。
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ai, mut bi) = (0usize, 0usize);
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    while ai < ab.len() && bi < bb.len() {
-        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
-            let (mut an, mut bn) = (ai, bi);
-            while an < ab.len() && ab[an].is_ascii_digit() {
-                an += 1;
-            }
-            while bn < bb.len() && bb[bn].is_ascii_digit() {
-                bn += 1;
-            }
-            let av = a[ai..an].parse::<u64>().unwrap_or(0);
-            let bv = b[bi..bn].parse::<u64>().unwrap_or(0);
-            match av.cmp(&bv) {
-                Ordering::Equal => {
-                    ai = an;
-                    bi = bn;
-                }
-                o => return o,
-            }
-        } else {
-            match ab[ai].cmp(&bb[bi]) {
-                Ordering::Equal => {
-                    ai += 1;
-                    bi += 1;
-                }
-                o => return o,
-            }
-        }
-    }
-    ab.len().cmp(&bb.len())
+    crate::core::archive::cmp_natural_names(a, b)
 }
 
 /// 建列（默认口径 = 文件名升序）：测试与无配置的调用点用它。
@@ -383,6 +354,23 @@ mod tests {
             .map(|e| e.label.as_str())
             .collect();
         assert_eq!(images, vec!["a.JPG", "img2.png", "img10.png"]);
+    }
+
+    #[test]
+    fn equivalent_numeric_names_tiebreak_by_codepoint_not_input_order() {
+        fn labels(es: &[Entry]) -> Vec<&str> {
+            es.iter().map(|x| x.label.as_str()).collect()
+        }
+        let fwd = build(
+            vec![e(Kind::Image, "page-1.png"), e(Kind::Image, "page-01.png")],
+            None,
+        );
+        let rev = build(
+            vec![e(Kind::Image, "page-01.png"), e(Kind::Image, "page-1.png")],
+            None,
+        );
+        assert_eq!(labels(&fwd), vec!["page-01.png", "page-1.png"]);
+        assert_eq!(labels(&rev), vec!["page-01.png", "page-1.png"]);
     }
 
     #[test]

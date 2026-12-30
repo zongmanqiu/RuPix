@@ -1137,6 +1137,9 @@ impl ActionRegistry {
 
     /// 统一执行入口：校验通过后复用 `run_command_headless` 的真实进程与账本，
     /// 不另起执行器、不写剪贴板/设置/外部文件。
+    ///
+    /// **当前无调用方**（m421 G2 调用图）：上一句是预留口径——现役链路没有经过这个
+    /// 封装；保留给"程序化/无窗执行"接线，接上之前别以为它已在跑。
     pub fn execute_once(
         &self,
         id: &str,
@@ -2021,7 +2024,7 @@ fn run_editor(
                             ),
                         ));
                     }
-                    Ok((r, Some(shm.pixels().to_vec())))
+                    Ok((r, Some(shm.copy_compact_rgba())))
                 }
                 None => Ok((r, None)),
             }

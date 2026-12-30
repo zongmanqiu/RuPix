@@ -93,7 +93,7 @@ fn appearance_body(h: &Handles) -> Element {
             )
             .width(CONTROL_GROUP_W),
         ))
-        // ini 键：opacity（0.2 ~ 1.0）。滑块 + 只读数值列，另有右键菜单十档与快捷键 ±
+        // ini 键：opacity（百分制 10~100，10% 档；滑块内部量纲 0.0~1.0，见 opacity_to_slider）。滑块 + 只读数值列，另有右键菜单十档与快捷键 ±
         // 两条入口；数值列不做输入框（刷新时会把用户敲到一半的值顶回去）。
         .child(slider_row("窗口不透明度", h.opacity, h.opacity_label))
 }

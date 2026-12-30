@@ -107,6 +107,9 @@ pub struct Endpoint {
     pub subscription: String,
     pub mirror: Option<String>,
     pub url: String,
+    /// 该来源这一条的名称与说明（切换来源时展示同源信息，m421 H1）。
+    pub name: String,
+    pub purpose: String,
     /// 该镜像/订阅那份 JSON 的原始字段（每个文件只带一条下载地址）。
     pub fields: Vec<(String, Value)>,
 }
@@ -134,6 +137,20 @@ fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Result<&'a str, String> {
     Err(format!("订阅缺字段 {}", keys[0]))
 }
 
+/// 可选字符串字段：键不存在给 `None`；键一旦存在就必须真是字符串，
+/// 类型错误（数字/数组/null）直接报错，不再被 `unwrap_or("")` 静默吞掉（m421 H3）。
+fn opt_str_field<'a>(v: &'a Value, keys: &[&str]) -> Result<Option<&'a str>, String> {
+    for key in keys {
+        if let Some(val) = v.get(key) {
+            return val
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| format!("订阅可选字段 {key} 必须是字符串"));
+        }
+    }
+    Ok(None)
+}
+
 fn u32_field(v: &Value, keys: &[&str]) -> Option<u32> {
     keys.iter().find_map(|key| {
         v.get(key)
@@ -142,16 +159,31 @@ fn u32_field(v: &Value, keys: &[&str]) -> Option<u32> {
     })
 }
 
+/// 订阅 id 与条目版本共用插件侧唯一真源（v1 P2-4 / m421 J1：
+/// 解析放行、安装拒绝的落差由此消除）。
 fn safe_id(s: &str) -> Result<(), String> {
+    // 与插件/解码器清单共用 Windows 安全词干判据，但订阅条目的短 id（如 `"d"`）
+    // 与短版本号不受 `validate_id` 的 3 位下限约束；这里同样兼校版本字符串。
+    if s.len() > 64 || !crate::core::ext::is_safe_windows_stem(s) {
+        return Err(format!("订阅 id/版本不合法：{s}"));
+    }
+    Ok(())
+}
+
+/// 版本词干唯一真源：允许 `1.1.0-beta` 这类预发行后缀（升级择优走 `version_cmp`），
+/// 但必须能安全拼进文件名——禁 `..`、路径分隔符、尾点与空白。
+/// 订阅解析与扩展清单/安装入口共用这一把尺，避免「解析放行、安装拒绝」的落差。
+pub(crate) fn safe_version(s: &str) -> Result<(), String> {
     if s.is_empty()
-        || s.len() > 96
+        || s.len() > 64
+        || !s.as_bytes()[0].is_ascii_alphanumeric()
         || s.contains("..")
-        || !s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || s.ends_with('.')
         || !s
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(format!("订阅 id 不合法：{s}"));
+        return Err(format!("订阅版本不合法：{s}"));
     }
     Ok(())
 }
@@ -163,12 +195,14 @@ pub fn safe_url(s: &str) -> Result<(), String> {
         return Err("下载地址只许 http/https".into());
     }
     let authority = s.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-    let host = authority.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    if host.is_empty()
-        || host.contains('@')
-        || s.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    // 凭据检测必须在按 ':' 切主机之前做：`user:pass@host` 若先切 host 会得到 "user"，
+    // `@` 落在被丢弃的段里而漏检（m421 D1）。
+    if authority.contains('@') {
+        return Err("下载地址不许含凭据".into());
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("下载地址不许含凭据、空白或空主机".into());
     }
     Ok(())
@@ -176,8 +210,8 @@ pub fn safe_url(s: &str) -> Result<(), String> {
 
 /// 校验一条已构造的订阅项（旧清单归一直接构造结构体时复用同一套规则）。
 pub fn validate_item(item: &SubscriptionItem) -> Result<(), String> {
-    safe_id(&item.id)?;
-    safe_id(&item.version)?;
+    crate::core::ext::validate_id(&item.id)?;
+    safe_version(&item.version)?;
     safe_url(&item.url)?;
     if item.typ == ItemType::Decoder && item.abi.is_none() {
         return Err(format!("解码器 {} 缺合法 abi", item.id));
@@ -201,11 +235,13 @@ fn parse_item(v: &Value) -> Result<SubscriptionItem, String> {
         ));
     }
     let id = str_field(v, &["id", "标识"])?.to_string();
-    safe_id(&id)?;
+    // 条目 id 最终要过插件/解码器安装的 `validate_id`（3..=64 位小写词干），
+    // 解析期就用同一把尺，消除「解析放行、安装拒绝」（m421 J1）。
+    crate::core::ext::validate_id(&id)?;
     let name = str_field(v, &["name", "名称"])?.to_string();
     let version = str_field(v, &["version", "版本"])?.to_string();
-    safe_id(&version)?;
-    let purpose = str_field(v, &["purpose", "description", "说明", "用途", "描述"])
+    safe_version(&version)?;
+    let purpose = opt_str_field(v, &["purpose", "description", "说明", "用途", "描述"])?
         .unwrap_or("")
         .to_string();
     let url = str_field(v, &["url", "下载地址", "地址", "下载链接"])?.to_string();
@@ -257,23 +293,18 @@ pub fn parse(text: &str) -> Result<Subscription, String> {
     }
     let id = str_field(&root, &["id", "标识"])?.to_string();
     safe_id(&id)?;
-    let label = str_field(&root, &["label", "名称", "订阅名称", "解码器名"])
+    let label = opt_str_field(&root, &["label", "名称", "订阅名称", "解码器名"])?
         .unwrap_or(&id)
         .to_string();
-    let official = root
-        .get("official")
-        .or_else(|| root.get("官方"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mirror = root
-        .get("mirror")
-        .or_else(|| root.get("镜像"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let official = match root.get("official").or_else(|| root.get("官方")) {
+        None => false,
+        Some(v) => v.as_bool().ok_or("订阅字段 official 必须是布尔值")?,
+    };
+    let mirror = opt_str_field(&root, &["mirror", "镜像"])?.map(str::to_string);
     if let Some(m) = mirror.as_deref() {
         safe_id(m)?;
     }
-    let updated = str_field(&root, &["updated", "更新日期", "更新于"])
+    let updated = opt_str_field(&root, &["updated", "更新日期", "更新于"])?
         .unwrap_or("")
         .to_string();
     let arr = root
@@ -325,6 +356,8 @@ pub fn group_mirrors(subs: &[Subscription]) -> Vec<GroupedItem> {
                     subscription: sub.id.clone(),
                     mirror: sub.mirror.clone(),
                     url: item.url.clone(),
+                    name: item.name.clone(),
+                    purpose: item.purpose.clone(),
                     fields: item.fields.clone(),
                 });
             }

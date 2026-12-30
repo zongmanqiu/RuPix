@@ -739,7 +739,7 @@ fn open_installed_info(
             .single(key)
             .content(move || {
                 let mut items = plugin_info_rows(facts.clone());
-                items.push(Element::leaf().height(10));
+                items.push(Element::leaf().height(tokens::GAP_MED));
                 items.push({
                     let mut parts = Vec::new();
                     if isolated_now {

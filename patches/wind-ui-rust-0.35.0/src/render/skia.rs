@@ -230,7 +230,14 @@ impl<'a> SkiaCanvas<'a> {
     /// `(x, y)` 是物理整数落点、尺寸与源像素一致；`clip` 是当前裁剪的物理矩形。
     /// 只搬「源矩形 ∩ 裁剪 ∩ 目标缓冲」那一段，行内整段 `copy_from_slice`。
     /// 源字节已是预乘且 alpha 恒 255 ⇒ 预乘字节 == 直色字节，直接搬即 src-over 的结果。
-    fn blit_opaque_1to1(target: &mut Pixmap, img: &Image, x: i32, y: i32, clip: Option<Rect>, dst: Option<Rect>) {
+    fn blit_opaque_1to1(
+        target: &mut Pixmap,
+        img: &Image,
+        x: i32,
+        y: i32,
+        clip: Option<Rect>,
+        dst: Option<Rect>,
+    ) {
         let (tw, th) = (target.width() as i32, target.height() as i32);
         let x0 = x.max(clip.map_or(0, |c| c.x)).max(0);
         let y0 = y.max(clip.map_or(0, |c| c.y)).max(0);
@@ -953,7 +960,14 @@ impl Canvas for SkiaCanvas<'_> {
             && ty.fract() == 0.0
         {
             let clip = self.clip_phys();
-            Self::blit_opaque_1to1(self.target_pixmap(), img, tx as i32, ty as i32, clip, Some(pdst));
+            Self::blit_opaque_1to1(
+                self.target_pixmap(),
+                img,
+                tx as i32,
+                ty as i32,
+                clip,
+                Some(pdst),
+            );
             #[cfg(test)]
             FAST_BLIT_HITS.with(|c| c.set(c.get() + 1));
             return;
@@ -2348,7 +2362,6 @@ mod tests {
         );
         assert_eq!(mixed(&sharp), 0, "pixelated 放大不得出现中间色");
     }
-
 
     fn px(pm: &Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
         let p = pm.pixel(x, y).unwrap();

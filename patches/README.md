@@ -50,3 +50,4 @@
 `main/build/hygiene_scan.py` 第 7 查 `patch_parity`——章节没写「无落点」（如 `落点状态：0.35.0 无落点`）就必须有标记，
 `.3rd` 里出现的号必须有章节；**归档与工作副本逐字节相同**由 `main/tests/docs_consistency.rs` 的
 `j13_patch_archive_matches_worktree` 守（改完 `.3rd` 记得把整份文件重新归档过来，否则集成门禁直接红灯）。
+★ 归档口径：**格式化后归档**——在 `.3rd/` 上执行过 rustfmt / 编辑器 format-on-save 后，也必须把格式化结果整份重新归档到 `patches/`，保证两侧逐字节相同（2026-12-29 曾因 5 份文件只格式化 `.3rd` 未同步归档导致 j13 红灯，已按此口径收口）。

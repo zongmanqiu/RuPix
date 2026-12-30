@@ -248,11 +248,48 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// 严格 JSON 数字语法：`-? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?`。
+    /// 模块头立场「报错比宽容有用」：`+2` / `01` / `.5` / `1.` 与标准 JSON 一样拒绝（m421 H2）。
     fn number(&mut self) -> Result<Value, Error> {
         let start = self.i;
-        while matches!(self.peek(), Some(c) if c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E' || c.is_ascii_digit())
-        {
+        if self.peek() == Some(b'-') {
             self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                self.i += 1;
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            _ => {
+                self.i = start;
+                return Err(self.err("不是合法的数字"));
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i = start;
+                return Err(self.err("小数点后必须有数字"));
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i = start;
+                return Err(self.err("指数部分必须有数字"));
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.i += 1;
+            }
         }
         let s = std::str::from_utf8(&self.b[start..self.i])
             .map_err(|_| self.err("数字里混进了非 ASCII 字节"))?;
@@ -374,6 +411,16 @@ mod tests {
         // 非 ASCII 原样进出：这条挂了就说明按字节切片切坏了 UTF-8。
         assert_eq!(e.get("desc").and_then(Value::as_str), Some("常见位图合集"));
         assert_eq!(e.get("url").and_then(Value::as_str), Some(""));
+    }
+
+    #[test]
+    fn rejects_non_standard_json_numbers() {
+        for bad in ["+2", ".5", "1.", "01", "-01", "1e", "1e+", "--1", "1.2.3"] {
+            assert!(parse(bad).is_err(), "标准 JSON 拒绝的数字也必须拒绝：{bad}");
+        }
+        for ok in ["0", "-0", "2e0", "1e+2", "1.5E-3"] {
+            assert!(parse(ok).is_ok(), "合法 JSON 数字被误拒：{ok}");
+        }
     }
 
     #[test]

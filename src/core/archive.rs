@@ -197,7 +197,10 @@ fn is_comic_image_entry(name: &str) -> bool {
 /// 比旧字母序更乱。自然排序对单话零填充（`page-001`）、多话（`ch1_p01`）、
 /// 展平层（`0002__001`）、非零填充（`page2`）全部给出阅读序；数值相等的等价名
 /// （`page-1` / `page-01`）落到调用方的全名码点 tiebreak。
-fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
+/// 全仓自然序唯一真源（m421 L1）：文件浏览列表、压缩包页序、主图库/翻页共用这一份，
+/// 避免同一批图片在三处排成不同先后。数字段去前导零后按「位数 → 逐位」比，不溢出；
+/// 非数字段按字节比。并列由 [`cmp_natural_names`] 的全名码点兜底。
+pub(crate) fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     let (mut ai, mut bi) = (0usize, 0usize);
     while ai < ab.len() && bi < bb.len() {
@@ -228,6 +231,11 @@ fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
     // 前缀等长耗尽：剩得少者小（"page" < "page-001"）。
     (ab.len() - ai).cmp(&(bb.len() - bi))
+}
+
+/// 带全名码点兜底的自然序（不留并列，枚举次序不再决定画面顺序）。
+pub(crate) fn cmp_natural_names(a: &str, b: &str) -> std::cmp::Ordering {
+    cmp_natural(a, b).then_with(|| a.cmp(b))
 }
 
 fn unix_secs(t: Option<std::time::SystemTime>) -> u64 {
@@ -331,7 +339,7 @@ pub fn here(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
     let segs = if segs_line.is_empty() {
         Vec::new()
     } else {
-        segs_line.split('\t').map(|x| x.to_string()).collect()
+        segs_line.split('\t').map(field).collect()
     };
     Some((PathBuf::from(source), segs))
 }
@@ -628,19 +636,20 @@ fn parse_tree(path: &Path) -> Vec<TreeNode> {
     out
 }
 
+/// 制表符 / 换行会把一行拆成两行或两列；TSV 字段一律清洗，清洗比整层失败好。
+fn field(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn write_tree(path: &Path, nodes: &[TreeNode], truncated: bool) -> Result<(), String> {
-    // 制表符 / 换行会把一行拆成两行或两列；树标签只用于显示，清洗比整层失败好。
-    fn field(s: &str) -> String {
-        s.chars()
-            .map(|c| {
-                if matches!(c, '\t' | '\n' | '\r') {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect()
-    }
     let mut s = String::new();
     s.push_str(if truncated {
         "#truncated 1\n"
@@ -1041,7 +1050,7 @@ enum Keep {
 }
 
 /// 遍历时统计到的「认得出但打不开」的条目。
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct WalkStats {
     /// 编码不支持：如 zip 里用 LZMA / PPMd / ZSTD 压的条目（本构建认 Stored + Deflated）。
     unsupported: usize,
@@ -1133,36 +1142,113 @@ where
     Ok(st)
 }
 
+/// ★ m423：7z 的加密条目按 m304 同款口径——「认得出但打不开」的条目只该少几张、
+/// 计入 `skipped`，其余图照常看；头加密（连名字都读不出）才整包报"需要密码"。
+///
+/// 为什么不用 `ArchiveReader::for_each_entries`：它按块构建解码栈，AES 块在**回调
+/// 之前**就抛 `PasswordRequired`（空密码），整包直接失败——一个加密条目拖垮整层，
+/// 正是 m304 修 ZIP 时的形态。这里改为逐块走公开的 `BlockDecoder`：明文块照常解
+/// （框架自带排空 + CRC，真损坏仍上抛，与 m304「真损坏不吞」一致），AES 块整块
+/// 跳过并计入 `encrypted`；块内目录不需解密，仍交给回调（文件树能看见空目录）。
+///
+/// 与旧实现的行为对齐点：① 回调 `Done` → `SkipBlock` 只跳本块、不终止单包遍历；
+/// ② 回调错误先记 `inner`、走完全部块再报（容器错误面前 `inner` 优先）；
+/// ③ 无所属块的空文件/目录在全部块之后交付。
 fn walk_7z<F>(path: &Path, f: &mut F) -> Result<WalkStats, String>
 where
     F: FnMut(&str, u64, &mut dyn Read) -> Result<Keep, String>,
 {
-    let mut rd = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
-        .map_err(|e| format!("7z 解析失败：{e}"))?;
-    let mut inner: Option<String> = None;
-    let res = rd.for_each_entries(|e, r| {
-        // 目录条目也交给回调（名字补成 `xxx/`）：文件树靠它看见空目录。
-        let is_dir = e.is_directory();
-        let mut name = e.name().replace('\\', "/");
+    let mut src = File::open(path).map_err(|e| format!("打开 7z 失败：{e}"))?;
+    let archive = sevenz_rust2::Archive::read(&mut src, &sevenz_rust2::Password::empty()).map_err(
+        |e| match e {
+            sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+                "7z 需要密码（宿主暂不支持带密码打开）".to_string()
+            }
+            e => format!("7z 解析失败：{e}"),
+        },
+    )?;
+    let norm = |raw: &str, is_dir: bool| -> String {
+        let mut name = raw.replace('\\', "/");
         if is_dir && !name.ends_with('/') {
             name.push('/');
         }
-        let size = if is_dir { 0 } else { e.size() };
-        match f(&name, size, r) {
-            Ok(Keep::Done) => Ok(false),
-            Ok(_) => Ok(true),
-            Err(msg) => {
-                inner = Some(msg);
-                Ok(false)
+        name
+    };
+    let block_count = archive.blocks.len();
+    let mut block_streams = vec![0usize; block_count];
+    let mut block_encrypted = vec![false; block_count];
+    for (i, file) in archive.files.iter().enumerate() {
+        if let Some(b) = archive.stream_map.file_block_index[i] {
+            if file.has_stream {
+                block_streams[b] += 1;
+            }
+            // 同一块内所有文件看到同一个判据（按块的 coder 判）。
+            if archive.is_file_encrypted(i) {
+                block_encrypted[b] = true;
             }
         }
-    });
-    // 回调的错误优先：它说的是"这一层哪里不对"，容器的错误多半是它的副作用。
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let pw = sevenz_rust2::Password::empty();
+    let mut st = WalkStats::default();
+    let mut inner: Option<String> = None;
+    for b in 0..block_count {
+        if block_streams[b] == 0 {
+            // 同 crate：没有流文件的块不建解码栈（其条目按 stream_map 规则
+            // 落在 None 一侧，统一在下面的尾循环交付）。
+            continue;
+        }
+        if block_encrypted[b] {
+            // 目录不需解密，仍交付（文件树能看见空目录）；流文件整块计入 skipped。
+            for (i, file) in archive.files.iter().enumerate() {
+                if archive.stream_map.file_block_index[i] == Some(b) && !file.has_stream {
+                    let name = norm(&file.name, file.is_directory);
+                    let size = if file.is_directory { 0 } else { file.size };
+                    if f(&name, size, &mut std::io::empty())? == Keep::Done {
+                        break; // 同 SkipBlock：跳过本块剩余条目
+                    }
+                }
+            }
+            st.encrypted += block_streams[b];
+            continue;
+        }
+        let dec = sevenz_rust2::BlockDecoder::new(threads, b, &archive, &pw, &mut src);
+        let res = dec.for_each_entries(&mut |entry, r| {
+            let name = norm(&entry.name, entry.is_directory);
+            let size = if entry.is_directory { 0 } else { entry.size };
+            match f(&name, size, r) {
+                Ok(Keep::Done) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(msg) => {
+                    inner = Some(msg);
+                    Ok(false)
+                }
+            }
+        });
+        if let Err(e) = res {
+            // 回调的错误优先：它说的是"这一层哪里不对"，容器的错误多半是它的副作用。
+            if let Some(msg) = &inner {
+                return Err(msg.clone());
+            }
+            return Err(format!("7z 解压失败：{e}"));
+        }
+    }
+    // 无所属块的空文件 / 目录：同 crate 在全部块之后交付。
+    for (i, file) in archive.files.iter().enumerate() {
+        if archive.stream_map.file_block_index[i].is_none() {
+            let name = norm(&file.name, file.is_directory);
+            let size = if file.is_directory { 0 } else { file.size };
+            if f(&name, size, &mut std::io::empty())? == Keep::Done {
+                break;
+            }
+        }
+    }
     if let Some(msg) = inner {
         return Err(msg);
     }
-    res.map_err(|e| format!("7z 解压失败：{e}"))?;
-    Ok(WalkStats::default())
+    Ok(st)
 }
 
 fn walk_rar<F>(path: &Path, f: &mut F) -> Result<WalkStats, String>
@@ -1436,7 +1522,12 @@ fn read_subs(dir: &Path) -> Subs {
 }
 
 fn write_layer(layer: &Path, source: &Path, segs: &[String]) -> Result<(), String> {
-    let t = format!("{}\n{}\n", source.to_string_lossy(), segs.join("\t"));
+    // 与 write_tree::field 同口径清洗段名：zip/tar 条目名可含 '\t'，不清洗会把 TSV 拆列。
+    let t = format!(
+        "{}\n{}\n",
+        source.to_string_lossy(),
+        segs.iter().map(|s| field(s)).collect::<Vec<_>>().join("\t")
+    );
     fs::write(layer.join(LAYER_FILE), t).map_err(|e| format!("写层信息失败：{e}"))
 }
 
@@ -1962,6 +2053,75 @@ mod tests {
             ],
             "自然排序：话号块在前、页号块在后、非零填充按数值"
         );
+        let _ = fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ★ m423：7z 加密条目按 m304 口径实测——内容加密（头明文）只计入 `skipped`、
+    /// 目录照常交付；头加密明确报"需要密码"；明文包回归不受影响。
+    /// 三者共同钉住"一个加密条目不许拖垮整层"。
+    #[test]
+    fn sevenz_encrypted_entries_count_as_skipped_instead_of_failing_the_walk() {
+        let dir = paths::test_scratch_root().join("archive-7z-enc");
+        let _ = fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("src")).expect("mkdir");
+        fs::write(dir.join("src").join("a.png"), b"plain-a").expect("write a");
+        fs::write(dir.join("src").join("b.png"), b"plain-b").expect("write b");
+
+        // 1) 明文头 + 内容加密：认得出但打不开 => Ok + encrypted 计数，目录仍交付。
+        let enc = dir.join("content-enc.7z");
+        {
+            let mut w = sevenz_rust2::ArchiveWriter::create(&enc).expect("writer");
+            w.set_encrypt_header(false);
+            w.set_content_methods(vec![
+                sevenz_rust2::encoder_options::AesEncoderOptions::new("pw".into()).into(),
+                sevenz_rust2::EncoderMethod::LZMA2.into(),
+            ]);
+            w.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("a.png"),
+                Some(std::io::Cursor::new(vec![1u8, 2, 3])),
+            )
+            .expect("push a");
+            w.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("b.png"),
+                Some(std::io::Cursor::new(vec![4u8, 5])),
+            )
+            .expect("push b");
+            w.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_directory("sub/"),
+                None::<std::io::Cursor<Vec<u8>>>,
+            )
+            .expect("push dir");
+            w.finish().expect("finish");
+        }
+        let mut got: Vec<String> = Vec::new();
+        let st = walk_7z(&enc, &mut |name, _size, _r| {
+            got.push(name.to_string());
+            Ok(Keep::Take)
+        })
+        .expect("内容加密不许把整包打不开");
+        assert_eq!(st.encrypted, 2, "两个流文件都计入 encrypted");
+        assert_eq!(got, vec!["sub/".to_string()], "目录不需解密，照常交付");
+
+        // 2) 头加密：名字都读不出 => 明确报需要密码。
+        let hdr = dir.join("header-enc.7z");
+        sevenz_rust2::compress_to_path_encrypted(dir.join("src"), &hdr, "pw".into())
+            .expect("encrypt");
+        let err = walk_7z(&hdr, &mut |_, _, _| Ok(Keep::Take)).expect_err("头加密必须报错");
+        assert!(err.contains("密码"), "错误要提到密码，实得：{err}");
+
+        // 3) 明文 7z 回归：全部交付、零 skipped。
+        let plain = dir.join("plain.7z");
+        sevenz_rust2::compress_to_path(dir.join("src"), &plain).expect("compress");
+        let mut got: Vec<String> = Vec::new();
+        let st = walk_7z(&plain, &mut |name, _size, _r| {
+            got.push(name.to_string());
+            Ok(Keep::Take)
+        })
+        .expect("明文包必须能走");
+        assert_eq!(st.encrypted, 0, "明文包零加密条目");
+        got.sort();
+        assert_eq!(got, vec!["a.png".to_string(), "b.png".to_string()]);
+
         let _ = fs::remove_dir_all(&dir).ok();
     }
 }

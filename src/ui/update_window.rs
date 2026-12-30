@@ -17,7 +17,7 @@ use windui::core::EventCtx;
 use windui::prelude::*;
 
 use super::dialog_footer::{action, shell_fill};
-use super::tokens::{to_color, BG, SIZE_BODY, TEXT};
+use super::tokens::{to_color, BG, GAP_TIGHT, SIZE_BODY, TEXT};
 use crate::core::update::{self, Plan};
 
 /// 窗宽 / 窗高（逻辑像素），与 CurSeen 说明窗同尺寸。
@@ -69,7 +69,7 @@ fn content(latest: &str, notes: &str, plan: Plan) -> Element {
         // 视图起点钉在 0：否则光标（默认在末尾）会把可视区滚到最后几行。
         .select_range(0, 0)
         .font_size(SIZE_BODY)
-        .padding_xy(PAD_X, 6)
+        .padding_xy(PAD_X, GAP_TIGHT)
         .weight(1.0)
         .width_match();
 

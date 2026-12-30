@@ -693,6 +693,9 @@ pub fn opacity_to_slider(percent: u8) -> f32 {
 
 /// 滑条的 `0.0..=1.0` → 百分制不透明度（含夹取 + 10% 档量化）。见 [`opacity_to_slider`]。
 pub fn slider_to_opacity(v: f32) -> u8 {
+    if !v.is_finite() {
+        return OPACITY_DEFAULT;
+    }
     let span = (OPACITY_MAX - OPACITY_MIN) as f32;
     let raw = (OPACITY_MIN as f32 + v.clamp(0.0, 1.0) * span)
         .round()
@@ -1081,25 +1084,40 @@ fn parse_prefetch_depth(v: &str) -> u32 {
         .unwrap_or(PREFETCH_DEPTH_DEFAULT)
 }
 
-/// 出厂时设置页**收起**的卡片 id 表（`ui_cards` 默认值，按 `Card::ALL` 页序）。
+/// 设置页卡片 id 的**唯一真源**（`ui_cards` 落盘名，按设置页页序）。
 ///
-/// `core` 不引 `ui` 层，所以这份表与 `ui::settings::Card::ALL` 各存一份，由
-/// `default_ini_parses_to_defaults` 与 `ui::settings::tests::default_collapsed_cards_cover_every_registered_card`
-/// 两端一起钉住：加卡漏抄一边就会红。
+/// `core` 不引 `ui`（五层架构），所以 id 字符串放这一侧，`ui::settings::Card::id()`
+/// 按下标映射这几个常量，文本只写一遍。枚举顺序仍由 `Card::ALL` 定，两端钉测
+/// `default_collapsed_cards_cover_every_registered_card` 守「加卡漏抄就红」。
+pub const UI_CARD_OPTIONS_APPEARANCE: &str = "options.appearance";
+pub const UI_CARD_OPTIONS_WINDOW: &str = "options.window";
+pub const UI_CARD_OPTIONS_BROWSE: &str = "options.browse";
+pub const UI_CARD_OPTIONS_SYSTEM: &str = "options.system";
+pub const UI_CARD_KEYS_KEYBOARD: &str = "keys.keyboard";
+pub const UI_CARD_KEYS_MOUSE: &str = "keys.mouse";
+pub const UI_CARD_KEYS_PLUGINS: &str = "keys.plugins";
+pub const UI_CARD_DECODERS_INSTALLED: &str = "decoders.installed";
+pub const UI_CARD_DECODERS_PREFERRED: &str = "decoders.preferred";
+pub const UI_CARD_PLUGINS_INSTALLED: &str = "plugins.installed";
+pub const UI_CARD_PLUGINS_AUDIT: &str = "plugins.audit";
+pub const UI_CARD_DOWNLOAD_SUBSCRIPTIONS: &str = "download.subscriptions";
+pub const UI_CARD_DOWNLOAD_CATALOG: &str = "download.catalog";
+
+/// 出厂时设置页**收起**的卡片 id 表（`ui_cards` 默认值，按 `Card::ALL` 页序）。
 pub const DEFAULT_UI_CARDS_COLLAPSED: &[&str] = &[
-    "options.appearance",
-    "options.window",
-    "options.browse",
-    "options.system",
-    "keys.keyboard",
-    "keys.mouse",
-    "keys.plugins",
-    "decoders.installed",
-    "decoders.preferred",
-    "plugins.installed",
-    "plugins.audit",
-    "download.subscriptions",
-    "download.catalog",
+    UI_CARD_OPTIONS_APPEARANCE,
+    UI_CARD_OPTIONS_WINDOW,
+    UI_CARD_OPTIONS_BROWSE,
+    UI_CARD_OPTIONS_SYSTEM,
+    UI_CARD_KEYS_KEYBOARD,
+    UI_CARD_KEYS_MOUSE,
+    UI_CARD_KEYS_PLUGINS,
+    UI_CARD_DECODERS_INSTALLED,
+    UI_CARD_DECODERS_PREFERRED,
+    UI_CARD_PLUGINS_INSTALLED,
+    UI_CARD_PLUGINS_AUDIT,
+    UI_CARD_DOWNLOAD_SUBSCRIPTIONS,
+    UI_CARD_DOWNLOAD_CATALOG,
 ];
 
 impl Default for Config {
@@ -2455,6 +2473,12 @@ mod tests {
         assert_eq!(slider_to_opacity(-3.0), OPACITY_MIN);
         assert_eq!(slider_to_opacity(9.9), OPACITY_MAX);
         assert!(slider_to_opacity(0.0) >= OPACITY_MIN);
+        assert_eq!(
+            slider_to_opacity(f32::NAN),
+            OPACITY_DEFAULT,
+            "NaN 应回出厂默认而非最透下限（m421 I2）"
+        );
+        assert_eq!(slider_to_opacity(f32::INFINITY), OPACITY_DEFAULT);
     }
 
     /// 出厂默认必须是 100%：完全不透明是用户拍板的默认值（原来 90%，2026-12-29 起改满档）。

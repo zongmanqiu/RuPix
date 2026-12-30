@@ -1022,7 +1022,7 @@ fn edit_actions(
                 had_rotate,
                 restored
             );
-            ctx.toast_ok("已还原");
+            // 画面已肉眼可见地恢复（还原涂鸦 / 旋转 / 着色），按 §八.7「看得见 → 不提示」不弹成功 toast。
         } else {
             ctx.toast_ok("当前没有需要还原的编辑");
         }
@@ -1860,7 +1860,7 @@ impl ImageCanvas {
                 "清除本书阅读位置",
                 move |ctx| {
                     let Some(state) = v.borrow().reading_state() else {
-                        ctx.toast_err("当前没有可清除的阅读位置");
+                        ctx.toast_ok("当前没有可清除的阅读位置");
                         return;
                     };
                     crate::core::reading::remove_with_state(&state);

@@ -132,4 +132,32 @@ fn subscription_rejects_unknown_type_or_unsafe_url() {
     assert!(parse(&bad_type).is_err(), "未知 type 必须拒绝");
     let bad_url = GITEE.replace("https://gitee.example/jpeg.zip", "file:///C:/secret.zip");
     assert!(parse(&bad_url).is_err(), "非 http/https 地址必须拒绝");
+    // m421 D1：带 user:pass@host 的凭据 URL 不能再漏检。
+    let creds = "user:pw";
+    let bad_creds = format!("https://{creds}@gitee.example/jpeg.zip");
+    assert!(
+        rupix_lib::core::subscription::safe_url(&bad_creds).is_err(),
+        "带凭据的 URL 必须拒绝"
+    );
+    // m421 J1：解析与插件安装的 id 判据一致（1/2 字符、65+ 字符同样拒绝）。
+    let short_id = GITEE.replace("\"id\":\"jpeg\"", "\"id\":\"ab\"");
+    assert_ne!(short_id, GITEE, "测试替换必须真实命中");
+    assert!(parse(&short_id).is_err(), "过短 id 必须在订阅解析期即拒绝");
+}
+
+#[test]
+fn optional_fields_reject_wrong_types_instead_of_defaulting() {
+    // m421 H3：键存在但类型不对不能静默变成空串 / false / None。
+    let bad_label = GITEE.replace(r#""version":"0.3.0""#, r#""version":123"#);
+    assert_ne!(bad_label, GITEE);
+    assert!(parse(&bad_label).is_err());
+    let with_bad_optional = GITEE.replace(r#""purpose":"提供 JPEG/JPG 解码""#, r#""purpose":123"#);
+    assert_ne!(with_bad_optional, GITEE);
+    assert!(
+        parse(&with_bad_optional).is_err(),
+        "purpose 非字符串必须拒绝"
+    );
+    let bad_mirror = GITEE.replace(r#""mirror": "gitee""#, r#""mirror":[]"#);
+    assert_ne!(bad_mirror, GITEE);
+    assert!(parse(&bad_mirror).is_err(), "mirror 非字符串必须拒绝");
 }

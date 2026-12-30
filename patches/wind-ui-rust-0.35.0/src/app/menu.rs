@@ -1992,7 +1992,11 @@ impl MenuHost {
             // "抓得住"的反馈——旧版恒用 border 灰，指针放上去毫无反应。
             if let Some((_, thumb_y, thumb_h)) = level.scrollbar_geom() {
                 let active = level.scrollbar_hover;
-                let bar = if active { pal.accent_text() } else { mt.border(pal) };
+                let bar = if active {
+                    pal.accent_text()
+                } else {
+                    mt.border(pal)
+                };
                 let bw = if active { 7.0 } else { 5.0 };
                 canvas.fill_round_rect(
                     (r.right() - 8 - (bw as i32 - 5) / 2) as f32,

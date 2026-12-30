@@ -235,8 +235,8 @@ pub fn info_row(label: impl Into<String>, value: String) -> Element {
     Element::row()
         .fill()
         .cross(Align::Start)
-        .spacing(12)
-        .padding_xy(0, 6)
+        .spacing(tokens::GAP_WIDE)
+        .padding_xy(0, tokens::GAP_TIGHT)
         .child(
             Element::label(label)
                 .font_size(SIZE_BODY)

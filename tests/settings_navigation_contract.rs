@@ -1011,6 +1011,8 @@ fn row_download_command_covers_plugin_and_skips_host() {
             mirror: Some("gitee".into()),
             subscription: "official-update-gitee".into(),
             url: "https://example.invalid/rupix.zip".into(),
+            name: String::new(),
+            purpose: String::new(),
             fields: Vec::new(),
         }],
         official: true,

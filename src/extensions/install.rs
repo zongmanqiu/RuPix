@@ -96,16 +96,7 @@ pub fn start_from_download(item: &DownloadItem, endpoint: &str) -> Result<(), St
         return Err("条目不是插件".into());
     }
     crate::core::ext::validate_id(&item.id)?;
-    if item.version.is_empty()
-        || item.version.len() > 64
-        || item.version.contains("..")
-        || !item
-            .version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!("插件版本不合法：{}", item.version));
-    }
+    crate::core::ext::validate_version(&item.version, "version")?;
     crate::core::subscription::safe_url(endpoint)?;
     let replace =
         crate::core::paths::plugin_dir().is_some_and(|root| install_is_upgrade(&root, &item.id));

@@ -688,7 +688,7 @@ pub fn panel_header(
             Element::label(title.to_string())
                 .font_size(super::tokens::SIZE_BODY)
                 .fg(colors.text)
-                .padding_xy(10, 0)
+                .padding_xy(tokens::GAP_MED, 0)
                 .weight(1.0)
                 .max_lines(1)
                 .truncate(Truncate::End),

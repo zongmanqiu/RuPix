@@ -47,7 +47,7 @@ pub struct SharedImage {
 impl SharedImage {
     /// 宿主侧：创建并清零映射，写入头部。
     pub fn create(name: &str, width: u32, height: u32, stride: u32) -> Result<Self, String> {
-        validate(name, width, height, stride)?;
+        validate(name, width, height, stride, false)?;
         let len = pixel_len(width, height, stride)?;
         let total = HEADER_LEN + len;
         let total_u32 = u32::try_from(total).map_err(|_| "共享内存超过 4 GiB".to_string())?;
@@ -170,6 +170,21 @@ impl SharedImage {
         unsafe { std::slice::from_raw_parts(self.data_ptr(), self.len) }
     }
 
+    /// 按 `stride` 跳行提取紧凑 RGBA（每行 `width*4` 字节，丢弃行尾 padding）。
+    /// 协议允许 `stride >= width*4`，宿主发送输入图仍保持紧凑布局，但读取插件
+    /// 回传结果必须支持带填充的 stride（v1 P2-3）。
+    pub fn copy_compact_rgba(&self) -> Vec<u8> {
+        let row = self.width as usize * 4;
+        let stride = self.stride as usize;
+        let src = self.pixels();
+        let mut out = Vec::with_capacity(row * self.height as usize);
+        for y in 0..self.height as usize {
+            let start = y * stride;
+            out.extend_from_slice(&src[start..start + row]);
+        }
+        out
+    }
+
     /// 只在宿主侧（`create`）可用；扩展的只读映射调用会返回错误。
     pub fn pixels_mut(&mut self) -> Result<&mut [u8], String> {
         if !self.writable {
@@ -214,7 +229,7 @@ impl SharedImage {
         let height = u32::from_le_bytes(h[12..16].try_into().unwrap_or([0; 4]));
         let stride = u32::from_le_bytes(h[16..20].try_into().unwrap_or([0; 4]));
         let len = u32::from_le_bytes(h[20..24].try_into().unwrap_or([0; 4])) as usize;
-        validate("", width, height, stride)?;
+        validate("", width, height, stride, true)?;
         if len != pixel_len(width, height, stride)? {
             return Err(format!("共享内存长度 {len} 与头不一致"));
         }
@@ -235,12 +250,23 @@ impl Drop for SharedImage {
     }
 }
 
-fn validate(name: &str, width: u32, height: u32, stride: u32) -> Result<(), String> {
+fn validate(
+    name: &str,
+    width: u32,
+    height: u32,
+    stride: u32,
+    allow_row_padding: bool,
+) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("共享内存尺寸不能为 0".into());
     }
     let expected = width.checked_mul(4).ok_or("宽度溢出")?;
-    if stride != expected {
+    if stride < expected {
+        return Err(format!(
+            "stride 必须 >= width*4（收到 {stride}，期望至少 {expected}）"
+        ));
+    }
+    if !allow_row_padding && stride != expected {
         return Err(format!(
             "stride 必须等于 width*4（收到 {stride}，期望 {expected}；不支持行填充）"
         ));
@@ -301,6 +327,37 @@ mod tests {
             &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert!(ext.pixels_mut().is_err());
+    }
+
+    #[test]
+    fn open_supports_padded_stride_and_extracts_compact_rgba() {
+        let name = unique_name("padded");
+        // 宿主 create 保持紧凑；这里先按 12×2/stride=48 建映射，再把头里的 width 改成 10，
+        // 模拟插件回传 width=10、stride=48（8 B 行填充）的合法映射（协议允许 stride >= width*4）。
+        let mut host = SharedImage::create(&name, 12, 2, 48).expect("create padded");
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..12].copy_from_slice(&10u32.to_le_bytes());
+        header[12..16].copy_from_slice(&2u32.to_le_bytes());
+        header[16..20].copy_from_slice(&48u32.to_le_bytes());
+        header[20..24].copy_from_slice(&96u32.to_le_bytes());
+        unsafe { std::ptr::copy_nonoverlapping(header.as_ptr(), host.header_ptr(), HEADER_LEN) };
+        let mut raw = vec![0u8; 48 * 2];
+        for (row, base) in [(0usize, 0u8), (1usize, 100u8)] {
+            for x in 0..40 {
+                raw[row * 48 + x] = base + x as u8;
+            }
+            for p in 40..48 {
+                raw[row * 48 + p] = 0xEE; // padding 必须被跳读
+            }
+        }
+        host.copy_from(&raw).expect("copy padded");
+        let ext = SharedImage::open(&name).expect("open padded");
+        assert_eq!((ext.width(), ext.height(), ext.stride()), (10, 2, 48));
+        let compact = ext.copy_compact_rgba();
+        assert_eq!(compact.len(), 80);
+        assert_eq!(&compact[..40], &raw[..40]);
+        assert_eq!(&compact[40..], &raw[48..88]);
     }
 
     #[test]

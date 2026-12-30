@@ -24,13 +24,27 @@ param(
     [string]$Image = 'E:\tmp\AI.Agent\RuPix\.temp\big-samples\keydisp_alternating.gif',
     [int]$SettleSeconds = 8
 )
+# 2026-12-29 (F-09): only stop RuPix processes THIS probe started;
+# pre-existing user windows / parallel private instances must never be killed.
+$script:PreRupixPids = @(Get-Process -Name rupix -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+function Get-OwnRupixPids {
+    @(Get-Process -Name rupix -ErrorAction SilentlyContinue |
+        Where-Object { $script:PreRupixPids -notcontains [uint32]$_.Id } |
+        ForEach-Object { [uint32]$_.Id })
+}
+function Stop-OwnRupix {
+    foreach ($ownId in (Get-OwnRupixPids)) {
+        Stop-Process -Id $ownId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 
 if (-not (Test-Path $Image)) { Write-Output 'NO_IMAGE'; exit 1 }
 $srcExe = 'E:\tmp\AI.Agent\RuPix\.build\rupix.exe'
 if (-not (Test-Path $srcExe)) { Write-Output 'NO_EXE'; exit 1 }
 
-cmd /c "taskkill /F /IM rupix.exe >nul 2>&1"
+Stop-OwnRupix
 Start-Sleep -Milliseconds 400
 
 $root = 'E:\tmp\AI.Agent\RuPix\.temp\probe-keydisp'

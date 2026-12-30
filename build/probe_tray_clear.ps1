@@ -16,7 +16,7 @@
 #      closing the last one keeps the process in the tray, wake gives an empty window.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File build\probe_tray_clear.ps1 [-Rounds 4]
-# Exit:  0 = PASS, 1 = FAIL.
+# Exit:  0 = PASS, 1 = FAIL, 2 = SKIP (a rupix process this probe did not start is running).
 #
 # NOTE: this file is ASCII-only on purpose. Windows PowerShell 5.1 reads a BOM-less
 # script as ANSI; non-ASCII comments get mangled and can swallow the next line (K27).
@@ -24,6 +24,33 @@
 param(
     [int]$Rounds = 4
 )
+
+# 2026-12-29 (F-09): only stop RuPix processes THIS probe started;
+# pre-existing user windows / parallel private instances must never be killed.
+$script:PreRupixPids = @(Get-Process -Name rupix -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+function Get-OwnRupixPids {
+    @(Get-Process -Name rupix -ErrorAction SilentlyContinue |
+        Where-Object { $script:PreRupixPids -notcontains [uint32]$_.Id } |
+        ForEach-Object { [uint32]$_.Id })
+}
+function Stop-OwnRupix {
+    foreach ($ownId in (Get-OwnRupixPids)) {
+        Stop-Process -Id $ownId -Force -ErrorAction SilentlyContinue
+    }
+}
+# Leftovers from an earlier crashed run of THIS probe: their exe lives under this
+# probe's own timestamped %TEMP%\rupix_probe_tray_* roots, so clear by path - never
+# by image name - and spare every other rupix process.
+function Stop-OwnLeftoverRupix {
+    $prefix = Join-Path $env:TEMP 'rupix_probe_tray_'
+    foreach ($proc in @(Get-Process -Name rupix -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $proc.Path } catch { }
+        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -64,12 +91,22 @@ function Fail($msg) {
     Write-Output ("  !! " + $msg)
 }
 
-# The single-instance mutex is global (same APP_ID): leftover processes would forward
-# argv and exit, and every reading below would belong to the old process.
+# The single-instance mutex is global (Local\rupix_si_mutex): a leftover process would
+# forward argv and exit, and every reading below would belong to the old process.
+# F-09: never kill a pre-existing instance we did not start - clear only debris from
+# earlier crashed runs of this probe (its own %TEMP%\rupix_probe_tray_* roots), then
+# refuse to run while any other rupix process holds the mutex.
 $ErrorActionPreference = 'Continue'
-& taskkill.exe /F /IM rupix.exe | Out-Null
+Stop-OwnLeftoverRupix
 $ErrorActionPreference = 'Stop'
 Start-Sleep -Milliseconds 900
+$foreign = @(Get-Process -Name rupix -ErrorAction SilentlyContinue)
+if ($foreign.Count -gt 0) {
+    $foreignPids = ($foreign | ForEach-Object { $_.Id }) -join ', '
+    Write-Output ("SKIP: rupix pid(s) " + $foreignPids + " not started by this probe are running;")
+    Write-Output "      close them first (F-09: probes never kill pre-existing instances)."
+    exit 2
+}
 
 $stamp = [DateTime]::Now.ToString('HHmmss')
 $root = Join-Path $env:TEMP ('rupix_probe_tray_' + $stamp)
@@ -78,14 +115,14 @@ Copy-Item (Join-Path $build 'rupix.exe') $root
 Copy-Item (Join-Path $build 'decoders') $root -Recurse
 Write-Output ("root " + $root)
 
-# Kill every instance and clear the "was running" marker.
+# Stop every instance THIS probe started and clear the "was running" marker.
 #
 # The marker matters: a hard kill looks like a crash to the next launch, which then pops
 # the "RuPix last exited abnormally" window. That is correct app behaviour, but it is a
 # second WindUiWindowClass window and would be mistaken for a viewer window here.
 function Stop-All {
     $ErrorActionPreference = 'Continue'
-    & taskkill.exe /F /IM rupix.exe | Out-Null
+    Stop-OwnRupix
     $ErrorActionPreference = 'Stop'
     Start-Sleep -Milliseconds 900
     foreach ($m in @('rupix.run')) {

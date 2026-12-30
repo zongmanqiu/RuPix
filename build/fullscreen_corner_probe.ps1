@@ -1,7 +1,21 @@
 param([string]$Bin = 'E:\tmp\AI.Agent\RuPix\.build\rupix.exe')
+# 2026-12-29 (F-09): only stop RuPix processes THIS probe started;
+# pre-existing user windows / parallel private instances must never be killed.
+$script:PreRupixPids = @(Get-Process -Name rupix -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+function Get-OwnRupixPids {
+    @(Get-Process -Name rupix -ErrorAction SilentlyContinue |
+        Where-Object { $script:PreRupixPids -notcontains [uint32]$_.Id } |
+        ForEach-Object { [uint32]$_.Id })
+}
+function Stop-OwnRupix {
+    foreach ($ownId in (Get-OwnRupixPids)) {
+        Stop-Process -Id $ownId -Force -ErrorAction SilentlyContinue
+    }
+}
 
-# Iron rule 1: clear the field before start (this kills any running RuPix).
-taskkill /F /IM rupix.exe 2>$null | Out-Null
+
+# Iron rule 1: clear leftover probe instances; pre-existing user windows stay untouched.
+Stop-OwnRupix
 Start-Sleep -Milliseconds 400
 
 Add-Type -TypeDefinition @'
@@ -126,8 +140,8 @@ $ok = ($p0 -eq 2) -and ($p1 -eq 1) -and ($p2 -eq 2)
 if ($ok) { Write-Output ("RESULT PASS hwnd={0}" -f $h) }
 else { Write-Output ("RESULT FAIL hwnd={0}" -f $h) }
 
-# Iron rule 3: full teardown, including temp/rupix.run.
-taskkill /F /IM rupix.exe 2>$null | Out-Null
+# Iron rule 3: full teardown of our own instance, including temp/rupix.run.
+Stop-OwnRupix
 Start-Sleep -Milliseconds 300
 $run = Join-Path $root 'temp\rupix.run'
 if (Test-Path $run) { Remove-Item -Force $run }
